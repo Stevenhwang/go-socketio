@@ -11,15 +11,16 @@ import (
 )
 
 func (s *Server) writePollResponse(w http.ResponseWriter, r *http.Request, data string, compressAllowed bool, cookieSID string, isInitial bool) error {
+	rc := s.configSnapshot()
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	if ua := r.UserAgent(); strings.Contains(ua, ";MSIE") || strings.Contains(ua, "Trident/") {
 		h.Set("X-XSS-Protection", "0")
 	}
-	if cookieSID != "" && s.rc.cfg.Cookie != nil {
-		ck := s.buildSIDCookie(cookieSID)
+	if cookieSID != "" && rc.cfg.Cookie != nil {
+		ck := s.buildSIDCookie(cookieSID, rc)
 		if ck != nil {
-			if prio := s.rc.cfg.Cookie.Priority; prio != "" {
+			if prio := rc.cfg.Cookie.Priority; prio != "" {
 				h.Add("Set-Cookie", ck.String()+"; Priority="+prio)
 			} else {
 				http.SetCookie(w, ck)
@@ -33,10 +34,10 @@ func (s *Server) writePollResponse(w http.ResponseWriter, r *http.Request, data 
 	s.fireHeaders(h, r)
 
 	payload := []byte(data)
-	useGzip, useDeflate := selectHTTPCompression(r, len(payload), s.rc, compressAllowed)
+	useGzip, useDeflate := selectHTTPCompression(r, len(payload), rc, compressAllowed)
 	switch {
 	case useGzip:
-		gz, err := gzip.NewWriterLevel(w, s.rc.httpCompLevel)
+		gz, err := gzip.NewWriterLevel(w, rc.httpCompLevel)
 		if err != nil {
 			gz, _ = gzip.NewWriterLevel(w, gzip.DefaultCompression)
 		}
@@ -51,7 +52,7 @@ func (s *Server) writePollResponse(w http.ResponseWriter, r *http.Request, data 
 		return cerr
 	case useDeflate:
 		// RFC 9110 §8.4.2 / Node zlib.createDeflate() uses RFC 1950 zlib framing.
-		zw, err := zlib.NewWriterLevel(w, s.rc.httpCompLevel)
+		zw, err := zlib.NewWriterLevel(w, rc.httpCompLevel)
 		if err != nil {
 			zw, _ = zlib.NewWriterLevel(w, zlib.DefaultCompression)
 		}

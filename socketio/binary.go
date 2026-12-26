@@ -195,14 +195,12 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 	}
 
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return nil, nil
-		}
-		return extractBinaryValue(rv.Elem().Interface(), buffers, depth, maxDepth)
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return nil, nil
 	}
 
-	// Respect custom JSON / text marshalers before attempting manual struct walking.
+	// Respect custom JSON / text marshalers BEFORE dereferencing pointers so pointer-receiver
+	// implementations like (*T).MarshalJSON() are preserved (matching encoding/json.Marshal).
 	if _, ok := v.(json.Marshaler); ok {
 		raw, err := marshalNoEscape(v)
 		if err != nil {
@@ -216,6 +214,10 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 			return nil, err
 		}
 		return json.RawMessage(raw), nil
+	}
+
+	if rv.Kind() == reflect.Pointer {
+		return extractBinaryValue(rv.Elem().Interface(), buffers, depth, maxDepth)
 	}
 
 	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
@@ -391,18 +393,20 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 			continue
 		}
 		if stringOpt {
+			if (fv.Kind() == reflect.Pointer || fv.Kind() == reflect.Interface) && fv.IsNil() {
+				out[name] = nil
+				continue
+			}
 			raw, err := marshalNoEscape(fv.Interface())
 			if err != nil {
 				return err
 			}
-			// If raw is already a quoted string, keep as-is; otherwise wrap in quotes.
-			if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-				var strVal string
-				if err := json.Unmarshal(raw, &strVal); err == nil {
-					out[name] = strVal
-				} else {
-					out[name] = string(raw)
-				}
+			// Match Go encoding/json Marshal's json:",string" semantics:
+			// - Custom json.Marshaler / encoding.TextMarshaler and []byte keep their raw JSON representation.
+			// - Strings (and non-string scalars / pointers to them) store the JSON literal as a JSON string
+			//   (e.g. Text: "hello" -> "\"hello\"" so marshaling out yields "\"\\\"hello\\\"\"").
+			if isCustomJSONOrTextMarshaler(fv) || isByteSliceValue(fv) {
+				out[name] = json.RawMessage(raw)
 			} else {
 				out[name] = string(raw)
 			}
@@ -434,6 +438,32 @@ func isEmptyJSONValue(v reflect.Value) bool {
 		return v.IsNil()
 	}
 	return false
+}
+
+func isCustomJSONOrTextMarshaler(v reflect.Value) bool {
+	if !v.IsValid() || !v.CanInterface() {
+		return false
+	}
+	if (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && v.IsNil() {
+		return false
+	}
+	if _, ok := v.Interface().(json.Marshaler); ok {
+		return true
+	}
+	if _, ok := v.Interface().(encoding.TextMarshaler); ok {
+		return true
+	}
+	return false
+}
+
+func isByteSliceValue(v reflect.Value) bool {
+	for v.IsValid() && v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return false
+		}
+		v = v.Elem()
+	}
+	return v.IsValid() && v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 && !v.IsNil()
 }
 
 func splitComma(s string) []string {

@@ -82,7 +82,7 @@ sock.OnFlush(fn) / sock.OnDrain(fn) / sock.WriteBuffer() []Packet
 
 ### 1.3 数据包、状态、断连原因与编解码
 
-- **二进制消息**：`Message{Data []byte, IsBinary bool}`；`SendOptions{Compress *bool, OnSent func(Transport)}`。
+- **二进制消息**：`Message{Data []byte, IsBinary bool}`；`SendOptions{Compress *bool, OnSent func(Transport)}`（`Compress` 控制 HTTP 长轮询单消息压缩；在基于 `github.com/coder/websocket` 的 WebSocket 连接上，`permessage-deflate` 按连接级配置而非单帧切换）。
 - **协议包**：`Packet{Type PacketType, Data []byte, IsBinary bool}`；`PacketType` 为 `'0'`(`Open`)、`'1'`(`Close`)、`'2'`(`Ping`)、`'3'`(`Pong`)、`'4'`(`Message`)、`'5'`(`Upgrade`)、`'6'`(`Noop`)。
 - **传输状态与连接状态**：`TransportState`（`TransportOpen`/`TransportClosing`/`TransportClosed`）、`ReadyState`（`StateOpening`/`StateOpen`/`StateClosing`/`StateClosed`）。
 - **关闭原因 `CloseReason`**：`CloseReasonTransportClose` (`"transport close"`)、`CloseReasonTransportError` (`"transport error"`)、`CloseReasonForcedClose` (`"forced close"`)、`CloseReasonPingTimeout` (`"ping timeout"`)、`CloseReasonParseError` (`"parse error"`)、`CloseReasonServerShutdown` (`"server shutting down"`)。
@@ -189,6 +189,7 @@ io.OnConnection(func(sock *socketio.Socket) {
 - **拒绝连接**：在 `Namespace.Use` 中返回 `socketio.NewConnectError("Unauthorized", map[string]any{"code": 401})`，客户端收到结构化 `CONNECT_ERROR`。
 - **断连原因 `DisconnectReason`**：`ReasonTransportClose` (`"transport close"`)、`ReasonTransportError` (`"transport error"`)、`ReasonForcedClose` (`"forced close"`)、`ReasonPingTimeout` (`"ping timeout"`)、`ReasonParseError` (`"parse error"`)、`ReasonServerShutdown` (`"server shutting down"`)、`ReasonForcedServerClose` (`"forced server close"`)、`ReasonClientNamespaceDisconn` (`"client namespace disconnect"`)、`ReasonServerNamespaceDisconn` (`"server namespace disconnect"`)。
 - **保留事件名**：`IsReservedEvent(name)`（拒绝 `"connect"`、`"connect_error"`、`"disconnect"`、`"disconnecting"`、`"newListener"`、`"removeListener"`）与 `IsReservedServerSideEvent(name)`（拒绝 `"connection"`、`"new_namespace"`）。
+- **压缩范围说明**：`.Compress(bool)` / `SendOptions.Compress` 控制 HTTP 长轮询的单消息 `gzip`/`deflate` 压缩；在基于 `github.com/coder/websocket` 的 WebSocket 连接上，`permessage-deflate` 由连接级 `Engine.PerMessageDeflate` 统一控制，不按单条消息开关。
 
 ### 2.4 `BroadcastOperator` 与 `RemoteSocket`
 

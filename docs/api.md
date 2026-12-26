@@ -82,7 +82,7 @@ sock.OnFlush(fn) / sock.OnDrain(fn) / sock.WriteBuffer() []Packet
 
 ### 1.3 Packets, States, Close Reasons & Codecs
 
-- **Binary messages**: `Message{Data []byte, IsBinary bool}`; `SendOptions{Compress *bool, OnSent func(Transport)}`.
+- **Binary messages**: `Message{Data []byte, IsBinary bool}`; `SendOptions{Compress *bool, OnSent func(Transport)}` (`Compress` controls per-message HTTP long-polling compression; on WebSocket connections using `github.com/coder/websocket`, `permessage-deflate` is configured per connection rather than per frame).
 - **Protocol packets**: `Packet{Type PacketType, Data []byte, IsBinary bool}`; `PacketType` values are `'0'` (`Open`), `'1'` (`Close`), `'2'` (`Ping`), `'3'` (`Pong`), `'4'` (`Message`), `'5'` (`Upgrade`), `'6'` (`Noop`).
 - **Transport & ready states**: `TransportState` (`TransportOpen`/`TransportClosing`/`TransportClosed`), `ReadyState` (`StateOpening`/`StateOpen`/`StateClosing`/`StateClosed`).
 - **Close reasons (`CloseReason`)**: `CloseReasonTransportClose` (`"transport close"`), `CloseReasonTransportError` (`"transport error"`), `CloseReasonForcedClose` (`"forced close"`), `CloseReasonPingTimeout` (`"ping timeout"`), `CloseReasonParseError` (`"parse error"`), `CloseReasonServerShutdown` (`"server shutting down"`).
@@ -189,6 +189,7 @@ io.OnConnection(func(sock *socketio.Socket) {
 - **Connection rejection**: return `socketio.NewConnectError("Unauthorized", map[string]any{"code": 401})` inside `Namespace.Use` to emit structured `CONNECT_ERROR`.
 - **Disconnect reasons (`DisconnectReason`)**: `ReasonTransportClose` (`"transport close"`), `ReasonTransportError` (`"transport error"`), `ReasonForcedClose` (`"forced close"`), `ReasonPingTimeout` (`"ping timeout"`), `ReasonParseError` (`"parse error"`), `ReasonServerShutdown` (`"server shutting down"`), `ReasonForcedServerClose` (`"forced server close"`), `ReasonClientNamespaceDisconn` (`"client namespace disconnect"`), `ReasonServerNamespaceDisconn` (`"server namespace disconnect"`).
 - **Reserved event names**: `IsReservedEvent(name)` (rejects `"connect"`, `"connect_error"`, `"disconnect"`, `"disconnecting"`, `"newListener"`, `"removeListener"`) and `IsReservedServerSideEvent(name)` (rejects `"connection"`, `"new_namespace"`).
+- **Compression scope**: `.Compress(bool)` / `SendOptions.Compress` controls per-message HTTP long-polling compression (`gzip`/`deflate`). On WebSocket connections using `github.com/coder/websocket`, `permessage-deflate` compression is governed at the connection level via `Engine.PerMessageDeflate` rather than toggled per individual message.
 
 ### 2.4 `BroadcastOperator` & `RemoteSocket`
 

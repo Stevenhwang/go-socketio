@@ -91,6 +91,7 @@ const firstArg = await socket.emitWithAck("ping");
 - 入站 `ACK` / `BINARY_ACK` 由底层即时分发，因此**在 `s.On(...)` 回调内部可以直接同步调用 `sock.EmitWithAck(...)` 或 `sock.Local().EmitWithAck(...)`**，不会阻塞传输层也不会死锁。
 - 在 `OnDisconnecting` 回调期间 `sock.Connected()` 仍为 `true` 且房间尚未清理，可调用 `sock.Emit("goodbye", reason)` 发送离线通知（客户端断开或传输异常关闭时下发；服务端主动 `Disconnect(false)` 按官方语义先发 `41` 再触发回调）；期间调用 `Join` / `Leave` / `Disconnect` 会返回 `ErrNotConnected` 以防重入。
 - 广播、房间操作、`SetData` / `GetData` 均并发安全，可在任意 goroutine（如后台任务、HTTP Handler）中调用。
+- **压缩范围说明**：`.Compress(bool)` 控制 HTTP 长轮询下的单消息 `gzip`/`deflate` 压缩；在基于 `github.com/coder/websocket` 的 WebSocket 连接上，`permessage-deflate` 由连接级 `Engine.PerMessageDeflate` 控制，不支持按单条消息关闭单帧压缩。
 
 ### 3.2 优雅停机（`Shutdown`）
 

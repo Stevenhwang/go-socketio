@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -353,5 +354,142 @@ func TestEngineIOP1InitialPacketCORSMiddlewareAndHooks(t *testing.T) {
 	srv.Reset()
 	if srv.ClientsCount() != 0 {
 		t.Fatalf("expected 0 clients after reset")
+	}
+}
+
+func TestEngineIOConcurrentSetPathAndServeHTTPNoRace(t *testing.T) {
+	srv := NewServer(Config{
+		PingInterval: 5 * time.Second,
+		PingTimeout:  2 * time.Second,
+	})
+	defer srv.Close()
+
+	paths := []string{"/engine.io", "/alt.io", "/dynamic.io"}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Writer goroutines concurrently calling SetPath and Upgrades.
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					srv.SetPath(paths[(i+offset)%len(paths)])
+					_ = srv.Upgrades(TransportPolling)
+				}
+			}
+		}(w)
+	}
+
+	// Reader goroutines concurrently invoking ServeHTTP and ServeHTTP via HTTP client.
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	for c := 0; c < 4; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				req := httptest.NewRequest(http.MethodGet, "http://example.com"+paths[i%len(paths)]+"/?EIO=4&transport=polling", nil)
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				resp, err := http.Get(ts.URL + paths[(i+1)%len(paths)] + "/?EIO=4&transport=polling")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}()
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+func TestEngineIORepeatedQueryParamsLastValueWins(t *testing.T) {
+	_, ts := newEchoTestServer(t, Config{
+		PingInterval: 5 * time.Second,
+		PingTimeout:  2 * time.Second,
+	})
+	ctx := context.Background()
+
+	// 1. ?EIO=4&EIO=3 -> last value is "3" -> must fail with 400!
+	rBadEIO, err := http.Get(ts.URL + "/engine.io/?EIO=4&EIO=3&transport=polling")
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	rBadEIO.Body.Close()
+	if rBadEIO.StatusCode != http.StatusBadRequest {
+		t.Fatalf("?EIO=4&EIO=3 status = %d, want 400", rBadEIO.StatusCode)
+	}
+
+	// 2. ?EIO=3&EIO=4&transport=abc&transport=polling -> last values are EIO=4, transport=polling -> must succeed!
+	resp, err := http.Get(ts.URL + "/engine.io/?EIO=3&EIO=4&transport=abc&transport=polling")
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(string(body), "0{") {
+		t.Fatalf("repeated query valid status=%d body=%q, want 200 0{...}", resp.StatusCode, string(body))
+	}
+	var openPayload OpenPayload
+	if err := json.Unmarshal(body[1:], &openPayload); err != nil {
+		t.Fatalf("unmarshal open: %v", err)
+	}
+
+	// 3. ?sid=unknown&sid=<valid> -> last value is <valid> -> must return 200!
+	// Send a message first so the GET returns immediately with "4hi" instead of parking until PingInterval.
+	if rPost, err := http.Post(ts.URL+"/engine.io/?EIO=4&transport=polling&sid=nonexistent&sid="+openPayload.SID, "text/plain;charset=UTF-8", strings.NewReader("4hi")); err != nil {
+		t.Fatalf("POST valid repeated sid failed: %v", err)
+	} else {
+		_, _ = io.Copy(io.Discard, rPost.Body)
+		rPost.Body.Close()
+		if rPost.StatusCode != http.StatusOK {
+			t.Fatalf("POST ?sid=unknown&sid=<valid> status = %d, want 200", rPost.StatusCode)
+		}
+	}
+	rGoodSID, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling&sid=nonexistent&sid=" + openPayload.SID)
+	if err != nil {
+		t.Fatalf("GET valid repeated sid failed: %v", err)
+	}
+	bGood, _ := io.ReadAll(rGoodSID.Body)
+	rGoodSID.Body.Close()
+	if rGoodSID.StatusCode != http.StatusOK || string(bGood) != "4hi" {
+		t.Fatalf("?sid=unknown&sid=<valid> = (%d, %q), want (200, \"4hi\")", rGoodSID.StatusCode, string(bGood))
+	}
+
+	// 4. ?b64=1&b64= (last value empty) -> supportsBinary == true (native binary WS frame!)
+	wsNative, _, err := websocket.Dial(ctx, wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket&b64=1&b64=", nil)
+	if err != nil {
+		t.Fatalf("ws b64=1&b64= dial failed: %v", err)
+	}
+	defer wsNative.CloseNow()
+	_, _, _ = wsNative.Read(ctx) // open
+	if err := wsNative.Write(ctx, websocket.MessageBinary, []byte{1, 2, 3}); err != nil {
+		t.Fatalf("wsNative write: %v", err)
+	}
+	mt, data, err := wsNative.Read(ctx)
+	if err != nil || mt != websocket.MessageBinary || len(data) != 3 {
+		t.Fatalf("b64=1&b64= echo = (%v, %x, %v), want native binary", mt, data, err)
+	}
+
+	// 5. ?b64=&b64=1 (last value "1") -> supportsBinary == false ("bAQID" text frame!)
+	wsB64, _, err := websocket.Dial(ctx, wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket&b64=&b64=1", nil)
+	if err != nil {
+		t.Fatalf("ws b64=&b64=1 dial failed: %v", err)
+	}
+	defer wsB64.CloseNow()
+	_, _, _ = wsB64.Read(ctx) // open
+	if err := wsB64.Write(ctx, websocket.MessageText, []byte("bAQID")); err != nil {
+		t.Fatalf("wsB64 write: %v", err)
+	}
+	mt, data, err = wsB64.Read(ctx)
+	if err != nil || mt != websocket.MessageText || string(data) != "bAQID" {
+		t.Fatalf("b64=&b64=1 echo = (%v, %q, %v), want text \"bAQID\"", mt, string(data), err)
 	}
 }

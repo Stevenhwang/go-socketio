@@ -92,7 +92,9 @@ func (op *BroadcastOperator) Volatile() *BroadcastOperator {
 	return cp
 }
 
-// Compress configures HTTP polling compression for emitted packets.
+// Compress configures per-message HTTP long-polling compression for emitted packets.
+// On WebSocket connections using github.com/coder/websocket, compression is controlled
+// per connection by Engine.Config.PerMessageDeflate rather than per frame.
 func (op *BroadcastOperator) Compress(compress bool) *BroadcastOperator {
 	cp := op.clone()
 	v := compress

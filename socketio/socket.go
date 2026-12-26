@@ -38,6 +38,9 @@ func (e *SocketEmitter) Volatile() *SocketEmitter {
 	return &cp
 }
 
+// Compress configures per-message HTTP long-polling compression for emitted packets.
+// On WebSocket connections using github.com/coder/websocket, compression is controlled
+// per connection by Engine.Config.PerMessageDeflate rather than per frame.
 func (e *SocketEmitter) Compress(compress bool) *SocketEmitter {
 	cp := *e
 	v := compress

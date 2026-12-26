@@ -43,8 +43,9 @@ type Message struct {
 
 // SendOptions controls per-message transmission options.
 type SendOptions struct {
-	// Compress controls per-message compression (HTTP polling gzip/deflate).
-	// nil defaults to true.
+	// Compress controls per-message compression for HTTP long-polling (gzip/deflate).
+	// nil defaults to true. On WebSocket connections using github.com/coder/websocket,
+	// compression is configured per connection via Config.PerMessageDeflate rather than per frame.
 	Compress *bool
 	// OnSent, when non-nil, is called once the packet has been written out by the active transport.
 	OnSent func(transport Transport)

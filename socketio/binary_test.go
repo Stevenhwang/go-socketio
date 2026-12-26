@@ -136,3 +136,142 @@ func TestEmptyBinaryPayloadEncodeAndReconstruct(t *testing.T) {
 		t.Fatalf("reconstructed empty binary arg = (%T, %x), want empty []byte", args[1], got)
 	}
 }
+
+type ptrCustomMarshaler struct {
+	Raw string
+}
+
+func (p *ptrCustomMarshaler) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"custom": "ptr:" + p.Raw})
+}
+
+func (p *ptrCustomMarshaler) MarshalText() ([]byte, error) {
+	return []byte("text:" + p.Raw), nil
+}
+
+type valueCustomInt int
+
+func (v valueCustomInt) MarshalJSON() ([]byte, error) {
+	return []byte("99"), nil
+}
+
+func TestBinaryStructPointerMarshalerPreserved(t *testing.T) {
+	// 1. Direct pointer with pointer-receiver MarshalJSON must preserve custom marshaling (matching json.Marshal).
+	in := &ptrCustomMarshaler{Raw: "abc"}
+	stdBytes, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("stdlib json.Marshal failed: %v", err)
+	}
+	enc, err := EncodeEventPacket("/", false, 0, "ev", []any{in}, ParserConfig{})
+	if err != nil || len(enc.Binaries) != 0 {
+		t.Fatalf("EncodeEventPacket(ptrCustomMarshaler) = (%+v, %v), want non-binary", enc, err)
+	}
+	wantHeader := `2["ev",` + string(stdBytes) + `]`
+	if enc.Header != wantHeader {
+		t.Fatalf("pointer MarshalJSON header = %q, want %q", enc.Header, wantHeader)
+	}
+
+	// 2. Pointer field implementing (*T).MarshalJSON inside a struct that ALSO carries []byte must keep custom JSON.
+	type Outer struct {
+		Blob []byte              `json:"blob"`
+		Item *ptrCustomMarshaler `json:"item"`
+	}
+	out := Outer{Blob: []byte{1, 2, 3}, Item: &ptrCustomMarshaler{Raw: "xyz"}}
+	enc2, err := EncodeEventPacket("/", false, 0, "outer", []any{out}, ParserConfig{})
+	if err != nil || len(enc2.Binaries) != 1 {
+		t.Fatalf("EncodeEventPacket(Outer) = (%+v, %v), want 1 binary", enc2, err)
+	}
+	wantStd, _ := json.Marshal(map[string]any{"custom": "ptr:xyz"})
+	wantHeader2 := `51-["outer",{"blob":{"_placeholder":true,"num":0},"item":` + string(wantStd) + `}]`
+	if enc2.Header != wantHeader2 {
+		t.Fatalf("nested pointer MarshalJSON header = %q, want %q", enc2.Header, wantHeader2)
+	}
+
+	// 3. Typed nil pointer to custom marshaler must serialize as null without panicking.
+	var nilPtr *ptrCustomMarshaler
+	encNil, err := EncodeEventPacket("/", false, 0, "ev", []any{nilPtr}, ParserConfig{})
+	if err != nil || encNil.Header != `2["ev",null]` {
+		t.Fatalf("nil pointer marshaler header = (%q, %v), want `2[\"ev\",null]`", encNil.Header, err)
+	}
+}
+
+func TestBinaryStructStringTagMatchesStdlibJSON(t *testing.T) {
+	ptrStr := "ptrval"
+	type payload struct {
+		Blob   []byte         `json:"blob"`
+		Text   string         `json:"text,string"`
+		Esc    string         `json:"esc,string"`
+		Count  int            `json:"count,string"`
+		Flag   bool           `json:"flag,string"`
+		PStr   *string        `json:"pstr,string"`
+		PStrN  *string        `json:"pstrN,string"`
+		BinStr []byte         `json:"binStr,string"`
+		Custom valueCustomInt `json:"custom,string"`
+	}
+
+	in := payload{
+		Blob:   []byte{0xDE, 0xAD},
+		Text:   "hello",
+		Esc:    `a"b`,
+		Count:  42,
+		Flag:   true,
+		PStr:   &ptrStr,
+		PStrN:  nil,
+		BinStr: []byte{1, 2},
+		Custom: 1,
+	}
+
+	enc, err := EncodeEventPacket("/", false, 0, "msg", []any{in}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("EncodeEventPacket failed: %v", err)
+	}
+	if len(enc.Binaries) != 1 || !bytes.Equal(enc.Binaries[0], []byte{0xDE, 0xAD}) {
+		t.Fatalf("expected Blob extracted as 1 binary attachment, got %#v", enc.Binaries)
+	}
+	pkt, err := DecodePacket(enc.Header, ParserConfig{})
+	if err != nil || pkt.Type != PacketBinaryEvent {
+		t.Fatalf("DecodePacket(%q) = (%+v, %v)", enc.Header, pkt, err)
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(pkt.Data, &elems); err != nil || len(elems) != 2 {
+		t.Fatalf("unmarshal elems from %q failed: %v", pkt.Data, err)
+	}
+
+	// Compare every non-blob field against standard encoding/json.Marshal!
+	expectedStdlib := struct {
+		Text   string         `json:"text,string"`
+		Esc    string         `json:"esc,string"`
+		Count  int            `json:"count,string"`
+		Flag   bool           `json:"flag,string"`
+		PStr   *string        `json:"pstr,string"`
+		PStrN  *string        `json:"pstrN,string"`
+		BinStr []byte         `json:"binStr,string"`
+		Custom valueCustomInt `json:"custom,string"`
+	}{
+		Text:   in.Text,
+		Esc:    in.Esc,
+		Count:  in.Count,
+		Flag:   in.Flag,
+		PStr:   in.PStr,
+		PStrN:  in.PStrN,
+		BinStr: in.BinStr,
+		Custom: in.Custom,
+	}
+	stdRaw, err := json.Marshal(expectedStdlib)
+	if err != nil {
+		t.Fatalf("stdlib json.Marshal failed: %v", err)
+	}
+	var wantMap, gotMap map[string]json.RawMessage
+	if err := json.Unmarshal(stdRaw, &wantMap); err != nil {
+		t.Fatalf("unmarshal stdlib map: %v", err)
+	}
+	if err := json.Unmarshal(elems[1], &gotMap); err != nil {
+		t.Fatalf("unmarshal encoded struct %q: %v", string(elems[1]), err)
+	}
+	for k, wantVal := range wantMap {
+		gotVal, ok := gotMap[k]
+		if !ok || string(gotVal) != string(wantVal) {
+			t.Fatalf("field %q with ,string tag = %s, want stdlib %s (full=%s)", k, string(gotVal), string(wantVal), string(elems[1]))
+		}
+	}
+}

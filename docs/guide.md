@@ -91,6 +91,7 @@ Path match (PathMatches)
 - Inbound `ACK` / `BINARY_ACK` packets are dispatched inline, so **calling `sock.EmitWithAck(...)` or `sock.Local().EmitWithAck(...)` synchronously inside `s.On(...)` handlers is safe and deadlock-free**.
 - During `OnDisconnecting`, `sock.Connected()` remains `true` while rooms are still intact, allowing `sock.Emit("goodbye", reason)` notifications (delivered on client-initiated disconnects or transport drops; on server-initiated `Disconnect(false)`, `41` is sent first per official semantics). Calling `Join` / `Leave` / `Disconnect` during `OnDisconnecting` returns `ErrNotConnected` to prevent re-entrancy.
 - Broadcasting, room operations, and `SetData` / `GetData` are concurrency-safe and may be called from any goroutine (e.g. background workers or HTTP handlers).
+- **Compression note**: `.Compress(bool)` controls per-message `gzip`/`deflate` compression on HTTP long-polling. On WebSocket connections using `github.com/coder/websocket`, `permessage-deflate` is configured at the connection level (`Engine.PerMessageDeflate`) and cannot be disabled per individual frame.
 
 ### 3.2 Graceful Shutdown (`Shutdown`)
 
