@@ -222,3 +222,58 @@ func TestConnectTimeout(t *testing.T) {
 	}
 	_ = srv
 }
+
+func TestNumericEventDispatchAndNullEventRejection(t *testing.T) {
+	gotCh := make(chan string, 4)
+	srv, ts := newTestSocketIOServer(t, Config{
+		Engine: engineio.Config{PingInterval: 5 * time.Second, PingTimeout: 2 * time.Second},
+	})
+
+	srv.OnConnection(func(s *Socket) {
+		s.On("1000", func(ev Event) {
+			var v string
+			_ = ev.Decode(&v)
+			gotCh <- "1000:" + v
+		})
+		s.On("0", func(ev Event) {
+			var v string
+			_ = ev.Decode(&v)
+			gotCh <- "0:" + v
+		})
+		s.OnError(func(err error) {
+			gotCh <- "ERR:" + err.Error()
+		})
+	})
+
+	// 1. Numeric events 1e3 and -0 must normalize to "1000" and "0" (matching JS Number::toString).
+	c1, _ := dialSocketIOWS(t, ts.URL, "")
+	_ = c1.connectMain("")
+	c1.sendText(`42[1e3,"hello"]`)
+	select {
+	case v := <-gotCh:
+		if v != "1000:hello" {
+			t.Fatalf("event 1e3 got %q, want 1000:hello", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for numeric event 1e3 -> \"1000\"")
+	}
+	c1.sendText(`42[-0,"zero"]`)
+	select {
+	case v := <-gotCh:
+		if v != "0:zero" {
+			t.Fatalf("event -0 got %q, want 0:zero", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for numeric event -0 -> \"0\"")
+	}
+
+	// 2. [null] event name must be rejected as protocol violation and close connection.
+	c2, _ := dialSocketIOWS(t, ts.URL, "")
+	_ = c2.connectMain("")
+	c2.sendText(`42[null]`)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, _, err := c2.conn.Read(ctx); err == nil {
+		t.Fatalf("expected server to close connection on 42[null]")
+	}
+}

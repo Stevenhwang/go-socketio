@@ -3,6 +3,9 @@ package socketio
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -195,12 +198,96 @@ func extractEventName(data json.RawMessage) (name string, args []json.RawMessage
 			return "", nil, false
 		}
 	} else {
-		name = string(first)
+		num, ok := parseJSONEventNumber(first)
+		if !ok {
+			return "", nil, false
+		}
+		// Match official Socket.IO event dispatch (socket.io-component-emitter: '$' + event),
+		// where JS coerces numbers via ECMAScript Number::toString (radix 10).
+		name = formatJSNumber(num)
 	}
 	if len(elems) > 1 {
 		args = elems[1:]
 	}
 	return name, args, true
+}
+
+// parseJSONEventNumber validates that raw is a genuine JSON number literal (rejecting null,
+// booleans, strings, arrays, and objects) and returns its IEEE-754 float64 value.
+func parseJSONEventNumber(raw []byte) (float64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	c := trimmed[0]
+	if c != '-' && (c < '0' || c > '9') {
+		return 0, false
+	}
+	var num float64
+	if err := json.Unmarshal(trimmed, &num); err != nil {
+		return 0, false
+	}
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0, false
+	}
+	return num, true
+}
+
+// formatJSNumber formats a finite float64 identically to ECMAScript Number::toString(10).
+func formatJSNumber(f float64) string {
+	if f == 0 {
+		// Covers both +0 and -0.
+		return "0"
+	}
+	if f < 0 {
+		return "-" + formatJSNumber(-f)
+	}
+
+	// FormatFloat(..., 'e', -1, 64) yields the shortest round-trip scientific form "d[.ddd]e±dd".
+	sci := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(sci, 'e')
+	mantissa := sci[:eIdx]
+	exp, err := strconv.Atoi(sci[eIdx+1:])
+	if err != nil {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+
+	var digits string
+	if dotIdx := strings.IndexByte(mantissa, '.'); dotIdx >= 0 {
+		digits = mantissa[:dotIdx] + mantissa[dotIdx+1:]
+	} else {
+		digits = mantissa
+	}
+
+	// Strip any trailing zeros from mantissa digits (e.g. "1.0" -> "1").
+	digits = strings.TrimRight(digits, "0")
+	if digits == "" {
+		return "0"
+	}
+
+	// ECMAScript Number::toString(x, 10): value = 0.<digits> * 10^n, where n = exp + 1.
+	n := exp + 1
+	k := len(digits)
+	switch {
+	case k <= n && n <= 21:
+		return digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		return digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		return "0." + strings.Repeat("0", -n) + digits
+	default:
+		outExp := n - 1
+		if outExp >= 0 {
+			if k == 1 {
+				return digits + "e+" + strconv.Itoa(outExp)
+			}
+			return digits[:1] + "." + digits[1:] + "e+" + strconv.Itoa(outExp)
+		}
+		if k == 1 {
+			return digits + "e" + strconv.Itoa(outExp)
+		}
+		return digits[:1] + "." + digits[1:] + "e" + strconv.Itoa(outExp)
+	}
 }
 
 func extractAckArgs(data json.RawMessage) ([]json.RawMessage, bool) {

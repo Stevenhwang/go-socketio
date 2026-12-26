@@ -42,8 +42,9 @@ func (s *activeSubscription) closePubSub() {
 }
 
 type subSlot struct {
-	mu  sync.Mutex
-	sub *activeSubscription
+	mu   sync.Mutex
+	sub  *activeSubscription
+	refs int // active Subscribe/Unsubscribe calls holding this slot; guarded by Bus.mu
 }
 
 // Bus implements socketio.ClusterMessageBus and socketio.EmitterPublisher backed by Redis
@@ -120,6 +121,41 @@ func subKey(nsp, uid string) string {
 	return socketio.NormalizeNamespace(nsp) + "\x00" + uid
 }
 
+func (b *Bus) acquireSlot(key string) (*subSlot, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, false
+	}
+	slot := b.slots[key]
+	if slot == nil {
+		slot = &subSlot{}
+		b.slots[key] = slot
+	}
+	slot.refs++
+	return slot, true
+}
+
+func (b *Bus) acquireExistingSlot(key string) *subSlot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	slot := b.slots[key]
+	if slot == nil {
+		return nil
+	}
+	slot.refs++
+	return slot
+}
+
+func (b *Bus) releaseSlot(key string, slot *subSlot) {
+	b.mu.Lock()
+	slot.refs--
+	if slot.refs == 0 && slot.sub == nil && b.slots[key] == slot {
+		delete(b.slots, key)
+	}
+	b.mu.Unlock()
+}
+
 // Subscribe starts listening for cluster messages and responses on nsp for node uid.
 // It blocks until Redis confirms the subscription (Pub/Sub) or stream tip is pinned (Streams),
 // ensuring no messages published after Subscribe returns are missed.
@@ -136,24 +172,23 @@ func (b *Bus) Subscribe(
 	if b.cfg.Mode != ModePubSub && b.cfg.Mode != ModeStreams {
 		return ErrInvalidMode
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	norm := socketio.NormalizeNamespace(nsp)
 	key := subKey(norm, uid)
 
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
+	slot, ok := b.acquireSlot(key)
+	if !ok {
 		return ErrBusClosed
 	}
-	slot := b.slots[key]
-	if slot == nil {
-		slot = &subSlot{}
-		b.slots[key] = slot
-	}
-	b.mu.Unlock()
 
 	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	defer func() {
+		slot.mu.Unlock()
+		b.releaseSlot(key, slot)
+	}()
 
 	if b.isClosed() {
 		return ErrBusClosed
@@ -425,14 +460,16 @@ func (b *Bus) subscribeStreams(
 	return sub, nil
 }
 
-// Unsubscribe stops listening for node uid on nsp and waits for the reader goroutine to exit.
+// Unsubscribe stops listening for node uid on nsp and waits for the reader goroutine to exit,
+// respecting ctx cancellation or deadline.
 func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	norm := socketio.NormalizeNamespace(nsp)
 	key := subKey(norm, uid)
 
-	b.mu.Lock()
-	slot := b.slots[key]
-	b.mu.Unlock()
+	slot := b.acquireExistingSlot(key)
 	if slot == nil {
 		return nil
 	}
@@ -444,15 +481,34 @@ func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
 	delete(b.subs, key)
 	b.mu.Unlock()
 	slot.mu.Unlock()
+	b.releaseSlot(key, slot)
 
 	if sub != nil {
 		sub.cancel()
 		sub.closePubSub()
-		sub.wg.Wait()
-		if sub.respStreamKey != "" && b.pubClient != nil {
-			delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
-			delCancel()
+		done := make(chan struct{})
+		go func() {
+			sub.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			if sub.respStreamKey != "" && b.pubClient != nil && ctx.Err() == nil {
+				delCtx, delCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
+				delCancel()
+			}
+			return nil
+		case <-ctx.Done():
+			if sub.respStreamKey != "" && b.pubClient != nil {
+				go func(respKey string) {
+					<-done
+					delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+					_ = b.pubClient.Del(delCtx, respKey).Err()
+					delCancel()
+				}(sub.respStreamKey)
+			}
+			return ctx.Err()
 		}
 	}
 	return nil

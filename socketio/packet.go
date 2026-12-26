@@ -279,7 +279,8 @@ func validatePacketPayload(pkt Packet, cfg ParserConfig) error {
 		if !ok || len(elems) < 1 {
 			return ErrInvalidPayload
 		}
-		// First element must be a non-reserved string or a JSON number.
+		// First element must be a non-reserved string or a JSON number (reject null/booleans/objects/arrays,
+		// matching official socket.io-parser/lib/index.ts:327-333).
 		first := bytes.TrimSpace(elems[0])
 		if len(first) == 0 {
 			return ErrInvalidPayload
@@ -290,8 +291,7 @@ func validatePacketPayload(pkt Packet, cfg ParserConfig) error {
 				return ErrInvalidPayload
 			}
 		} else {
-			var num float64
-			if err := json.Unmarshal(first, &num); err != nil {
+			if _, ok := parseJSONEventNumber(first); !ok {
 				return ErrInvalidPayload
 			}
 		}

@@ -3,10 +3,12 @@ package redisadapter_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,5 +300,145 @@ func TestRedisAdapterGoroutineLeakStability(t *testing.T) {
 	after := waitRedisGoroutinesToSettle(t, baseline, 3)
 	if after > baseline+3 {
 		t.Fatalf("goroutine leak detected in redisadapter (PubSub & Streams): baseline=%d after=%d", baseline, after)
+	}
+}
+
+func TestRedisBusSlotCleanupOnUnsubscribeAndFailedSubscribe(t *testing.T) {
+	for _, mode := range []redisadapter.TransportMode{redisadapter.ModePubSub, redisadapter.ModeStreams} {
+		t.Run(string(mode), func(t *testing.T) {
+			flushTestRedis(t)
+			rdb := newRedisClient(t)
+			prefix := "test:slotclean:" + string(mode)
+			bus := redisadapter.NewBus(rdb, nil, redisadapter.Config{
+				Mode:          mode,
+				ChannelPrefix: prefix,
+				StreamName:    prefix,
+			})
+			defer bus.Close()
+			ctx := context.Background()
+
+			// 1. Repeated Subscribe + Unsubscribe across distinct dynamic namespaces must not leak b.slots or b.subs.
+			for i := 0; i < 25; i++ {
+				nsp := fmt.Sprintf("/dyn/%d", i)
+				if err := bus.Subscribe(ctx, "node-1", nsp, func(socketio.ClusterMessage) {}, func(socketio.ClusterResponse) {}); err != nil {
+					t.Fatalf("Subscribe(%s) failed: %v", nsp, err)
+				}
+				if err := bus.Unsubscribe(ctx, "node-1", nsp); err != nil {
+					t.Fatalf("Unsubscribe(%s) failed: %v", nsp, err)
+				}
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("after 25 subscribe/unsubscribe cycles, slot count = %d, want 0", n)
+			}
+
+			// 2. Failed Subscribe (already-canceled ctx) must also clean up slot entry.
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			err := bus.Subscribe(canceledCtx, "node-fail", "/fail-nsp", func(socketio.ClusterMessage) {}, func(socketio.ClusterResponse) {})
+			if err == nil {
+				t.Fatalf("expected Subscribe with canceled ctx to fail")
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("after failed Subscribe, slot count = %d, want 0", n)
+			}
+
+			// 3. Concurrent Subscribe/Unsubscribe on the same key must remain race-free and end with 0 slots.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				var wg sync.WaitGroup
+				for i := 0; i < 6; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_ = bus.Subscribe(ctx, "conc-node", "/conc", func(socketio.ClusterMessage) {}, func(socketio.ClusterResponse) {})
+						_ = bus.Unsubscribe(ctx, "conc-node", "/conc")
+					}()
+				}
+				wg.Wait()
+			}()
+			<-done
+			_ = bus.Unsubscribe(ctx, "conc-node", "/conc")
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("after concurrent subscribe/unsubscribe, slot count = %d, want 0", n)
+			}
+		})
+	}
+}
+
+func TestRedisBusUnsubscribeRespectsContextDeadline(t *testing.T) {
+	for _, mode := range []redisadapter.TransportMode{redisadapter.ModePubSub, redisadapter.ModeStreams} {
+		t.Run(string(mode), func(t *testing.T) {
+			flushTestRedis(t)
+			rdb := newRedisClient(t)
+			prefix := "test:unsubctx:" + string(mode)
+			bus := redisadapter.NewBus(rdb, nil, redisadapter.Config{
+				Mode:          mode,
+				ChannelPrefix: prefix,
+				StreamName:    prefix,
+				XReadBlock:    200 * time.Millisecond,
+			})
+			defer bus.Close()
+			ctx := context.Background()
+
+			inCallback := make(chan struct{}, 1)
+			releaseCallback := make(chan struct{})
+			if err := bus.Subscribe(ctx, "slow-node", "/slow", func(socketio.ClusterMessage) {
+				select {
+				case inCallback <- struct{}{}:
+				default:
+				}
+				<-releaseCallback
+			}, func(socketio.ClusterResponse) {}); err != nil {
+				t.Fatalf("Subscribe failed: %v", err)
+			}
+
+			// Trigger onMessage so the subscriber goroutine is blocked inside user callback.
+			if _, err := bus.Publish(ctx, socketio.ClusterMessage{
+				Type: socketio.MsgBroadcast,
+				UID:  socketio.EmitterUID,
+				NSP:  "/slow",
+			}); err != nil {
+				t.Fatalf("Publish failed: %v", err)
+			}
+			select {
+			case <-inCallback:
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for onMessage callback to start")
+			}
+
+			// Call Unsubscribe with a short deadline while callback is blocked: must return context.DeadlineExceeded promptly!
+			unsubCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			err := bus.Unsubscribe(unsubCtx, "slow-node", "/slow")
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Unsubscribe(blocked, 30ms) err=%v, want context.DeadlineExceeded", err)
+			}
+			if elapsed > 200*time.Millisecond {
+				t.Fatalf("Unsubscribe took %v, expected prompt return on ctx deadline", elapsed)
+			}
+
+			// Unblock callback and verify background goroutine exits cleanly.
+			close(releaseCallback)
+			time.Sleep(30 * time.Millisecond)
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("expected 0 slots after Unsubscribe, got %d", n)
+			}
+
+			// Also verify an already-canceled ctx returns ctx.Err() immediately without hanging.
+			if err := bus.Subscribe(ctx, "cancel-node", "/cancel-nsp", func(socketio.ClusterMessage) {}, func(socketio.ClusterResponse) {}); err != nil {
+				t.Fatalf("Subscribe(/cancel-nsp) failed: %v", err)
+			}
+			alreadyCanceled, cancelNow := context.WithCancel(ctx)
+			cancelNow()
+			if err := bus.Unsubscribe(alreadyCanceled, "cancel-node", "/cancel-nsp"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Unsubscribe(alreadyCanceled) err=%v, want context.Canceled", err)
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("expected 0 slots after canceled Unsubscribe, got %d", n)
+			}
+		})
 	}
 }

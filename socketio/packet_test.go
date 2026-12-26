@@ -143,6 +143,11 @@ func TestDecodeRejectsMalformedPackets(t *testing.T) {
 		`2[]`,                                    // EVENT array cannot be empty
 		`2{}`,                                    // EVENT payload must be array
 		`2null`,                                  // EVENT payload cannot be null
+		`2[null]`,                                // event name cannot be null
+		`2[true]`,                                // event name cannot be boolean
+		`2[false]`,                               // event name cannot be boolean
+		`2[{}]`,                                  // event name cannot be object
+		`2[[]]`,                                  // event name cannot be array
 		`42abc["message",1]`,                     // invalid non-numeric ack id
 		`2/`,                                     // missing payload
 		`2/admin,"not-an-array"`,                 // EVENT payload must be array
@@ -179,6 +184,50 @@ func TestDecodeRejectsMalformedPackets(t *testing.T) {
 		// namespace containing comma must fail encode
 		if _, err := EncodePacket(Packet{Type: PacketConnect, Namespace: "/a,b"}); err == nil {
 			t.Fatalf("expected error encoding namespace containing comma")
+		}
+	}
+}
+
+func TestNumericEventNameValidationAndJSNormalization(t *testing.T) {
+	// Non-string, non-number first elements must be rejected for EVENT (including null).
+	// Note: ACK payloads such as 3[null] ARE valid arrays per Socket.IO v5 spec.
+	for _, bad := range []string{`2[null]`, `2[true]`, `2[false]`, `2[{}]`, `2[[]]`} {
+		if _, err := DecodePacket(bad, ParserConfig{}); !errors.Is(err, ErrInvalidPayload) {
+			t.Fatalf("DecodePacket(%q) err=%v, want ErrInvalidPayload", bad, err)
+		}
+	}
+	if _, err := DecodePacket(`30[null]`, ParserConfig{}); err != nil {
+		t.Fatalf("DecodePacket(\"30[null]\") err=%v, want valid ACK array", err)
+	}
+
+	// Numeric event names must normalize identically to JS Number::toString(10).
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`2[0]`, "0"},
+		{`2[-0]`, "0"},
+		{`2[1]`, "1"},
+		{`2[1.0]`, "1"},
+		{`2[1.5]`, "1.5"},
+		{`2[-1.5]`, "-1.5"},
+		{`2[42]`, "42"},
+		{`2[1e3,"arg"]`, "1000"},
+		{`2[1e-6]`, "0.000001"},
+		{`2[1e-7]`, "1e-7"},
+		{`2[1e20]`, "100000000000000000000"},
+		{`2[1e21]`, "1e+21"},
+		{`2[-1e21]`, "-1e+21"},
+		{`2["1000"]`, "1000"},
+	}
+	for _, tc := range cases {
+		pkt, err := DecodePacket(tc.raw, ParserConfig{})
+		if err != nil {
+			t.Fatalf("DecodePacket(%q) unexpected err: %v", tc.raw, err)
+		}
+		got, _, ok := extractEventName(pkt.Data)
+		if !ok || got != tc.want {
+			t.Fatalf("extractEventName(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
 		}
 	}
 }
