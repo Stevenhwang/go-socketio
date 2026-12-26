@@ -892,7 +892,11 @@ func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, tr
 		return
 	}
 
-	supportsBin := r.URL.Query().Get("b64") == ""
+	// Match official engine.io/lib/transport.ts:109: supportsBinary = !(req._query && req._query.b64).
+	// Any non-empty b64 query parameter (including b64=0, b64=1, b64=false) disables native binary frames.
+	q := r.URL.Query()
+	b64Vals, hasB64 := q["b64"]
+	supportsBin := !hasB64 || len(b64Vals) == 0 || b64Vals[0] == ""
 	validWSReq := r.Header.Get("Sec-WebSocket-Key") != ""
 
 	if sid == "" {

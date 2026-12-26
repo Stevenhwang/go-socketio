@@ -113,3 +113,26 @@ func TestBinaryDepthAndLimitsValidation(t *testing.T) {
 		t.Fatalf("expected ErrTooManyAttachments, got %v", err)
 	}
 }
+
+func TestEmptyBinaryPayloadEncodeAndReconstruct(t *testing.T) {
+	empty := []byte{}
+	enc, err := EncodeEventPacket("/", false, 0, "empty-bin", []any{empty}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("EncodeEventPacket(empty []byte{}) failed: %v", err)
+	}
+	if len(enc.Binaries) != 1 || len(enc.Binaries[0]) != 0 {
+		t.Fatalf("expected 1 empty binary attachment, got %#v", enc.Binaries)
+	}
+	pkt, err := DecodePacket(enc.Header, ParserConfig{})
+	if err != nil || pkt.Type != PacketBinaryEvent || pkt.Attachments != 1 {
+		t.Fatalf("DecodePacket(%q) = (%+v, %v), want BINARY_EVENT with 1 attachment", enc.Header, pkt, err)
+	}
+	args, err := ReconstructPacketArgs(pkt.Data, enc.Binaries, DefaultMaxBinaryDepth)
+	if err != nil || len(args) != 2 {
+		t.Fatalf("ReconstructPacketArgs = (%#v, %v), want 2 args", args, err)
+	}
+	got, ok := args[1].([]byte)
+	if !ok || len(got) != 0 {
+		t.Fatalf("reconstructed empty binary arg = (%T, %x), want empty []byte", args[1], got)
+	}
+}

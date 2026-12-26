@@ -374,6 +374,109 @@ func TestWebSocketDirectTextBinaryB64AndClose(t *testing.T) {
 	}
 }
 
+func TestEmptyBase64BinaryMessageAndB64QueryParameterSemantics(t *testing.T) {
+	_, ts := newEchoTestServer(t, Config{
+		PingInterval: 5 * time.Second,
+		PingTimeout:  2 * time.Second,
+	})
+	ctx := context.Background()
+
+	// 1. Direct WebSocket across b64 parameter forms must match official engine.io/lib/transport.ts:109:
+	//    - absent b64 / empty ?b64= -> supportsBinary == true (raw WS binary frame)
+	//    - non-empty ?b64=0 / ?b64=1 / ?b64=false -> supportsBinary == false ("b<base64>" text frame)
+	wsCases := []struct {
+		name           string
+		query          string
+		wantNativeBin  bool
+		wantEmptyText  string
+		wantSampleText string
+	}{
+		{"absent", "", true, "", ""},
+		{"empty", "&b64=", true, "", ""},
+		{"b64=0", "&b64=0", false, "b", "bAQIDBA=="},
+		{"b64=1", "&b64=1", false, "b", "bAQIDBA=="},
+		{"b64=false", "&b64=false", false, "b", "bAQIDBA=="},
+	}
+	sampleBin := []byte{1, 2, 3, 4}
+	for _, tc := range wsCases {
+		t.Run("ws_"+tc.name, func(t *testing.T) {
+			ws, _, err := websocket.Dial(ctx, wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket"+tc.query, nil)
+			if err != nil {
+				t.Fatalf("dial (%s) failed: %v", tc.name, err)
+			}
+			defer ws.CloseNow()
+			if _, _, err := ws.Read(ctx); err != nil { // open
+				t.Fatalf("read open (%s): %v", tc.name, err)
+			}
+
+			// Send sample binary payload and verify response framing matches expected supportsBinary.
+			if tc.wantNativeBin {
+				if err := ws.Write(ctx, websocket.MessageBinary, sampleBin); err != nil {
+					t.Fatalf("write sample binary (%s): %v", tc.name, err)
+				}
+				mt, data, err := ws.Read(ctx)
+				if err != nil || mt != websocket.MessageBinary || !bytes.Equal(data, sampleBin) {
+					t.Fatalf("(%s) sample echo = (%v, %x, %v), want binary %x", tc.name, mt, data, err, sampleBin)
+				}
+				// Also verify 0-byte native binary frame works.
+				if err := ws.Write(ctx, websocket.MessageBinary, []byte{}); err != nil {
+					t.Fatalf("write empty binary (%s): %v", tc.name, err)
+				}
+				mt, data, err = ws.Read(ctx)
+				if err != nil || mt != websocket.MessageBinary || len(data) != 0 {
+					t.Fatalf("(%s) empty binary echo = (%v, %x, %v), want empty binary frame", tc.name, mt, data, err)
+				}
+			} else {
+				if err := ws.Write(ctx, websocket.MessageText, []byte("bAQIDBA==")); err != nil {
+					t.Fatalf("write sample base64 (%s): %v", tc.name, err)
+				}
+				mt, data, err := ws.Read(ctx)
+				if err != nil || mt != websocket.MessageText || string(data) != tc.wantSampleText {
+					t.Fatalf("(%s) sample echo = (%v, %q, %v), want text %q", tc.name, mt, string(data), err, tc.wantSampleText)
+				}
+				// Send empty base64 binary message "b" and verify it decodes & echoes "b" without closing!
+				if err := ws.Write(ctx, websocket.MessageText, []byte("b")); err != nil {
+					t.Fatalf("write empty base64 \"b\" (%s): %v", tc.name, err)
+				}
+				mt, data, err = ws.Read(ctx)
+				if err != nil || mt != websocket.MessageText || string(data) != tc.wantEmptyText {
+					t.Fatalf("(%s) empty base64 echo = (%v, %q, %v), want text %q", tc.name, mt, string(data), err, tc.wantEmptyText)
+				}
+			}
+		})
+	}
+
+	// 2. HTTP long-polling: send empty base64 binary message "b" via POST and verify GET echoes "b".
+	open := initPolling(t, ts.URL)
+	// Drain initial "6" noop from open packet.
+	drainResp, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling&sid=" + open.SID)
+	if err != nil {
+		t.Fatalf("initial poll GET failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, drainResp.Body)
+	drainResp.Body.Close()
+
+	postResp, err := http.Post(ts.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID, "text/plain;charset=UTF-8", strings.NewReader("b"))
+	if err != nil {
+		t.Fatalf("POST empty base64 \"b\" failed: %v", err)
+	}
+	postBody, _ := io.ReadAll(postResp.Body)
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK || string(postBody) != "ok" {
+		t.Fatalf("POST \"b\" = (%d, %q), want (200, \"ok\")", postResp.StatusCode, string(postBody))
+	}
+
+	echoResp, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling&sid=" + open.SID)
+	if err != nil {
+		t.Fatalf("poll GET echo failed: %v", err)
+	}
+	echoBody, _ := io.ReadAll(echoResp.Body)
+	echoResp.Body.Close()
+	if echoResp.StatusCode != http.StatusOK || string(echoBody) != "b" {
+		t.Fatalf("poll GET empty binary echo = (%d, %q), want (200, \"b\")", echoResp.StatusCode, string(echoBody))
+	}
+}
+
 func TestPollingToWebSocketUpgrade(t *testing.T) {
 	srv, ts := newEchoTestServer(t, Config{
 		PingInterval: 5 * time.Second,

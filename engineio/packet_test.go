@@ -67,6 +67,25 @@ func TestPacketBinaryEncodeDecode(t *testing.T) {
 	if decText.Type != PacketMessage || !decText.IsBinary || !bytes.Equal(decText.Data, raw) {
 		t.Fatalf("DecodePacketText(%q) = %+v, want %v", enc, decText, raw)
 	}
+
+	// Empty binary payload: supportsBinary=false -> "b", DecodePacketText("b") -> empty []byte{} (valid)
+	emptyPkt := BinaryPacket([]byte{})
+	encEmpty, binEmpty, isBinEmpty, err := EncodePacket(emptyPkt, false)
+	if err != nil || isBinEmpty || binEmpty != nil || encEmpty != "b" {
+		t.Fatalf("EncodePacket(empty binary, false) = (%q, %v, %v, %v), want (\"b\", nil, false, nil)", encEmpty, binEmpty, isBinEmpty, err)
+	}
+	decEmpty, err := DecodePacketText("b")
+	if err != nil || decEmpty.Type != PacketMessage || !decEmpty.IsBinary || len(decEmpty.Data) != 0 {
+		t.Fatalf("DecodePacketText(\"b\") = (%+v, %v), want empty binary packet", decEmpty, err)
+	}
+	encPayload, err := EncodePayload([]Packet{TextPacket(PacketMessage, "a"), emptyPkt})
+	if err != nil || encPayload != "4a\x1eb" {
+		t.Fatalf("EncodePayload with empty binary = (%q, %v), want \"4a\\x1eb\"", encPayload, err)
+	}
+	decPayload, err := DecodePayload(encPayload)
+	if err != nil || len(decPayload) != 2 || !decPayload[1].IsBinary || len(decPayload[1].Data) != 0 {
+		t.Fatalf("DecodePayload with empty binary = (%+v, %v), want 2 packets ending in empty binary", decPayload, err)
+	}
 }
 
 func TestPayloadEncodeDecode(t *testing.T) {
@@ -116,6 +135,9 @@ func TestPayloadAndPacketInvalidInputs(t *testing.T) {
 	}
 	if _, err := DecodePacketText("b***"); !errors.Is(err, ErrInvalidPacket) {
 		t.Fatalf("expected ErrInvalidPacket for invalid base64")
+	}
+	if _, err := DecodePacketText("b="); !errors.Is(err, ErrInvalidPacket) {
+		t.Fatalf("expected ErrInvalidPacket for malformed padding-only base64 \"b=\"")
 	}
 	if _, err := EncodePayload(nil); !errors.Is(err, ErrInvalidPacket) {
 		t.Fatalf("expected ErrInvalidPacket for empty EncodePayload")

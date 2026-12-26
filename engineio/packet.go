@@ -83,7 +83,7 @@ func EncodeOpenPacket(p OpenPayload) (Packet, error) {
 // When pkt.IsBinary is true:
 //   - supportsBinary=true returns raw binary bytes (WebSocket binary frame).
 //   - supportsBinary=false returns "b<standard-base64>" as a text frame (HTTP
-//     long-polling or WebSocket with b64=1).
+//     long-polling or WebSocket with a non-empty b64 parameter; empty payload encodes as "b").
 //
 // For plaintext packets, it returns "<type>[<data>]" with isBinary=false.
 func EncodePacket(pkt Packet, supportsBinary bool) (text string, binary []byte, isBinary bool, err error) {
@@ -126,7 +126,16 @@ func DecodePacketText(raw string) (Packet, error) {
 		return Packet{}, ErrInvalidPacket
 	}
 	if raw[0] == 'b' {
-		trimmed := strings.TrimRight(raw[1:], "=")
+		payload := raw[1:]
+		// Match official engine.io-parser/lib/decodePacket.ts:20-26: "b" decodes to an empty binary message.
+		if payload == "" {
+			return Packet{
+				Type:     PacketMessage,
+				Data:     []byte{},
+				IsBinary: true,
+			}, nil
+		}
+		trimmed := strings.TrimRight(payload, "=")
 		if len(trimmed) == 0 {
 			return Packet{}, ErrInvalidPacket
 		}
