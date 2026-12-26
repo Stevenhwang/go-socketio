@@ -1,0 +1,15 @@
+{
+  "name": "go-socketio-interop",
+  "private": true,
+  "type": "module",
+  "description": "Isolated npm harness for official Socket.IO/Engine.IO compliance suites and JS client interop tests",
+  "dependencies": {
+    "engine.io-client": "^6.6.9",
+    "socket.io-client": "^4.8.4",
+    "mocha": "^10.6.0",
+    "chai": "^4.5.0",
+    "chai-string": "^1.5.0",
+    "node-fetch": "^3.3.2",
+    "ws": "^8.23.0"
+  }
+}

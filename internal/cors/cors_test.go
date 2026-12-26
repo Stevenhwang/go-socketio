@@ -1,0 +1,104 @@
+package cors
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestCORS_Disabled(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/socket.io/", nil)
+	req.Header.Set("Origin", "https://example.com")
+	rec := httptest.NewRecorder()
+
+	if Apply(rec, req, nil) {
+		t.Fatal("expected isPreflight=false when cfg is nil")
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected no ACAO header, got %q", got)
+	}
+}
+
+func TestCORS_WildcardWithoutCredentials(t *testing.T) {
+	cfg := &Config{AllowOrigins: []string{"*"}}
+	req := httptest.NewRequest(http.MethodGet, "/socket.io/", nil)
+	req.Header.Set("Origin", "https://example.com")
+	rec := httptest.NewRecorder()
+
+	if Apply(rec, req, cfg) {
+		t.Fatal("expected isPreflight=false for GET")
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected '*', got %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Fatalf("expected no credentials header, got %q", got)
+	}
+}
+
+func TestCORS_WildcardWithCredentialsEchoesOrigin(t *testing.T) {
+	cfg := &Config{
+		AllowOrigins:     []string{"*"},
+		AllowCredentials: true,
+		ExposeHeaders:    []string{"X-Custom"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/socket.io/", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	rec := httptest.NewRecorder()
+
+	Apply(rec, req, cfg)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("expected echoed origin, got %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("expected credentials=true, got %q", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("expected Vary=Origin, got %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-Custom" {
+		t.Fatalf("expected expose header, got %q", got)
+	}
+}
+
+func TestCORS_Preflight(t *testing.T) {
+	cfg := &Config{
+		AllowOrigins: []string{"https://allowed.com"},
+		AllowHeaders: []string{"Content-Type", "X-Token"},
+		MaxAge:       10 * time.Second,
+	}
+	req := httptest.NewRequest(http.MethodOptions, "/socket.io/?EIO=4&transport=polling", nil)
+	req.Header.Set("Origin", "https://allowed.com")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "X-Token")
+	rec := httptest.NewRecorder()
+
+	if !Apply(rec, req, cfg) {
+		t.Fatal("expected isPreflight=true for OPTIONS")
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://allowed.com" {
+		t.Fatalf("unexpected ACAO: %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
+		t.Fatalf("unexpected ACAM: %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Content-Type, X-Token" {
+		t.Fatalf("unexpected ACAH: %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Max-Age"); got != "10" {
+		t.Fatalf("unexpected Max-Age: %q", got)
+	}
+}
+
+func TestCORS_DisallowedOrigin(t *testing.T) {
+	cfg := &Config{AllowOrigins: []string{"https://allowed.com"}}
+	req := httptest.NewRequest(http.MethodGet, "/socket.io/", nil)
+	req.Header.Set("Origin", "https://evil.com")
+	rec := httptest.NewRecorder()
+
+	Apply(rec, req, cfg)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty ACAO for disallowed origin, got %q", got)
+	}
+}
