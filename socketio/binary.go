@@ -146,81 +146,46 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 	if v == nil {
 		return nil, nil
 	}
+	return extractBinaryReflect(reflect.ValueOf(v), buffers, depth, maxDepth)
+}
 
-	switch val := v.(type) {
-	case Binary:
-		if val == nil {
-			return nil, nil
-		}
-		cp := make([]byte, len(val))
-		copy(cp, val)
-		num := len(*buffers)
-		*buffers = append(*buffers, cp)
-		return binaryPlaceholder{Placeholder: true, Num: num}, nil
-	case []byte:
-		if val == nil {
-			return nil, nil
-		}
-		cp := make([]byte, len(val))
-		copy(cp, val)
-		num := len(*buffers)
-		*buffers = append(*buffers, cp)
-		return binaryPlaceholder{Placeholder: true, Num: num}, nil
-	case json.RawMessage:
-		var decoded any
-		if err := unmarshalPreserveNumbers(val, &decoded); err != nil {
-			return nil, err
-		}
-		return extractBinaryValue(decoded, buffers, depth+1, maxDepth)
-	case []any:
-		return extractBinarySlice(val, buffers, depth, maxDepth)
-	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		out := make(map[string]any, len(val))
-		for _, k := range keys {
-			ev, err := extractBinaryValue(val[k], buffers, depth+1, maxDepth)
-			if err != nil {
-				return nil, err
-			}
-			out[k] = ev
-		}
-		return out, nil
-	case string, bool, int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
-		return val, nil
+func extractBinaryReflect(rv reflect.Value, buffers *[][]byte, depth, maxDepth int) (any, error) {
+	if depth > maxDepth {
+		return nil, ErrMaxDepthExceeded
 	}
-
-	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+	if !rv.IsValid() {
+		return nil, nil
+	}
+	if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && rv.IsNil() {
+		return nil, nil
+	}
+	if !rv.CanInterface() {
 		return nil, nil
 	}
 
-	// Respect custom JSON / text marshalers BEFORE dereferencing pointers so pointer-receiver
-	// implementations like (*T).MarshalJSON() are preserved (matching encoding/json.Marshal).
-	if _, ok := v.(json.Marshaler); ok {
-		raw, err := marshalNoEscape(v)
-		if err != nil {
-			return nil, err
-		}
-		return json.RawMessage(raw), nil
-	}
-	if _, ok := v.(encoding.TextMarshaler); ok {
-		raw, err := marshalNoEscape(v)
+	// Respect custom JSON / text marshalers BEFORE dereferencing pointers, matching Go's
+	// encoding/json.Marshal rule: a marshaler is invoked iff rv itself implements it,
+	// OR rv is addressable (rv.CanAddr()) and its pointer implements it.
+	if target, ok := activeMarshalerTarget(rv); ok {
+		raw, err := marshalNoEscape(target)
 		if err != nil {
 			return nil, err
 		}
 		return json.RawMessage(raw), nil
 	}
 
+	if rv.Kind() == reflect.Interface {
+		return extractBinaryReflect(rv.Elem(), buffers, depth, maxDepth)
+	}
 	if rv.Kind() == reflect.Pointer {
-		return extractBinaryValue(rv.Elem().Interface(), buffers, depth, maxDepth)
+		// Pass rv.Elem() directly (not .Interface()) to preserve CanAddr() for nested fields.
+		return extractBinaryReflect(rv.Elem(), buffers, depth, maxDepth)
+	}
+	if !rv.CanInterface() && rv.Kind() != reflect.Struct {
+		return nil, nil
 	}
 
-	if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+	if rv.Type() == reflect.TypeOf(Binary(nil)) || (rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8) {
 		if rv.IsNil() {
 			return nil, nil
 		}
@@ -240,7 +205,7 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 		n := rv.Len()
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			ev, err := extractBinaryValue(rv.Index(i).Interface(), buffers, depth+1, maxDepth)
+			ev, err := extractBinaryReflect(rv.Index(i), buffers, depth+1, maxDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -256,7 +221,7 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
 		out := make(map[string]any, len(keys))
 		for _, k := range keys {
-			ev, err := extractBinaryValue(rv.MapIndex(k).Interface(), buffers, depth+1, maxDepth)
+			ev, err := extractBinaryReflect(rv.MapIndex(k), buffers, depth+1, maxDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -275,65 +240,136 @@ func extractBinaryValue(v any, buffers *[][]byte, depth, maxDepth int) (any, err
 		return binaryPlaceholder{Placeholder: true, Num: num}, nil
 	}
 	if rv.Kind() == reflect.Struct {
-		raw, err := marshalNoEscape(v)
-		if err != nil {
-			return nil, err
-		}
 		visited := make(map[reflect.Type]bool)
-		if containsBinaryType(rv.Type(), visited) {
+		if valueContainsBinary(rv, visited) {
 			out := make(map[string]any)
 			if err := extractStructFields(rv, out, buffers, depth+1, maxDepth); err != nil {
 				return nil, err
 			}
 			return out, nil
 		}
+		raw, err := marshalNoEscape(rv.Interface())
+		if err != nil {
+			return nil, err
+		}
 		return json.RawMessage(raw), nil
 	}
 
-	return v, nil
+	return rv.Interface(), nil
 }
 
-func containsBinaryType(t reflect.Type, visited map[reflect.Type]bool) bool {
-	if t == nil {
-		return false
+// activeMarshalerTarget returns the exact value (either rv.Addr().Interface() for an
+// addressable value with a pointer-receiver marshaler, or rv.Interface() for a direct
+// marshaler) that Go's encoding/json.Marshal will invoke, or (nil, false) if none applies.
+func activeMarshalerTarget(rv reflect.Value) (any, bool) {
+	if !rv.IsValid() || !rv.CanInterface() {
+		return nil, false
 	}
-	if visited[t] {
-		return false
+	if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && rv.IsNil() {
+		return nil, false
 	}
-	visited[t] = true
+	if rv.Kind() != reflect.Pointer && rv.CanAddr() && rv.Addr().CanInterface() {
+		addr := rv.Addr().Interface()
+		if _, ok := addr.(json.Marshaler); ok {
+			return addr, true
+		}
+		if _, ok := addr.(encoding.TextMarshaler); ok {
+			return addr, true
+		}
+	}
+	val := rv.Interface()
+	if _, ok := val.(json.Marshaler); ok {
+		return val, true
+	}
+	if _, ok := val.(encoding.TextMarshaler); ok {
+		return val, true
+	}
+	return nil, false
+}
 
-	if t == reflect.TypeOf(Binary(nil)) || (t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8) {
-		return true
+// valueContainsBinary reports whether rv (given its runtime pointerness and addressability)
+// will contain any binary attachment when encoded without a custom marshaler.
+func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
+	if !rv.IsValid() {
+		return false
 	}
-	if t.Kind() == reflect.Interface {
-		return true
+	if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && rv.IsNil() {
+		return false
+	}
+	if _, ok := activeMarshalerTarget(rv); ok {
+		return false
+	}
+	if rv.Kind() == reflect.Interface {
+		return valueContainsBinary(rv.Elem(), visited)
+	}
+	if rv.Kind() == reflect.Pointer {
+		return valueContainsBinary(rv.Elem(), visited)
+	}
+	t := rv.Type()
+	if t == reflect.TypeOf(Binary(nil)) || (t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8) {
+		return !rv.IsNil()
 	}
 	if t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 {
-		return true
+		return rv.Len() > 0
 	}
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return containsBinaryType(t.Elem(), visited)
-	case reflect.Map:
-		return containsBinaryType(t.Elem(), visited)
-	case reflect.Struct:
-		if reflect.PointerTo(t).Implements(jsonMarshalerType) || t.Implements(jsonMarshalerType) ||
-			reflect.PointerTo(t).Implements(textMarshalerType) || t.Implements(textMarshalerType) {
+	if t.Kind() == reflect.Struct {
+		if visited[t] {
 			return false
 		}
-		for i := 0; i < t.NumField(); i++ {
-			if containsBinaryType(t.Field(i).Type, visited) {
+		visited[t] = true
+		defer delete(visited, t)
+		for i := 0; i < rv.NumField(); i++ {
+			sf := t.Field(i)
+			if sf.Tag.Get("json") == "-" {
+				continue
+			}
+			// Embedded anonymous structs are flattened even if unexported.
+			if sf.Anonymous && sf.Tag.Get("json") == "" {
+				fv := rv.Field(i)
+				if fv.Kind() == reflect.Pointer {
+					if fv.IsNil() {
+						continue
+					}
+					fv = fv.Elem()
+				}
+				if fv.Kind() == reflect.Struct {
+					if valueContainsBinary(fv, visited) {
+						return true
+					}
+					continue
+				}
+			}
+			if sf.PkgPath != "" {
+				continue
+			}
+			if valueContainsBinary(rv.Field(i), visited) {
 				return true
 			}
 		}
+		return false
+	}
+	if !rv.CanInterface() {
+		return false
+	}
+	if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		for i := 0; i < rv.Len(); i++ {
+			if valueContainsBinary(rv.Index(i), visited) {
+				return true
+			}
+		}
+		return false
+	}
+	if t.Kind() == reflect.Map && t.Key().Kind() == reflect.String {
+		iter := rv.MapRange()
+		for iter.Next() {
+			if valueContainsBinary(iter.Value(), visited) {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
-
-var (
-	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
-)
 
 func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte, depth, maxDepth int) error {
 	if depth > maxDepth {
@@ -397,7 +433,13 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 				out[name] = nil
 				continue
 			}
-			raw, err := marshalNoEscape(fv.Interface())
+			target := fv
+			if mt, ok := activeMarshalerTarget(fv); ok {
+				if mv := reflect.ValueOf(mt); mv.IsValid() && mv.CanInterface() {
+					target = mv
+				}
+			}
+			raw, err := marshalNoEscape(target.Interface())
 			if err != nil {
 				return err
 			}
@@ -413,7 +455,7 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 			continue
 		}
 
-		ev, err := extractBinaryValue(fv.Interface(), buffers, depth+1, maxDepth)
+		ev, err := extractBinaryReflect(fv, buffers, depth+1, maxDepth)
 		if err != nil {
 			return err
 		}
@@ -441,19 +483,8 @@ func isEmptyJSONValue(v reflect.Value) bool {
 }
 
 func isCustomJSONOrTextMarshaler(v reflect.Value) bool {
-	if !v.IsValid() || !v.CanInterface() {
-		return false
-	}
-	if (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && v.IsNil() {
-		return false
-	}
-	if _, ok := v.Interface().(json.Marshaler); ok {
-		return true
-	}
-	if _, ok := v.Interface().(encoding.TextMarshaler); ok {
-		return true
-	}
-	return false
+	_, ok := activeMarshalerTarget(v)
+	return ok
 }
 
 func isByteSliceValue(v reflect.Value) bool {

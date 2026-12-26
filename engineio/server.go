@@ -1034,7 +1034,7 @@ func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, tr
 		}
 
 		var sockPtr atomic.Pointer[Socket]
-		wsTr := newWSTransport(conn, supportsBin, s.rc.cfg.MaxHTTPBufferSize, s.rc.maxPayloadUnlimited,
+		wsTr := newWSTransport(conn, supportsBin, rc.cfg.MaxHTTPBufferSize, rc.maxPayloadUnlimited,
 			func(tr *wsTransport, pkt Packet) {
 				if sock := sockPtr.Load(); sock != nil {
 					select {

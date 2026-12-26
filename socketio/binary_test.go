@@ -275,3 +275,95 @@ func TestBinaryStructStringTagMatchesStdlibJSON(t *testing.T) {
 		}
 	}
 }
+
+type ptrReceiverBinStruct struct {
+	Blob []byte `json:"blob"`
+	Name string `json:"name"`
+}
+
+func (p *ptrReceiverBinStruct) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"custom": "ptr:" + p.Name})
+}
+
+type ptrReceiverTextBinStruct struct {
+	Blob []byte `json:"blob"`
+	Name string `json:"name"`
+}
+
+func (p *ptrReceiverTextBinStruct) MarshalText() ([]byte, error) {
+	return []byte("text:" + p.Name), nil
+}
+
+func TestPointerReceiverMarshalerValueVsAddressableMatchingStdlib(t *testing.T) {
+	// 1. Non-pointer value T{Blob: []byte{1,2,3}} where ONLY (*T).MarshalJSON() exists:
+	//    Go encoding/json does NOT call (*T).MarshalJSON on a non-addressable value T,
+	//    so fields are marshaled normally -> Blob MUST be extracted as a binary attachment!
+	valT := ptrReceiverBinStruct{Blob: []byte{1, 2, 3}, Name: "x"}
+	encVal, err := EncodeEventPacket("/", false, 0, "ev", []any{valT}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("EncodeEventPacket(val T) failed: %v", err)
+	}
+	if len(encVal.Binaries) != 1 || !bytes.Equal(encVal.Binaries[0], []byte{1, 2, 3}) {
+		t.Fatalf("val T must extract Blob as binary attachment, got header=%q binaries=%#v", encVal.Header, encVal.Binaries)
+	}
+	wantValHdr := `51-["ev",{"blob":{"_placeholder":true,"num":0},"name":"x"}]`
+	if encVal.Header != wantValHdr {
+		t.Fatalf("val T header = %q, want %q", encVal.Header, wantValHdr)
+	}
+
+	// 2. Pointer &T{Blob: []byte{1,2,3}} -> Go encoding/json DOES call (*T).MarshalJSON()!
+	ptrT := &ptrReceiverBinStruct{Blob: []byte{1, 2, 3}, Name: "x"}
+	encPtr, err := EncodeEventPacket("/", false, 0, "ev", []any{ptrT}, ParserConfig{})
+	if err != nil || len(encPtr.Binaries) != 0 || encPtr.Header != `2["ev",{"custom":"ptr:x"}]` {
+		t.Fatalf("&T = (%q, bins=%#v, err=%v), want non-binary custom JSON", encPtr.Header, encPtr.Binaries, err)
+	}
+
+	// 3. Non-pointer value TextT vs pointer &TextT where ONLY (*TextT).MarshalText() exists.
+	valText := ptrReceiverTextBinStruct{Blob: []byte{4, 5}, Name: "y"}
+	encTextVal, err := EncodeEventPacket("/", false, 0, "ev", []any{valText}, ParserConfig{})
+	if err != nil || len(encTextVal.Binaries) != 1 || !bytes.Equal(encTextVal.Binaries[0], []byte{4, 5}) {
+		t.Fatalf("val TextT = (%q, bins=%#v, err=%v), want binary attachment", encTextVal.Header, encTextVal.Binaries, err)
+	}
+	ptrText := &ptrReceiverTextBinStruct{Blob: []byte{4, 5}, Name: "y"}
+	encTextPtr, err := EncodeEventPacket("/", false, 0, "ev", []any{ptrText}, ParserConfig{})
+	if err != nil || len(encTextPtr.Binaries) != 0 || encTextPtr.Header != `2["ev","text:y"]` {
+		t.Fatalf("&TextT = (%q, bins=%#v, err=%v), want `2[\"ev\",\"text:y\"]`", encTextPtr.Header, encTextPtr.Binaries, err)
+	}
+
+	// 4. Non-pointer Outer{Inner: T{...}} vs pointer &Outer{Inner: T{...}} (Outer also has its own []byte).
+	type OuterWithBlob struct {
+		Own   []byte               `json:"own"`
+		Inner ptrReceiverBinStruct `json:"inner"`
+	}
+	outerVal := OuterWithBlob{Own: []byte{9}, Inner: valT}
+	encOuterVal, err := EncodeEventPacket("/", false, 0, "ev", []any{outerVal}, ParserConfig{})
+	if err != nil || len(encOuterVal.Binaries) != 2 {
+		t.Fatalf("val OuterWithBlob = (%q, bins=%#v, err=%v), want 2 binaries (own + inner.blob)", encOuterVal.Header, encOuterVal.Binaries, err)
+	}
+
+	outerPtr := &OuterWithBlob{Own: []byte{9}, Inner: valT}
+	encOuterPtr, err := EncodeEventPacket("/", false, 0, "ev", []any{outerPtr}, ParserConfig{})
+	if err != nil || len(encOuterPtr.Binaries) != 1 || !bytes.Equal(encOuterPtr.Binaries[0], []byte{9}) {
+		t.Fatalf("&OuterWithBlob = (%q, bins=%#v, err=%v), want 1 binary (own only)", encOuterPtr.Header, encOuterPtr.Binaries, err)
+	}
+	wantOuterPtrHdr := `51-["ev",{"inner":{"custom":"ptr:x"},"own":{"_placeholder":true,"num":0}}]`
+	if encOuterPtr.Header != wantOuterPtrHdr {
+		t.Fatalf("&OuterWithBlob header = %q, want %q", encOuterPtr.Header, wantOuterPtrHdr)
+	}
+
+	// 5. Slice []T{valT}: slice elements ARE addressable in encoding/json -> calls (*T).MarshalJSON()!
+	encSlice, err := EncodeEventPacket("/", false, 0, "ev", []any{[]ptrReceiverBinStruct{valT}}, ParserConfig{})
+	if err != nil || len(encSlice.Binaries) != 0 || encSlice.Header != `2["ev",[{"custom":"ptr:x"}]]` {
+		t.Fatalf("[]T{v} = (%q, bins=%#v, err=%v), want `2[\"ev\",[{\"custom\":\"ptr:x\"}]]`", encSlice.Header, encSlice.Binaries, err)
+	}
+
+	// 6. Map map[string]T{"k": valT}: map values are NOT addressable in encoding/json -> extracts Blob as binary!
+	encMap, err := EncodeEventPacket("/", false, 0, "ev", []any{map[string]ptrReceiverBinStruct{"k": valT}}, ParserConfig{})
+	if err != nil || len(encMap.Binaries) != 1 || !bytes.Equal(encMap.Binaries[0], []byte{1, 2, 3}) {
+		t.Fatalf("map[string]T = (%q, bins=%#v, err=%v), want 1 binary", encMap.Header, encMap.Binaries, err)
+	}
+	wantMapHdr := `51-["ev",{"k":{"blob":{"_placeholder":true,"num":0},"name":"x"}}]`
+	if encMap.Header != wantMapHdr {
+		t.Fatalf("map[string]T header = %q, want %q", encMap.Header, wantMapHdr)
+	}
+}

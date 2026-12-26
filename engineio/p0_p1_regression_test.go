@@ -385,13 +385,14 @@ func TestEngineIOConcurrentSetPathAndServeHTTPNoRace(t *testing.T) {
 		}(w)
 	}
 
-	// Reader goroutines concurrently invoking ServeHTTP and ServeHTTP via HTTP client.
+	// Reader goroutines concurrently invoking ServeHTTP, direct WebSocket handshakes, and HTTP requests.
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	for c := 0; c < 4; c++ {
 		wg.Add(1)
-		go func() {
+		go func(id int) {
 			defer wg.Done()
+			ctx := context.Background()
 			for i := 0; i < 40; i++ {
 				req := httptest.NewRequest(http.MethodGet, "http://example.com"+paths[i%len(paths)]+"/?EIO=4&transport=polling", nil)
 				rec := httptest.NewRecorder()
@@ -401,8 +402,16 @@ func TestEngineIOConcurrentSetPathAndServeHTTPNoRace(t *testing.T) {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
+				// Direct WebSocket handshake while SetPath is running concurrently (covers line 1037+).
+				if id < 2 {
+					ws, _, err := websocket.Dial(ctx, wsURL(ts.URL)+paths[i%len(paths)]+"/?EIO=4&transport=websocket", nil)
+					if err == nil {
+						_, _, _ = ws.Read(ctx)
+						_ = ws.CloseNow()
+					}
+				}
 			}
-		}()
+		}(c)
 	}
 
 	time.Sleep(60 * time.Millisecond)
