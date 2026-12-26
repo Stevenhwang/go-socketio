@@ -1,35 +1,37 @@
-# 使用与部署指南
+# Integration & Deployment Guide
 
-本文档面向准备将 `go-socketio` 接入实际项目的开发者，涵盖客户端对接、分层鉴权、并发模型、连接状态恢复、Redis 集群部署与常见问题排查。具体字段与方法签名见 [api.md](api.md)。
+**English** | [简体中文](guide.zh-CN.md)
+
+This guide covers integrating `go-socketio` into production Go applications: client compatibility, layered authentication, concurrency model, Connection State Recovery, Redis cluster topologies, and FAQ. For exact types and method signatures, see [api.md](api.md).
 
 ---
 
-## 1. 客户端兼容与前端对接
+## 1. Client Compatibility & Frontend Integration
 
-`go-socketio` 仅实现 **Engine.IO v4**（`EIO=4`，拒绝 `EIO=3`）与 **Socket.IO v5**。
+`go-socketio` implements **Engine.IO v4** (`EIO=4`, rejects `EIO=3`) and **Socket.IO v5** exclusively.
 
-### 1.1 客户端版本兼容
+### 1.1 Compatible Client Versions
 
-| 服务端包 | 推荐 JS 客户端 | 说明 |
+| Server Package | Recommended JS Client | Capabilities |
 | --- | --- | --- |
-| `github.com/Stevenhwang/go-socketio/socketio` | `socket.io-client@4.x` | 完整支持长轮询、直连 WS、升级、鉴权、二进制事件/ACK、连接状态恢复 |
-| `github.com/Stevenhwang/go-socketio/engineio` | `engine.io-client@6.x` | 完整支持长轮询、直连 WS、`forceBase64` 与升级 |
+| `github.com/Stevenhwang/go-socketio/socketio` | `socket.io-client@4.x` | Long-polling, direct WS, upgrade, auth, binary events/ACKs, Connection State Recovery |
+| `github.com/Stevenhwang/go-socketio/engineio` | `engine.io-client@6.x` | Long-polling, direct WS, `forceBase64`, and transport upgrade |
 
-安装服务端包：
+Install the server package:
 
 ```bash
 go get github.com/Stevenhwang/go-socketio@latest
 ```
 
-### 1.2 前端连接示例（`socket.io-client@4`）
+### 1.2 Frontend Connection Example (`socket.io-client@4`)
 
 ```js
 import { io } from "socket.io-client";
 
 const socket = io("https://api.example.com", {
-  path: "/socket.io",                  // 与服务端 Config.Path 保持一致
-  auth: { token: "jwt-token-here" },   // 在服务端通过 sock.Handshake().DecodeAuth(&dst) 读取
-  transports: ["polling", "websocket"], // 默认先 polling 后升级 WS；也可仅用 ["websocket"]
+  path: "/socket.io",                  // must match server Config.Path
+  auth: { token: "jwt-token-here" },   // read on server via sock.Handshake().DecodeAuth(&dst)
+  transports: ["polling", "websocket"], // defaults to polling -> WS upgrade; or use ["websocket"]
 });
 
 socket.on("connect", () => {
@@ -37,68 +39,68 @@ socket.on("connect", () => {
 });
 
 socket.on("connect_error", (err) => {
-  // 对应服务端 ConnectError：err.message 与结构化 err.data
+  // matches server ConnectError: err.message and structured err.data
   console.error(err.message, err.data);
 });
 
-// 二进制发送（自动触发 Socket.IO v5 BINARY_EVENT / BINARY_ACK）；
-// 回调接收全部多参数 ACK；await emitWithAck(...) 仅返回第一个 ACK 参数（与官方客户端一致）
+// Binary emit (triggers Socket.IO v5 BINARY_EVENT / BINARY_ACK);
+// callback receives all multi-arg ACKs; await emitWithAck(...) resolves only the first ACK arg
 socket.emit("file", new Uint8Array([1, 2, 3]), (status, size) => console.log(status, size));
 const firstArg = await socket.emitWithAck("ping");
 ```
 
-> **自定义路径注意**：若修改了 `Config.Path`（例如 `Path: "/ws"`），服务端会自动补全前导 `/`，前端也必须传入相同的 `path: "/ws"`。运行期也可调用 `io.SetPath("/ws")` 动态切换路径，服务端会同步更新底层 Engine.IO 路由并立即生效。
+> **Custom paths**: If you customize `Config.Path` (for example `Path: "/ws"`), the server normalizes a leading `/` and the frontend must pass the matching `path: "/ws"`. You can also call `io.SetPath("/ws")` at runtime to update both the Socket.IO and underlying Engine.IO routing immediately.
 
 ---
 
-## 2. 四层中间件与鉴权执行顺序
+## 2. Four-Layer Middleware & Auth Execution Order
 
-一次 HTTP / WebSocket 连接请求在服务端严格按以下顺序处理：
+Every incoming HTTP / WebSocket connection request executes in this exact order:
 
 ```text
-路径匹配 (PathMatches)
-  → 1. Origin 语法校验（非法控制字符直接 400 INVALID_ORIGIN）
-  → 2. CORS 响应头写入 & OPTIONS 预检处理
-  → 3. Engine.IO HTTPMiddleware（可写自定义状态码/响应头/JSON，return true 立即终止）
-  → 4. Engine.IO RequestMiddleware（Server.Use，返回非 nil 时 400 Bad Request / code 3 `MIDDLEWARE_FAILURE`）
-  → 5. Engine.IO verify（Transport、CheckOrigin、SID、EIO=4、AllowRequestWithContext / GenerateIDWithContext）
-  → 6. Socket.IO Namespace.Use（连接鉴权，返回 ConnectError 下发 44{message, data} CONNECT_ERROR）
-  → 7. Socket.IO OnConnection 建立连接
-  → 8. Socket.IO Socket.Use（每条入站事件执行，返回错误触发 Socket.OnError）
+Path match (PathMatches)
+  → 1. Origin syntax validation (control chars rejected with 400 INVALID_ORIGIN)
+  → 2. CORS response headers & OPTIONS preflight handling
+  → 3. Engine.IO HTTPMiddleware (may write custom status/headers/JSON; return true to halt)
+  → 4. Engine.IO RequestMiddleware (Server.Use; non-nil error returns 400 Bad Request / code 3 MIDDLEWARE_FAILURE)
+  → 5. Engine.IO verify (Transport, CheckOrigin, SID, EIO=4, AllowRequestWithContext / GenerateIDWithContext)
+  → 6. Socket.IO Namespace.Use (connection auth; ConnectError emits 44{message, data} CONNECT_ERROR)
+  → 7. Socket.IO OnConnection established
+  → 8. Socket.IO Socket.Use (runs on every inbound event; error routes to Socket.OnError)
 ```
 
-### 2.1 各层适用场景
+### 2.1 When to Use Each Layer
 
-1. **`HTTPMiddleware`（`engineio.Config.HTTPMiddlewares` / `Server.UseHTTP` / `socketio.Config.HTTPMiddlewares` / `socketio.Server.UseHTTP`）**
-   - 适用：IP 白名单、限流（429）、统一安全头、拦截所有 `/socket.io/*` 请求并返回自定义 JSON。
-   - 注意：执行在 CORS 写入之后，因此返回自定义 401/403 响应时浏览器仍可正常读取响应体。
-2. **`RequestMiddleware`（`engineio.Server.Use`）与 `AllowRequestWithContext` / `GenerateIDWithContext`**
-   - 适用：协议层握手前拦截、基于 `context.Context` 查 Redis/DB 校验握手或生成自定义 `sid`（`Server.Shutdown` 会自动取消传入的 `ctx`）。
-3. **`Namespace.Use`（`socketio.Server.Use` / `Namespace.Use`）**
-   - 适用：业务级连接鉴权（JWT、Cookie、房间权限）。返回 `*socketio.ConnectError` 可携带结构化 `Data`（如 `{"code": 401}`），前端 `connect_error` 可直接读取 `err.data`。
-4. **`Socket.Use`（`Socket.Use`）**
-   - 适用：逐事件参数校验、事件级限流。返回 `error` 将中止该事件回调，并触发该 `Socket` 注册的 `OnError`。
+1. **`HTTPMiddleware` (`engineio.Config.HTTPMiddlewares` / `Server.UseHTTP` / `socketio.Config.HTTPMiddlewares` / `socketio.Server.UseHTTP`)**
+   - Best for: IP allowlists, rate limiting (429), security headers, intercepting `/socket.io/*` with custom JSON responses.
+   - Runs after CORS headers are applied, so browsers can read custom 401/403 response bodies on cross-origin requests.
+2. **`RequestMiddleware` (`engineio.Server.Use`) & `AllowRequestWithContext` / `GenerateIDWithContext`**
+   - Best for: transport-level handshake gating and async Redis/DB validation or custom `sid` generation using `context.Context` (automatically canceled on `Server.Shutdown`).
+3. **`Namespace.Use` (`socketio.Server.Use` / `Namespace.Use`)**
+   - Best for: application-level connection auth (JWT, cookies, room permissions). Returning `*socketio.ConnectError` carries structured `Data` (e.g. `{"code": 401}`) accessible on the frontend via `err.data`.
+4. **`Socket.Use` (`Socket.Use`)**
+   - Best for: per-event payload validation and per-event rate limiting. Returning an `error` aborts the event callback and fires `Socket.OnError`.
 
 ---
 
-## 3. 并发模型与优雅停机
+## 3. Concurrency Model & Graceful Shutdown
 
-### 3.1 事件顺序与 `EmitWithAck`
+### 3.1 Event Ordering & `EmitWithAck`
 
-- 每个 `Socket` 拥有独立的按需启动 FIFO 事件队列：**来自同一客户端的 `EVENT` 与 `BINARY_EVENT` 严格按发送顺序串行执行**。
-- 入站 `ACK` / `BINARY_ACK` 由底层即时分发，因此**在 `s.On(...)` 回调内部可以直接同步调用 `sock.EmitWithAck(...)` 或 `sock.Local().EmitWithAck(...)`**，不会阻塞传输层也不会死锁。
-- 在 `OnDisconnecting` 回调期间 `sock.Connected()` 仍为 `true` 且房间尚未清理，可调用 `sock.Emit("goodbye", reason)` 发送离线通知（客户端断开或传输异常关闭时下发；服务端主动 `Disconnect(false)` 按官方语义先发 `41` 再触发回调）；期间调用 `Join` / `Leave` / `Disconnect` 会返回 `ErrNotConnected` 以防重入。
-- 广播、房间操作、`SetData` / `GetData` 均并发安全，可在任意 goroutine（如后台任务、HTTP Handler）中调用。
+- Each `Socket` has an on-demand FIFO event queue: **inbound `EVENT` and `BINARY_EVENT` packets from the same client execute strictly in order**.
+- Inbound `ACK` / `BINARY_ACK` packets are dispatched inline, so **calling `sock.EmitWithAck(...)` or `sock.Local().EmitWithAck(...)` synchronously inside `s.On(...)` handlers is safe and deadlock-free**.
+- During `OnDisconnecting`, `sock.Connected()` remains `true` while rooms are still intact, allowing `sock.Emit("goodbye", reason)` notifications (delivered on client-initiated disconnects or transport drops; on server-initiated `Disconnect(false)`, `41` is sent first per official semantics). Calling `Join` / `Leave` / `Disconnect` during `OnDisconnecting` returns `ErrNotConnected` to prevent re-entrancy.
+- Broadcasting, room operations, and `SetData` / `GetData` are concurrency-safe and may be called from any goroutine (e.g. background workers or HTTP handlers).
 
-### 3.2 优雅停机（`Shutdown`）
+### 3.2 Graceful Shutdown (`Shutdown`)
 
-生产服务推荐在收到系统退出信号时按以下顺序优雅关闭：
+Recommended graceful shutdown on OS signals:
 
 ```go
 ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 defer stop()
 
-// ... 启动 HTTP 服务或 ListenAndServe ...
+// ... start HTTP server or ListenAndServe ...
 <-ctx.Done()
 
 shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -108,45 +110,45 @@ if err := io.Shutdown(shutdownCtx); err != nil {
 }
 ```
 
-`socketio.Server.Shutdown(ctx)` 会先向活跃 Socket.IO 连接派发 `ReasonServerShutdown` 并关闭所有命名空间适配器，随后**先关闭底层 Engine.IO 会话**（立即释放 WebSocket 与长轮询连接），最后再调用内部 `http.Server.Shutdown(ctx)`，确保存在活跃长连接时也能毫秒级干净退出而不超时。
+`socketio.Server.Shutdown(ctx)` disconnects active Socket.IO connections with `ReasonServerShutdown`, closes all namespace adapters, **shuts down the underlying Engine.IO sessions first** (immediately releasing hijacked WebSocket and long-polling connections), and finally shuts down any internally owned `http.Server` so active connections exit cleanly without timing out.
 
 ---
 
-## 4. 连接状态恢复使用实践
+## 4. Connection State Recovery in Practice
 
-### 4.1 工作机制
+### 4.1 How It Works
 
-开启 `Config.ConnectionStateRecovery.Enabled = true` 后：
+When `Config.ConnectionStateRecovery.Enabled = true`:
 
-1. 服务端在 `CONNECT` 确认包中下发 `{"sid":"...","pid":"..."}`，并在每条非 ACK、非 `Volatile` 的 `EVENT` 末尾附带单调 `offset`；
-2. 当发生**可恢复断线**（网络闪断 `transport close` / `transport error` / `ping timeout` 等）时，服务端在清理房间前自动持久化该连接的 `sid`、`pid`、房间集合与 `socket.Data`；
-3. 若客户端主动发送 `41`（DISCONNECT）、服务端调用 `sock.Disconnect(false)` 或因协议解析错误（`ReasonParseError`）关闭连接，均视为不可恢复下线，**不持久化**恢复会话；
-4. 官方 `socket.io-client@4` 重连时自动通过 `auth` 携带 `{ pid, offset }`：服务端验证有效后恢复原 `sid`、房间与 `data`，在 `CONNECT` 确认包之前补发错过的消息，且 `sock.Recovered()` 返回 `true`；
-5. 若 `SkipMiddlewares` 显式设为 `false`，恢复连接也会经过 `Namespace.Use` 中间件，且在中间件执行时已能看到恢复后的 `sock.Rooms()` 与 `sock.AllData()`；若中间件返回 `ConnectError` 拒绝本次恢复，原持久化会话不会被销毁，客户端后续仍可用同一 `pid` 重试。恢复成功后 `pid` 会被消费删除，防止重放。
+1. The server includes `{"sid":"...","pid":"..."}` in the `CONNECT` ack and appends a monotonic `offset` to every non-ACK, non-`Volatile` `EVENT`;
+2. On a **recoverable disconnect** (`transport close`, `transport error`, `ping timeout`, etc.), the server persists `sid`, `pid`, rooms, and `socket.Data` before clearing rooms;
+3. Client-initiated `41` (DISCONNECT), server `sock.Disconnect(false)`, and protocol errors (`ReasonParseError`) are non-recoverable and do **not** persist a session;
+4. Official `socket.io-client@4` automatically sends `{ pid, offset }` in `auth` on reconnect: the server restores the original `sid`, rooms, and `data`, replays missed events strictly before the `CONNECT` ack, and sets `sock.Recovered() == true`;
+5. If `SkipMiddlewares` is explicitly set to `false`, recovered connections still run `Namespace.Use` middleware (observing restored `sock.Rooms()` and `sock.AllData()`). If middleware rejects with a `ConnectError`, the persisted session is preserved for retry. Once recovery succeeds, `pid` is consumed and deleted to prevent replay.
 
-### 4.2 配置建议
+### 4.2 Configuration Recommendations
 
-- **单节点**：默认内置 `MemoryAdapter` 即可工作。
-- **多节点集群**：必须**同时开启** `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`，才能在客户端从 Node 1 断线并重连到 Node 2 时恢复会话并补发其他节点或独立 `redisemitter` 发出的消息（独立 Emitter 广播在各集群节点使用确定性偏移，Redis 自动去重仅存一份）。
-- **`Local().Emit()` 隔离**：`Local().Emit()` 与 `sock.Local().Emit()` 仅限当前节点投递，不会写入共享 Redis `RecoveryStore`，也不会在其他节点恢复时被误回放。
-- **容量控制**：高吞吐广播服务务必设置合理的 `MaxBufferedPackets`（默认 `10_000`）与 `MaxDisconnectionDuration`（默认 `2m`），控制内存与 Redis 占用。
+- **Single node**: Built-in `MemoryAdapter` works out of the box.
+- **Multi-node cluster**: Enable **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true` so a client disconnecting from Node 1 and reconnecting to Node 2 recovers its session and receives missed events emitted from any node or standalone `redisemitter` (standalone emitter broadcasts use deterministic offsets across cluster nodes and are deduplicated atomically in Redis).
+- **`Local().Emit()` isolation**: `Local().Emit()` and `sock.Local().Emit()` deliver only to the local node and never write to shared Redis `RecoveryStore`, preventing spurious replays on other nodes.
+- **Capacity limits**: For high-throughput broadcasts, configure `MaxBufferedPackets` (default `10_000`) and `MaxDisconnectionDuration` (default `2m`) to bound memory and Redis usage.
 
 ---
 
-## 5. Redis 集群部署与选型
+## 5. Redis Cluster Deployment & Mode Selection
 
-> **适用范围说明**：`redisadapter` 与 `redisemitter` 面向**纯 Go 技术栈**设计，Go 服务端与 Go 独立 Emitter 之间完全互通，不与 Node.js 官方 `@socket.io/redis-streams-*` 混布线协议互通。
+> **Scope note**: `redisadapter` and `redisemitter` are designed for pure-Go stacks and are fully wire-compatible with each other; they do not implement Node.js `@socket.io/redis-streams-*` cross-language wire compatibility.
 
 ### 5.1 `ModePubSub` vs `ModeStreams`
 
-| 场景 | 推荐模式 | 原因 |
+| Scenario | Recommended Mode | Why |
 | --- | --- | --- |
-| 单机 Redis / Redis Sentinel、常规业务 | `ModePubSub`（默认） | 推送延迟最低、不留存历史消息、Redis 开销最小 |
-| 多分片 Redis Cluster、海量动态命名空间、或更看重短时抖动续读 | `ModeStreams` | Stream key 按 hash slot 收敛，无集群总线广播扩散；所有命名空间共用普通连接池；含每节点独立响应 Stream 防 N² 读放大 |
+| Single Redis / Redis Sentinel, standard workloads | `ModePubSub` (default) | Lowest push latency, zero history retention, minimal Redis overhead |
+| Multi-shard Redis Cluster, high-cardinality dynamic namespaces, short-jitter resume | `ModeStreams` | Slot-local stream keys avoid cluster-wide broadcast storms, shared connection pool across namespaces, dedicated per-node response streams avoid N² read amplification |
 
-### 5.2 不同 Redis 拓扑的接入方式
+### 5.2 Connecting Different Redis Topologies
 
-#### 单机 Redis（最简单）
+#### Standalone Redis (Simplest)
 
 ```go
 rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
@@ -159,17 +161,17 @@ io := socketio.NewServer(socketio.Config{
 })
 ```
 
-- `ModePubSub` 且 `subClient == nil` 时，只要 `pubClient` 是 `*redis.Client`，内部会自动克隆一条独立订阅连接并在 `Close()` 时回收。
-- `ModeStreams` 时 `subClient` 可直接传 `nil`，所有命令复用 `rdb`。
+- For `ModePubSub` with `subClient == nil`, if `pubClient` is a `*redis.Client`, a dedicated Pub/Sub connection is cloned automatically and closed in `Close()`.
+- For `ModeStreams`, `subClient` can be `nil`; all commands share `rdb`.
 
-#### Redis Sentinel（主从哨兵）
+#### Redis Sentinel
 
 ```go
 rdb := redis.NewFailoverClient(&redis.FailoverOptions{
 	MasterName:    "mymaster",
 	SentinelAddrs: []string{"127.0.0.1:26379"},
 })
-// ModePubSub 传入独立 subClient；ModeStreams 可传 nil
+// Pass a dedicated subClient for ModePubSub; nil is fine for ModeStreams
 sub := redis.NewFailoverClient(&redis.FailoverOptions{
 	MasterName:    "mymaster",
 	SentinelAddrs: []string{"127.0.0.1:26379"},
@@ -180,9 +182,9 @@ adapterFac := redisadapter.NewAdapterFactory(rdb, sub, redisadapter.Config{
 })
 ```
 
-#### Redis Cluster（多分片集群）
+#### Redis Cluster (Multi-Shard)
 
-- **推荐直接使用 `ModeStreams`**（`subClient` 传 `nil`）：
+- **Use `ModeStreams`** (`subClient: nil`):
 
 ```go
 rdb := redis.NewClusterClient(&redis.ClusterOptions{
@@ -196,19 +198,19 @@ adapterFac := redisadapter.NewAdapterFactory(rdb, nil, redisadapter.Config{
 })
 ```
 
-> 说明：开启 `EnableRecoveryStore: true` 时，`RecoveryStore` 内部已为同一命名空间的所有 Redis key 自动添加 `{<nsp>}` hash tag（如 `sio:rec:{/chat}:sess:<pid>`），Lua 脚本与批量操作不会触发 `CROSSSLOT` 错误。
-> 若在 `*redis.ClusterClient` 上使用 `ModePubSub`，必须显式传入非 `nil` 的 `subClient`（否则返回 `ErrSubClientNeeded`），且普通 `PUBLISH` 在集群下会经集群总线扩散到全部分片。
+> Note: When `EnableRecoveryStore: true`, `RecoveryStore` automatically adds a `{<nsp>}` hash tag to all keys for a namespace (e.g. `sio:rec:{/chat}:sess:<pid>`) so Lua scripts and pipelines never hit `CROSSSLOT` errors.
+> If you use `ModePubSub` on `*redis.ClusterClient`, you must supply a non-nil `subClient` (otherwise `ErrSubClientNeeded` is returned), and standard `PUBLISH` fans out across cluster shards.
 
-### 5.3 独立 `redisemitter` 接入规则
+### 5.3 Standalone `redisemitter` Integration Rules
 
-- `Mode`、`ChannelPrefix`（`ModePubSub`）或 `StreamName`（`ModeStreams`）必须与服务端 `redisadapter.Config` **完全一致**，否则服务端收不到消息。
-- 支持所有发布类操作（`Emit` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `ServerSideEmit`，含二进制），与官方语义一致，独立 Emitter 不支持 ACK。开启连接状态恢复时，非 `Volatile` 的独立 Emitter 广播同样支持跨节点漏包补发与自动去重；`ModeStreams` 下每节点响应 Stream 自带 TTL 并在节点退订/关闭时自动清理。
+- `Mode`, `ChannelPrefix` (for `ModePubSub`), or `StreamName` (for `ModeStreams`) must **match** the server's `redisadapter.Config` exactly.
+- Supports all publishing operations (`Emit` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `ServerSideEmit`, including binary payloads). In accordance with official semantics, standalone emitters do not support ACKs. When recovery is enabled, non-`Volatile` emitter broadcasts support cross-node missed-packet replay with automatic deduplication; in `ModeStreams`, per-node response streams carry a TTL and are cleaned up on unsubscribe/close.
 
 ```go
 emitter := redisemitter.NewEmitter(rdb, redisemitter.Config{
-	Mode:          redisemitter.ModeStreams, // 或 redisemitter.ModePubSub
-	ChannelPrefix: "socket.io",              // 与服务端 ModePubSub 一致
-	StreamName:    "myapp:sio",              // 与服务端 ModeStreams 一致
+	Mode:          redisemitter.ModeStreams, // or redisemitter.ModePubSub
+	ChannelPrefix: "socket.io",              // matches server ModePubSub
+	StreamName:    "myapp:sio",              // matches server ModeStreams
 	StreamMaxLen:  10_000,
 })
 _ = emitter.To("lobby").Emit(ctx, "notice", "hello cluster")
@@ -217,14 +219,14 @@ _ = emitter.ServerSideEmit(ctx, "cache:reload", "v2")
 
 ---
 
-## 6. 常见问题排查（FAQ）
+## 6. FAQ & Troubleshooting
 
-1. **挂载到 `http.ServeMux` 后客户端报 `301 Moved Permanently` 或 404**
-   - `engineio` 默认 `AddTrailingSlash = true`（匹配 `/socket.io/`）。在 `ServeMux` 中同时注册 `mux.Handle("/socket.io/", io)` 与 `mux.Handle("/socket.io", io)`（或前端显式设置 `addTrailingSlash: false` 且服务端配置一致）即可避免重定向。
-2. **跨域浏览器请求被拦截或看不到错误详情**
-   - 配置 `Config.CORS`（如 `AllowOrigins` 或 `AllowOriginFunc`）。服务端在 `HTTPMiddleware`、`RequestMiddleware` 拒绝请求前已先写入 CORS 头；若配置了 `CheckOrigin`，请确保与 `AllowOrigins` 保持一致。
-3. **如何托管前端静态客户端（如 `/socket.io/socket.io.js`）？**
-   - 本库专注协议服务端，不内置静态客户端托管与 Brotli 依赖。开发联调或演示页面需要托管客户端脚本时，直接在标准库 `http.ServeMux` 中挂载静态路由或交给 Nginx / CDN 即可：
+1. **Clients get `301 Moved Permanently` or `404` when mounted on `http.ServeMux`**
+   - `engineio` defaults to `AddTrailingSlash = true` (matching `/socket.io/`). Register both `mux.Handle("/socket.io/", io)` and `mux.Handle("/socket.io", io)` (or configure `addTrailingSlash: false` on the client) to avoid redirects.
+2. **Browser CORS blocks requests or hides error details**
+   - Configure `Config.CORS` (e.g. `AllowOrigins` or `AllowOriginFunc`). The server writes CORS headers before `HTTPMiddleware` and `RequestMiddleware` rejections. If `CheckOrigin` is also set, keep it consistent with `AllowOrigins`.
+3. **How do I serve the frontend client bundle (e.g. `/socket.io/socket.io.js`)?**
+   - This library focuses strictly on the protocol server and does not embed static client serving or a Brotli dependency. Serve your frontend bundle via standard `http.ServeFile` or behind Nginx / CDN:
      ```go
      mux := http.NewServeMux()
      mux.HandleFunc("/socket.io/socket.io.js", func(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +235,7 @@ _ = emitter.ServerSideEmit(ctx, "cache:reload", "v2")
      mux.Handle("/socket.io/", io)
      mux.Handle("/socket.io", io)
      ```
-4. **跨节点连接状态恢复没有生效**
-   - 请确认两处配置同时打开：`socketio.Config.ConnectionStateRecovery.Enabled = true` **且** `redisadapter.Config.EnableRecoveryStore = true`；同时 `redisemitter` / 服务端各节点的 `RecoveryKeyPrefix` 必须一致。
-5. **如何接入自定义日志系统？**
-   - 在 `socketio.Config.Logger` 或 `engineio.Config.Logger` 传入标准库 `*slog.Logger` 即可。
+4. **Cross-node Connection State Recovery is not triggering**
+   - Verify that **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true` are set, and that `RecoveryKeyPrefix` matches across all server nodes and `redisemitter`.
+5. **How do I plug in a custom logger?**
+   - Pass a standard `*slog.Logger` to `socketio.Config.Logger` or `engineio.Config.Logger`.

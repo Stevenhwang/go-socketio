@@ -1,53 +1,55 @@
 # go-socketio
 
-基于 Go 标准库（`net/http`）实现的 **Engine.IO v4**（`EIO=4`）与 **Socket.IO v5** 服务端库，提供原生 `http.Handler`、goroutine/channel 并发模型、`context.Context`、`log/slog` 与可插拔集群架构。
+**English** | [简体中文](README.zh-CN.md)
 
-> **协议范围**：仅支持 **Engine.IO v4**（拒绝 `EIO=3`）与 **Socket.IO v5**。已通过官方 Engine.IO v4（25/25）与 Socket.IO v5（32/32）协议合规测试套件，以及真实 `engine.io-client@6` / `socket.io-client@4` 端到端互操作验证。
+Idiomatic Go (`net/http`) server-side implementation of **Engine.IO v4** (`EIO=4`) and **Socket.IO v5**, providing a native `http.Handler`, goroutine/channel concurrency, `context.Context`, `log/slog`, and pluggable clustering.
 
----
-
-## 核心特性
-
-- **Engine.IO v4（`github.com/Stevenhwang/go-socketio/engineio`）**
-  - HTTP 长轮询 + WebSocket（直连 WS 握手、polling → WS 自动升级、`DestroyUpgrade`、拒绝 `EIO=3`、`Path` / `SetPath` 动态路径）
-  - 心跳保活（`PingInterval` / `PingTimeout`）、HTTP `gzip`/`deflate`（支持 `x-gzip`）与单消息 `Compress`、WS `permessage-deflate`
-  - 分层前置拦截：`Origin` 语法校验 → `CORS`（动态 `AllowOriginFunc` / `AllowPrivateNetwork` / `OptionsSuccessStatus`） → `HTTPMiddleware`（可直写状态码与 JSON 响应体） → `RequestMiddleware`（`Use`，拒绝返回 `400` / `code 3` `MIDDLEWARE_FAILURE`） → `CheckOrigin` / `AllowRequestWithContext` / `GenerateIDWithContext`
-  - 粘性会话 Cookie（含 `Priority`）、`InitialPacket`、首包/常规响应头钩子（`OnInitialHeaders` / `OnHeaders`）、`OnOpen` / `OnError` / `OnPacketCreate` / `OnFlush` / `OnDrain`、协议错误码 `0..5`
-- **Socket.IO v5（`github.com/Stevenhwang/go-socketio/socketio`）**
-  - 完整 v5 协议与二进制事件/ACK（`[]byte` / `socketio.Binary` 自动编解码，支持结构体 `any` 与命名 `[]byte`）
-  - 多命名空间复用：静态 `Of(name, onConn...)`、动态 `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)`、`ParentNamespace` 跨子命名空间广播 / `FetchSockets` / `AllSockets` / `ServerSideEmit`、空动态子命名空间自动回收（支持全局/父/单子命名空间三级覆盖）
-  - 分层中间件：连接鉴权 `Use`（返回 `ConnectError` 含结构化 `Data`）、单事件中间件 `Socket.Use`（错误路由至 `Socket.OnError`）
-  - 房间与广播：房间管理与生命周期钩子（`OnCreateRoom` / `OnJoinRoom` / `OnLeaveRoom` / `OnDeleteRoom`）、不可变链式操作（`To`/`In`/`Except`/`Local`/`Volatile`/`Compress`/`Timeout`）、`EmitWithAck`、`FetchSockets`（本地返回活 `*Socket`，集群远端返回快照）、保留生命周期事件绑定（`On("disconnect"/"disconnecting"/"error")`）与监听器按函数移除（`Off` / `OffAny` / `OffAnyOutgoing` / `OffConnection` / `OffNewNamespace`）
-  - **连接状态恢复（Connection State Recovery）**：`pid` + 单调 `offset` + 断线漏包补发 + `MaxBufferedPackets` 缓冲上限 + 恢复房间/数据 + `Socket.Recovered()`（`Local().Emit()` 不污染共享恢复存储，独立 Emitter 广播各节点使用确定性偏移自动去重）
-  - **通用集群适配与 `serverSideEmit`**：`ClusterAdapter`、`ClusterAdapterWithHeartbeat`（官方同构按需刷新空闲心跳）、`InMemoryClusterBus`、`ClusterEmitter`、`OnServerSideEvent` / `ServerSideEmit` / `ServerSideEmitWithAck`、`Bind` 与动态配置方法（`SetPath` 同步更新底层路由 / `SetConnectTimeout` / `SetAdapter` / `SetCleanupEmptyChildNamespaces`）
-- **Redis 集群与独立 Emitter**
-  - `github.com/Stevenhwang/go-socketio/redisadapter`：基于 `github.com/redis/go-redis/v9` 的集群适配器，同时支持 **`ModePubSub`（推荐单机/Sentinel）** 与 **`ModeStreams`（推荐多分片 Cluster / 海量动态命名空间，含每节点独立响应 Stream 与 TTL 自动清理，消除 N² 读放大）**，以及**跨节点分布式连接状态恢复（`RecoveryStore`，自带 `{hash_tag}` 防 `CROSSSLOT` 与 Lua 原子去重）**
-  - `github.com/Stevenhwang/go-socketio/redisemitter`：不依赖 `*socketio.Server` 的独立 Redis Emitter，支持房间推送、批量操作、二进制事件、`ServerSideEmit` 与开启恢复时的漏包补发
-- **严格官方对齐**：执行流程、错误码与生命周期顺序严格对齐官方 `engine.io` v4 与 `socket.io` v5 实现，内置自动化 goroutine 泄漏与执行流程顺序回归测试。
+> **Protocol scope**: Supports **Engine.IO v4** (rejects `EIO=3`) and **Socket.IO v5** only. Verified against the official Engine.IO v4 (25/25) and Socket.IO v5 (32/32) protocol compliance test suites, as well as end-to-end interoperability tests with official `engine.io-client@6` and `socket.io-client@4`.
 
 ---
 
-## 包结构与依赖
+## Key Features
 
-| 包路径 | 说明 | 直接依赖 |
+- **Engine.IO v4 (`github.com/Stevenhwang/go-socketio/engineio`)**
+  - HTTP long-polling + WebSocket (direct WS handshake, automatic polling → WS upgrade, `DestroyUpgrade`, rejects `EIO=3`, dynamic `Path` / `SetPath`)
+  - Heartbeat keep-alive (`PingInterval` / `PingTimeout`), HTTP `gzip`/`deflate` (including `x-gzip`) and per-message `Compress`, WebSocket `permessage-deflate`
+  - Layered request pipeline: `Origin` syntax validation → `CORS` (`AllowOriginFunc` / `AllowPrivateNetwork` / `OptionsSuccessStatus`) → `HTTPMiddleware` (custom status codes & JSON bodies) → `RequestMiddleware` (`Use`, rejects with `400` / `code 3` `MIDDLEWARE_FAILURE`) → `CheckOrigin` / `AllowRequestWithContext` / `GenerateIDWithContext`
+  - Sticky session cookies (with `Priority`), `InitialPacket`, response header hooks (`OnInitialHeaders` / `OnHeaders`), lifecycle callbacks (`OnOpen` / `OnError` / `OnPacketCreate` / `OnFlush` / `OnDrain`), protocol error codes `0..5`
+- **Socket.IO v5 (`github.com/Stevenhwang/go-socketio/socketio`)**
+  - Full v5 wire protocol and binary events/ACKs (`[]byte` and `socketio.Binary` auto-encoded, including structs and named `[]byte`)
+  - Multiplexed namespaces: static `Of(name, onConn...)`, dynamic `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)`, `ParentNamespace` cross-child broadcasting / `FetchSockets` / `AllSockets` / `ServerSideEmit`, automatic empty dynamic child namespace cleanup (global, parent, and per-child overrides)
+  - Layered middleware: namespace auth `Use` (returns `ConnectError` with structured `Data`) and per-event middleware `Socket.Use` (errors routed to `Socket.OnError`)
+  - Rooms & broadcasting: room lifecycle hooks (`OnCreateRoom` / `OnJoinRoom` / `OnLeaveRoom` / `OnDeleteRoom`), immutable chainable operators (`To`/`In`/`Except`/`Local`/`Volatile`/`Compress`/`Timeout`), `EmitWithAck`, `FetchSockets` (live local `*Socket` + remote cluster snapshots), reserved lifecycle event binding (`On("disconnect"/"disconnecting"/"error")`), and per-callback listener removal (`Off` / `OffAny` / `OffAnyOutgoing` / `OffConnection` / `OffNewNamespace`)
+  - **Connection State Recovery**: `pid` + monotonic `offset` + missed packet replay + `MaxBufferedPackets` cap + restored rooms/data + `Socket.Recovered()` (`Local().Emit()` isolated from shared recovery store; standalone emitter broadcasts use deterministic deduplicated offsets across nodes)
+  - **Generic cluster adapters & `serverSideEmit`**: `ClusterAdapter`, `ClusterAdapterWithHeartbeat` (official idle-deferred heartbeat refresh), `InMemoryClusterBus`, `ClusterEmitter`, `OnServerSideEvent` / `ServerSideEmit` / `ServerSideEmitWithAck`, `Bind`, and runtime configuration methods (`SetPath` propagates live to Engine.IO / `SetConnectTimeout` / `SetAdapter` / `SetCleanupEmptyChildNamespaces`)
+- **Redis Clustering & Standalone Emitter**
+  - `github.com/Stevenhwang/go-socketio/redisadapter`: `github.com/redis/go-redis/v9`-backed cluster adapter supporting both **`ModePubSub` (single-node / Sentinel)** and **`ModeStreams` (multi-shard Cluster / high-cardinality dynamic namespaces, with dedicated per-node response streams and TTL cleanup to avoid N² read amplification)**, plus distributed Connection State Recovery (`RecoveryStore` with `{hash_tag}` slot safety and atomic Lua deduplication)
+  - `github.com/Stevenhwang/go-socketio/redisemitter`: standalone Redis Emitter requiring no `*socketio.Server`, supporting room broadcasts, bulk operations, binary events, `ServerSideEmit`, and missed-packet replay when recovery is enabled
+- **Strict official alignment**: Execution flow, error codes, and lifecycle ordering match official `engine.io` v4 and `socket.io` v5, backed by automated goroutine-leak and execution-flow regression tests.
+
+---
+
+## Packages & Dependencies
+
+| Package | Description | Direct Dependencies |
 | --- | --- | --- |
-| `github.com/Stevenhwang/go-socketio/engineio` | 底层 Engine.IO v4 服务端（实现 `http.Handler`） | Go 标准库 + `github.com/coder/websocket` |
-| `github.com/Stevenhwang/go-socketio/socketio` | Socket.IO v5 服务端、房间/广播、连接状态恢复、通用集群适配 | `github.com/Stevenhwang/go-socketio/engineio`（零第三方依赖） |
-| `github.com/Stevenhwang/go-socketio/redisadapter` | Redis 集群适配器（`ModePubSub` & `ModeStreams`）与分布式 `RecoveryStore` | `github.com/Stevenhwang/go-socketio/socketio` + `github.com/redis/go-redis/v9` |
-| `github.com/Stevenhwang/go-socketio/redisemitter` | 独立 Redis Emitter（无需运行 `*socketio.Server`） | `github.com/Stevenhwang/go-socketio/socketio` + `github.com/redis/go-redis/v9` |
+| `github.com/Stevenhwang/go-socketio/engineio` | Engine.IO v4 server (`http.Handler`) | Go stdlib + `github.com/coder/websocket` |
+| `github.com/Stevenhwang/go-socketio/socketio` | Socket.IO v5 server, rooms/broadcasts, recovery, generic cluster adapters | `github.com/Stevenhwang/go-socketio/engineio` (zero third-party deps) |
+| `github.com/Stevenhwang/go-socketio/redisadapter` | Redis cluster adapter (`ModePubSub` & `ModeStreams`) and distributed `RecoveryStore` | `github.com/Stevenhwang/go-socketio/socketio` + `github.com/redis/go-redis/v9` |
+| `github.com/Stevenhwang/go-socketio/redisemitter` | Standalone Redis Emitter (no `*socketio.Server` required) | `github.com/Stevenhwang/go-socketio/socketio` + `github.com/redis/go-redis/v9` |
 
-- **文档导航**：
-  - 项目概览与快速开始：**`README.md`**（本文档）
-  - 接入、中间件、恢复与集群部署实战指南：**[docs/guide.md](docs/guide.md)**
-  - 完整 Go API 参考：**[docs/api.md](docs/api.md)**
+- **Documentation**:
+  - Overview & Quick Start: **`README.md`** (this file · [简体中文](README.zh-CN.md))
+  - Integration, Middleware, Recovery & Cluster Guide: **[docs/guide.md](docs/guide.md)** ([简体中文](docs/guide.zh-CN.md))
+  - Complete Go API Reference: **[docs/api.md](docs/api.md)** ([简体中文](docs/api.zh-CN.md))
 
 ---
 
-## 快速开始
+## Quick Start
 
-> **环境要求**：Go 1.26+。推荐前端搭配官方 `socket.io-client@4.x`（连接 `socketio.Server`）或 `engine.io-client@6.x`（连接 `engineio.Server`）。
+> **Requirements**: Go 1.26+. Pair on the frontend with official `socket.io-client@4.x` (for `socketio.Server`) or `engine.io-client@6.x` (for `engineio.Server`).
 
-在新目录新建项目并直接引入本库：
+Create a new module and install the library:
 
 ```bash
 mkdir myapp && cd myapp
@@ -55,9 +57,9 @@ go mod init example.com/myapp
 go get github.com/Stevenhwang/go-socketio@latest
 ```
 
-> 如需本地开发联调尚未推送的本地目录，可改用 `go mod edit -require=github.com/Stevenhwang/go-socketio@v0.0.0 -replace=github.com/Stevenhwang/go-socketio=/path/to/go-socketio`。
+> For local development against an unpushed checkout, use `go mod edit -require=github.com/Stevenhwang/go-socketio@v0.0.0 -replace=github.com/Stevenhwang/go-socketio=/path/to/go-socketio`.
 
-### 1. 最小可运行 Socket.IO v5 服务端（含优雅关闭）
+### 1. Minimal Socket.IO v5 Server (with Graceful Shutdown)
 
 ```go
 package main
@@ -111,7 +113,7 @@ func main() {
 }
 ```
 
-配套 JS 客户端（`socket.io-client@4`）：
+Matching JS client (`socket.io-client@4`):
 
 ```js
 import { io } from "socket.io-client";
@@ -124,9 +126,9 @@ socket.emit("chat", "hello from browser!");
 const reply = await socket.emitWithAck("ping"); // "pong"
 ```
 
-### 2. 挂载到标准库 `http.ServeMux`
+### 2. Mounting on Standard `http.ServeMux`
 
-`socketio.Server` 与 `engineio.Server` 均实现 `http.Handler`：
+Both `socketio.Server` and `engineio.Server` implement `http.Handler`:
 
 ```go
 mux := http.NewServeMux()
@@ -134,24 +136,24 @@ mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 })
 mux.Handle("/socket.io/", io)
-mux.Handle("/socket.io", io) // 兼容客户端 addTrailingSlash: false，避免 301 重定向
+mux.Handle("/socket.io", io) // supports clients with addTrailingSlash: false without 301 redirects
 _ = http.ListenAndServe(":3000", mux)
 ```
 
-### 3. 鉴权中间件、二进制事件与 `EmitWithAck`
+### 3. Auth Middleware, Binary Events & `EmitWithAck`
 
 ```go
 io := socketio.NewServer(socketio.Config{
-	// 1. HTTP 前置中间件（CORS 之后执行，可直接写自定义状态码与 JSON 响应体）
+	// 1. HTTP middleware (runs after CORS; may write custom status codes and JSON bodies)
 	HTTPMiddlewares: []engineio.HTTPMiddleware{
 		func(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("X-Powered-By", "go-socketio")
-			return false // 放行；返回 true 表示已写完响应并中止
+			return false // continue; return true to halt after writing the response
 		},
 	},
 })
 
-// 2. Socket.IO 命名空间连接鉴权
+// 2. Socket.IO namespace connection auth
 io.Use(func(sock *socketio.Socket) error {
 	var auth struct {
 		Token string `json:"token"`
@@ -165,7 +167,7 @@ io.Use(func(sock *socketio.Socket) error {
 })
 
 io.OnConnection(func(sock *socketio.Socket) {
-	// 接收与发送二进制（[]byte 与 socketio.Binary 自动编解码）
+	// Send and receive binary payloads ([]byte and socketio.Binary are encoded automatically)
 	sock.On("upload", func(ev socketio.Event) {
 		if len(ev.Binaries) > 0 {
 			_ = ev.Ack("received", len(ev.Binaries[0]))
@@ -173,7 +175,7 @@ io.OnConnection(func(sock *socketio.Socket) {
 	})
 	_ = sock.Emit("bin", []byte{0x01, 0x02, 0x03})
 
-	// 服务端发起带 ACK 调用（支持在 s.On 回调内直接调用，无死锁）
+	// Server-initiated EmitWithAck (safe to call synchronously inside s.On handlers)
 	sock.On("ask-client", func(ev socketio.Event) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -185,15 +187,15 @@ io.OnConnection(func(sock *socketio.Socket) {
 })
 ```
 
-### 4. 连接状态恢复（Connection State Recovery）
+### 4. Connection State Recovery
 
 ```go
 io := socketio.NewServer(socketio.Config{
 	ConnectionStateRecovery: &socketio.ConnectionStateRecoveryConfig{
-		Enabled:                  true,          // 启用连接状态恢复
+		Enabled:                  true,          // enable recovery
 		MaxDisconnectionDuration: 2 * time.Minute,
-		MaxBufferedPackets:       10_000,        // 恢复缓冲包上限
-		SkipMiddlewares:          nil,           // nil 默认 true；false 时恢复也会执行中间件（可见已恢复房间/数据）
+		MaxBufferedPackets:       10_000,        // max buffered recovery packets
+		SkipMiddlewares:          nil,           // nil defaults to true; false runs middleware on recovery (with restored rooms/data)
 	},
 })
 
@@ -204,16 +206,16 @@ io.OnConnection(func(sock *socketio.Socket) {
 })
 ```
 
-官方 `socket.io-client@4` 无需修改代码即可在网络闪断后自动携带 `pid` 与 `offset` 恢复原 `sid`、房间、`socket.data` 并接收断线期间漏掉的事件。
+Official `socket.io-client@4` automatically sends `pid` and `offset` on reconnect to restore the original `sid`, rooms, and `socket.data`, and receive missed events emitted while disconnected.
 
-### 5. 通用内存集群（免 Redis）与 `ServerSideEmit`
+### 5. In-Memory Cluster (No Redis) & `ServerSideEmit`
 
 ```go
 ctx := context.Background()
 bus := socketio.NewInMemoryClusterBus()
 defer bus.Close()
 
-// 多节点互联时，多个 Server 共享同一 bus，各自使用不同的 ServerID
+// In a multi-node setup, share the same bus across servers with distinct ServerIDs
 io := socketio.NewServer(socketio.Config{
 	AdapterFactory: func(nsp *socketio.Namespace) socketio.Adapter {
 		return socketio.NewClusterAdapterWithHeartbeat(nsp, bus, socketio.ClusterAdapterOptions{
@@ -227,27 +229,27 @@ io.OnServerSideEvent("cfg:reload", func(ev socketio.ServerSideEvent) {
 	}
 })
 _ = io.ServerSideEmit("cfg:reload", "v2")
-// ServerSideEmitWithAck 仅收集集群中其他节点的回复（单节点下 replies 为空切片）
+// ServerSideEmitWithAck collects replies from OTHER nodes in the cluster (empty slice on a single node)
 replies, _ := io.ServerSideEmitWithAck(ctx, "cfg:reload", "v3")
 ```
 
-### 6. Redis 多节点集群 + 跨节点状态恢复 + 独立 Redis Emitter
+### 6. Redis Multi-Node Cluster + Cross-Node Recovery + Standalone Emitter
 
 ```go
-// 集群节点（可在 :3001、:3002 启动多个实例；ModePubSub 配 ChannelPrefix，ModeStreams 配 StreamName）
+// Cluster nodes (run multiple instances on :3001, :3002; set ChannelPrefix for ModePubSub or StreamName for ModeStreams)
 ctx := context.Background()
 rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
 io := socketio.NewServer(socketio.Config{
 	AdapterFactory: redisadapter.NewAdapterFactory(rdb, nil, redisadapter.Config{
-		Mode:                redisadapter.ModePubSub, // 或 redisadapter.ModeStreams
-		ChannelPrefix:       "myapp:sio",             // ModePubSub 生效
-		StreamName:          "myapp:sio",             // ModeStreams 生效
-		EnableRecoveryStore: true,                    // 跨节点分布式连接状态恢复（key 自带 {hash_tag}）
+		Mode:                redisadapter.ModePubSub, // or redisadapter.ModeStreams
+		ChannelPrefix:       "myapp:sio",             // used by ModePubSub
+		StreamName:          "myapp:sio",             // used by ModeStreams
+		EnableRecoveryStore: true,                    // cross-node recovery ({hash_tag} keys)
 	}),
 	ConnectionStateRecovery: &socketio.ConnectionStateRecoveryConfig{Enabled: true},
 })
 
-// 任意独立服务 / 后台任务（无需 *socketio.Server；Mode 与 ChannelPrefix / StreamName 需与服务端一致）
+// Standalone service / background job (no *socketio.Server required; Mode and ChannelPrefix/StreamName must match)
 emitter := redisemitter.NewEmitter(rdb, redisemitter.Config{
 	Mode:          redisemitter.ModePubSub,
 	ChannelPrefix: "myapp:sio",
@@ -259,60 +261,60 @@ _ = emitter.ServerSideEmit(ctx, "cache:reload", "v2")
 
 ---
 
-## Redis 传输模式快速选型
+## Redis Transport Mode Selection
 
-| 场景 | 推荐模式 | 说明 |
+| Scenario | Recommended Mode | Notes |
 | --- | --- | --- |
-| 单机 Redis / Redis Sentinel、常规业务 | `ModePubSub`（默认） | 纯内存推送、延迟最低、零历史留存、运维最简 |
-| 多分片 Redis Cluster、海量动态命名空间、或看重短时抖动续读 | `ModeStreams` | 按 slot 收敛无集群广播风暴、共用普通连接池、保留游标支持抖动续读（含每节点独立响应 Stream） |
+| Single Redis / Redis Sentinel, standard workloads | `ModePubSub` (default) | In-memory fan-out, lowest latency, zero history retention, simplest ops |
+| Multi-shard Redis Cluster, high-cardinality dynamic namespaces, short-jitter resume | `ModeStreams` | Slot-local keys avoid cluster-wide broadcast storms, shared connection pool, per-node response streams |
 
 ---
 
-## 可运行示例
+## Runnable Examples
 
-| 目录 | 覆盖内容 |
+| Directory | What It Demonstrates |
 | --- | --- |
-| `examples/standalone` | 独立启动 Socket.IO v5 服务端、文本/二进制回显（含 ACK）与优雅关闭 |
-| `examples/mux` | 挂载到标准库 `http.ServeMux`（含 `/health` 与 `/socket.io/`） |
-| `examples/chat` | 鉴权中间件（`ConnectError`）、房间聊天、二进制回显与 `/admin` 命名空间 |
-| `examples/features` | 动态 `ParentNamespace` 跨子命名空间广播、连接状态恢复（`MaxBufferedPackets`）、房间钩子、内存双节点集群 + `ServerSideEmitWithAck` + 独立 `ClusterEmitter`、请求前置中间件 |
-| `examples/cluster_redis` | Redis 多节点集群（`ModePubSub` & `ModeStreams`、跨节点连接状态恢复 + `MaxBufferedPackets`、`ServerSideEmitWithAck`、`FetchSockets`）+ 独立 Redis Emitter |
+| `examples/standalone` | Standalone Socket.IO v5 server, text/binary echo (with ACKs), graceful shutdown |
+| `examples/mux` | Mounting on standard `http.ServeMux` (with `/health` and `/socket.io/`) |
+| `examples/chat` | Auth middleware (`ConnectError`), room chat, binary echo, and `/admin` namespace |
+| `examples/features` | Dynamic `ParentNamespace` cross-child broadcast, Connection State Recovery (`MaxBufferedPackets`), room hooks, in-memory dual-node cluster + `ServerSideEmitWithAck` + standalone `ClusterEmitter`, request middleware |
+| `examples/cluster_redis` | Redis multi-node cluster (`ModePubSub` & `ModeStreams`, cross-node recovery + `MaxBufferedPackets`, `ServerSideEmitWithAck`, `FetchSockets`) + standalone Redis Emitter |
 
-### 运行 `examples/standalone`、`examples/mux` 与 `examples/chat`
+### Run `examples/standalone`, `examples/mux`, and `examples/chat`
 
 ```bash
 go run ./examples/standalone
-go run ./examples/mux      # 可 curl http://127.0.0.1:3000/health
-go run ./examples/chat     # 支持 auth: {user:"alice"} 与 /admin 命名空间 {role:"admin"}
+go run ./examples/mux      # try curl http://127.0.0.1:3000/health
+go run ./examples/chat     # supports auth: {user:"alice"} and /admin namespace with {role:"admin"}
 ```
 
-### 运行 `examples/features`（无需 Redis）
+### Run `examples/features` (No Redis Required)
 
 ```bash
 go run ./examples/features -addr=:3000
 
-# 另开终端验证健康检查、集群与 serverSideEmit：
+# In another terminal, verify health, clustering, and serverSideEmit:
 curl -s http://127.0.0.1:3000/health
 curl -s -X POST http://127.0.0.1:3000/server-side-emit-ack
 curl -s -X POST http://127.0.0.1:3000/emitter-broadcast
 curl -s -X POST http://127.0.0.1:3000/emit-parent-rooms
 ```
 
-### 运行 `examples/cluster_redis`（需本地 Redis）
+### Run `examples/cluster_redis` (Requires Local Redis)
 
-先确保本地 Redis（默认 `127.0.0.1:6379`）已启动，然后在多个终端中分别执行：
+Ensure local Redis is running (default `127.0.0.1:6379`), then run in separate terminals:
 
 ```bash
-# 终端 1：启动集群节点 1（默认 pubsub，可用 -transport=streams 切换为 Streams 模式）
+# Terminal 1: start cluster node 1 (defaults to pubsub; pass -transport=streams for Redis Streams)
 go run ./examples/cluster_redis -mode=server -addr=:3001 -node=node-1 -recovery=true
 
-# 终端 2：启动集群节点 2
+# Terminal 2: start cluster node 2
 go run ./examples/cluster_redis -mode=server -addr=:3002 -node=node-2 -recovery=true
 
-# 终端 3：使用独立 Redis Emitter 与 HTTP 接口测试集群广播和 ServerSideEmitWithAck
+# Terminal 3: use the standalone Redis Emitter and HTTP endpoints
 go run ./examples/cluster_redis -mode=emitter -event=notice -msg="hello cluster"
 go run ./examples/cluster_redis -mode=emitter -server-side=true -event=cluster-notice -msg="reload config"
-# 若节点以 -transport=streams 启动，Emitter 同样加 -transport=streams：
+# If nodes were started with -transport=streams, pass -transport=streams to the emitter as well:
 # go run ./examples/cluster_redis -mode=emitter -transport=streams -event=notice -msg="hello streams"
 curl -s http://127.0.0.1:3001/health
 curl -s -X POST http://127.0.0.1:3001/server-side-emit-ack
@@ -321,15 +323,15 @@ curl -s -X POST http://127.0.0.1:3001/broadcast -d '{"event":"notice","text":"hi
 
 ---
 
-## 构建与测试
+## Build & Test
 
 ```bash
-# 格式检查、静态检查与编译
+# Format check, static analysis, and build
 gofmt -l .
 go vet ./... && go build ./...
 
-# 全量 Go 竞态测试（含 goroutine 泄漏稳定性、执行流程顺序回归及临时本地 redis-server 测试）
+# Full Go race test suite (includes goroutine-leak stability, execution-flow order regressions, and ephemeral local redis-server tests)
 go test -race -count=1 ./...
 ```
 
-官方协议合规测试服务与真实 JS 客户端互操作脚本位于 `test/compliance/` 与 `test/interop/`，详细使用说明见 [docs/guide.md](docs/guide.md) 与 [docs/api.md](docs/api.md)。
+Official protocol compliance servers and real JS client interop scripts live in `test/compliance/` and `test/interop/`. See [docs/guide.md](docs/guide.md) and [docs/api.md](docs/api.md) for details.

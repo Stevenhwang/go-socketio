@@ -1,67 +1,69 @@
-# Go API 参考文档
+# Go API Reference
 
-本文档以当前源码与 `go doc` 为准，整理 `go-socketio` 四个公开包的导出类型、配置项、方法签名与错误值。接入与部署实践见 [guide.md](guide.md)。
+**English** | [简体中文](api.zh-CN.md)
 
-- `github.com/Stevenhwang/go-socketio/engineio` — Engine.IO v4 服务端
-- `github.com/Stevenhwang/go-socketio/socketio` — Socket.IO v5 服务端、房间/广播、连接状态恢复与通用集群适配器
-- `github.com/Stevenhwang/go-socketio/redisadapter` — Redis 集群适配器（`ModePubSub` & `ModeStreams`）与分布式连接状态恢复
-- `github.com/Stevenhwang/go-socketio/redisemitter` — 独立 Redis Emitter
+Source-verified API reference (matching the codebase and `go doc`) for all four public packages in `go-socketio`. For integration and deployment guidance, see [guide.md](guide.md).
+
+- `github.com/Stevenhwang/go-socketio/engineio` — Engine.IO v4 server
+- `github.com/Stevenhwang/go-socketio/socketio` — Socket.IO v5 server, rooms/broadcasts, recovery, and generic cluster adapters
+- `github.com/Stevenhwang/go-socketio/redisadapter` — Redis cluster adapter (`ModePubSub` & `ModeStreams`) and distributed Connection State Recovery
+- `github.com/Stevenhwang/go-socketio/redisemitter` — Standalone Redis Emitter
 
 ---
 
 ## 1. `github.com/Stevenhwang/go-socketio/engineio`
 
-实现 **Engine.IO v4**（`ProtocolVersion = 4`，拒绝 `EIO=3`），提供 HTTP 长轮询、WebSocket 直连与升级、心跳、CORS、Cookie 与压缩。
+Implements **Engine.IO v4** (`ProtocolVersion = 4`, rejects `EIO=3`) with HTTP long-polling, WebSocket direct connections and upgrades, heartbeats, CORS, cookies, and compression.
 
-### 1.1 `Config` 与子配置
+### 1.1 `Config` & Sub-Configs
 
-零值使用协议默认值；超时与限制字段为 `0` 时取默认值，设为 `< 0` 时关闭限制：
+Zero values apply safe protocol defaults. `0` selects the default value; `< 0` disables limits/timeouts where noted:
 
-| 字段 | 类型 | 默认值 / 说明 |
+| Field | Type | Default / Description |
 | --- | --- | --- |
 | `Path` | `string` | `"/engine.io"` |
-| `AddTrailingSlash` | `*bool` | `nil` 默认 `true` |
-| `DestroyUpgrade` | `*bool` | `nil` 默认 `true`（未匹配路径的 Upgrade 连接超时关闭） |
+| `AddTrailingSlash` | `*bool` | `nil` defaults to `true` |
+| `DestroyUpgrade` | `*bool` | `nil` defaults to `true` (closes unmatched `Upgrade` connections on timeout) |
 | `DestroyUpgradeTimeout` | `time.Duration` | `1s` |
-| `PingInterval` | `time.Duration` | `25s`（`< 0` 关闭） |
-| `PingTimeout` | `time.Duration` | `20s`（`< 0` 关闭） |
-| `UpgradeTimeout` | `time.Duration` | `10s`（`< 0` 关闭） |
-| `MaxHTTPBufferSize` | `int64` | `1_000_000`（`< 0` 不限制） |
-| `MaxBufferedChunks` | `int` | `10_000`（`< 0` 不限制） |
-| `HTTPRequestBodyTimeout` | `time.Duration` | `30s`（`< 0` 关闭） |
-| `AllowUpgrades` | `*bool` | `nil` 默认 `true` |
-| `Transports` | `[]TransportName` | 默认 `["polling", "websocket"]` |
-| `DisableHTTPCompression` | `bool` | 关闭 HTTP 长轮询 `gzip`/`deflate` 压缩 |
-| `CompressionThreshold` | `int` | `0` 默认 `1024` 字节，`< 0` 关闭，`> 0` 显式阈值 |
-| `HTTPCompression` | `*HTTPCompressionConfig` | 显式配置 `{Threshold, Level}`（支持 `Threshold: 0` 全压缩） |
-| `PerMessageDeflate` | `bool` | 启用 WebSocket `permessage-deflate` |
-| `PerMessageDeflateOptions` | `*PerMessageDeflateConfig` | `{Threshold (默认 1024), NoContextTakeover}` |
+| `PingInterval` | `time.Duration` | `25s` (`< 0` disabled) |
+| `PingTimeout` | `time.Duration` | `20s` (`< 0` disabled) |
+| `UpgradeTimeout` | `time.Duration` | `10s` (`< 0` disabled) |
+| `MaxHTTPBufferSize` | `int64` | `1_000_000` (`< 0` unlimited) |
+| `MaxBufferedChunks` | `int` | `10_000` (`< 0` unlimited) |
+| `HTTPRequestBodyTimeout` | `time.Duration` | `30s` (`< 0` disabled) |
+| `AllowUpgrades` | `*bool` | `nil` defaults to `true` |
+| `Transports` | `[]TransportName` | defaults to `["polling", "websocket"]` |
+| `DisableHTTPCompression` | `bool` | disables `gzip`/`deflate` compression on HTTP long-polling |
+| `CompressionThreshold` | `int` | `0` defaults to `1024` bytes, `< 0` disables, `> 0` explicit threshold |
+| `HTTPCompression` | `*HTTPCompressionConfig` | explicit `{Threshold, Level}` config (supports `Threshold: 0`) |
+| `PerMessageDeflate` | `bool` | enables WebSocket `permessage-deflate` |
+| `PerMessageDeflateOptions` | `*PerMessageDeflateConfig` | `{Threshold (default 1024), NoContextTakeover}` |
 | `CORS` | `*CORSConfig` | `{AllowOrigins, AllowMethods, AllowHeaders, ExposeHeaders, AllowCredentials, MaxAge, OptionsSuccessStatus, AllowOriginFunc, AllowAnyOrigin, AllowPrivateNetwork}` |
 | `Cookie` | `*CookieConfig` | `{Name, Path, Domain, MaxAge, Secure, HTTPOnly (*bool), SameSite, DisableSameSite, DisablePath, Expires, Partitioned, Priority}` |
-| `CheckOrigin` | `func(*http.Request) bool` | 自定义 Origin 校验（同时校验长轮询、OPTIONS 与 WS 升级） |
-| `HTTPMiddlewares` | `[]HTTPMiddleware` | `func(w http.ResponseWriter, r *http.Request) bool`，CORS 之后执行，返回 `true` 中止处理 |
-| `AllowRequest` | `func(*http.Request) error` | 握手前置鉴权钩子 |
-| `AllowRequestWithContext` | `func(context.Context, *http.Request) error` | 带上下文的异步握手鉴权钩子（请求取消或 `Shutdown` 时取消） |
-| `GenerateID` | `func(*http.Request) (string, error)` | 自定义 `sid` 生成器 |
-| `GenerateIDWithContext` | `func(context.Context, *http.Request) (string, error)` | 带上下文的自定义 `sid` 生成器 |
-| `InitialPacket` | `string` | 握手 `open` 包后紧跟下发的初始消息包 |
-| `Logger` | `*slog.Logger` | 结构化日志 |
-| `OnConnectionError` | `func(*http.Request, *ProtocolError)` | 握手/协议错误回调 |
-| `OnInitialHeaders` / `OnHeaders` | `func(http.Header, *http.Request)` | 响应头钩子 |
+| `CheckOrigin` | `func(*http.Request) bool` | custom Origin validator (applies to polling, OPTIONS, and WS upgrades) |
+| `HTTPMiddlewares` | `[]HTTPMiddleware` | `func(w http.ResponseWriter, r *http.Request) bool`, runs after CORS; return `true` to halt |
+| `AllowRequest` | `func(*http.Request) error` | handshake authorization hook |
+| `AllowRequestWithContext` | `func(context.Context, *http.Request) error` | context-aware async handshake auth hook (canceled on request cancel or `Shutdown`) |
+| `GenerateID` | `func(*http.Request) (string, error)` | custom `sid` generator |
+| `GenerateIDWithContext` | `func(context.Context, *http.Request) (string, error)` | context-aware custom `sid` generator |
+| `InitialPacket` | `string` | optional Engine.IO message packet sent immediately after `open` |
+| `Logger` | `*slog.Logger` | structured logger |
+| `OnConnectionError` | `func(*http.Request, *ProtocolError)` | handshake / protocol error hook |
+| `OnInitialHeaders` / `OnHeaders` | `func(http.Header, *http.Request)` | response header hooks |
 
-### 1.2 `Server` 与 `Socket`
+### 1.2 `Server` & `Socket`
 
 ```go
-// Server（实现 http.Handler）
+// Server (implements http.Handler)
 eio := engineio.NewServer(engineio.Config{...})
-eio.Path() string / eio.SetPath(p string)                          // 查询/动态切换路由路径
-eio.Use(func(r *http.Request) error)                            // 请求前置中间件（长轮询与 WS 升级均生效，返回 400 / code 3 MIDDLEWARE_FAILURE）
-eio.UseHTTP(func(w http.ResponseWriter, r *http.Request) bool)  // 可写响应体的 HTTP 前置中间件
-eio.RunHTTPMiddlewares(w, r) bool                               // 手动执行已注册 HTTPMiddleware
-eio.Context() context.Context                                   // Shutdown/Close 时取消（Reset 后重建）
+eio.Path() string / eio.SetPath(p string)                          // query / dynamically switch route path
+eio.Use(func(r *http.Request) error)                            // request middleware (polling & WS; 400 / code 3 MIDDLEWARE_FAILURE on error)
+eio.UseHTTP(func(w http.ResponseWriter, r *http.Request) bool)  // HTTP middleware able to write response body
+eio.RunHTTPMiddlewares(w, r) bool                               // manually run registered HTTPMiddlewares
+eio.Context() context.Context                                   // canceled on Shutdown/Close (recreated on Reset)
 eio.ListenAndServe(":3000") / eio.Serve(ln) / eio.Shutdown(ctx) / eio.Close() / eio.Reset()
-eio.OnConnection(func(sock *engineio.Socket))                   // 支持多监听
-eio.OnConnectionError(func(r *http.Request, err *engineio.ProtocolError)) // 支持多监听
+eio.OnConnection(func(sock *engineio.Socket))                   // supports multiple listeners
+eio.OnConnectionError(func(r *http.Request, err *engineio.ProtocolError))
 eio.OnInitialHeaders(fn) / eio.OnHeaders(fn) / eio.OnFlush(fn) / eio.OnDrain(fn)
 eio.Clients() []*Socket / eio.ClientIDs() []string / eio.ClientsCount() int
 eio.GetClient(sid string) (*Socket, bool)
@@ -78,66 +80,66 @@ sock.OnUpgrade(fn) / sock.OnUpgrading(fn) / sock.OnHeartbeat(fn) / sock.OnPacket
 sock.OnFlush(fn) / sock.OnDrain(fn) / sock.WriteBuffer() []Packet
 ```
 
-### 1.3 数据包、状态、断连原因与编解码
+### 1.3 Packets, States, Close Reasons & Codecs
 
-- **二进制消息**：`Message{Data []byte, IsBinary bool}`；`SendOptions{Compress *bool, OnSent func(Transport)}`。
-- **协议包**：`Packet{Type PacketType, Data []byte, IsBinary bool}`；`PacketType` 为 `'0'`(`Open`)、`'1'`(`Close`)、`'2'`(`Ping`)、`'3'`(`Pong`)、`'4'`(`Message`)、`'5'`(`Upgrade`)、`'6'`(`Noop`)。
-- **传输状态与连接状态**：`TransportState`（`TransportOpen`/`TransportClosing`/`TransportClosed`）、`ReadyState`（`StateOpening`/`StateOpen`/`StateClosing`/`StateClosed`）。
-- **关闭原因 `CloseReason`**：`CloseReasonTransportClose` (`"transport close"`)、`CloseReasonTransportError` (`"transport error"`)、`CloseReasonForcedClose` (`"forced close"`)、`CloseReasonPingTimeout` (`"ping timeout"`)、`CloseReasonParseError` (`"parse error"`)、`CloseReasonServerShutdown` (`"server shutting down"`)。
-- **协议错误码 `ErrorCode`**：`0`(`ErrCodeUnknownTransport`)、`1`(`ErrCodeUnknownSID`)、`2`(`ErrCodeBadHandshakeMethod`)、`3`(`ErrCodeBadRequest`)、`4`(`ErrCodeForbidden`)、`5`(`ErrCodeUnsupportedProtocolVersion`)；结构体 `*ProtocolError{Code, Message, Status, Context}`，构造函数 `NewProtocolError` / `NewProtocolErrorWithContext`。
-- **编解码工具**：`EncodePacket`、`EncodePayload`、`DecodePacketText`、`DecodePacketBinary`、`DecodePayload`、`EncodeOpenPacket`、`TextPacket`、`BinaryPacket`。
+- **Binary messages**: `Message{Data []byte, IsBinary bool}`; `SendOptions{Compress *bool, OnSent func(Transport)}`.
+- **Protocol packets**: `Packet{Type PacketType, Data []byte, IsBinary bool}`; `PacketType` values are `'0'` (`Open`), `'1'` (`Close`), `'2'` (`Ping`), `'3'` (`Pong`), `'4'` (`Message`), `'5'` (`Upgrade`), `'6'` (`Noop`).
+- **Transport & ready states**: `TransportState` (`TransportOpen`/`TransportClosing`/`TransportClosed`), `ReadyState` (`StateOpening`/`StateOpen`/`StateClosing`/`StateClosed`).
+- **Close reasons (`CloseReason`)**: `CloseReasonTransportClose` (`"transport close"`), `CloseReasonTransportError` (`"transport error"`), `CloseReasonForcedClose` (`"forced close"`), `CloseReasonPingTimeout` (`"ping timeout"`), `CloseReasonParseError` (`"parse error"`), `CloseReasonServerShutdown` (`"server shutting down"`).
+- **Protocol error codes (`ErrorCode`)**: `0` (`ErrCodeUnknownTransport`), `1` (`ErrCodeUnknownSID`), `2` (`ErrCodeBadHandshakeMethod`), `3` (`ErrCodeBadRequest`), `4` (`ErrCodeForbidden`), `5` (`ErrCodeUnsupportedProtocolVersion`); `*ProtocolError{Code, Message, Status, Context}` constructed via `NewProtocolError` / `NewProtocolErrorWithContext`.
+- **Codec helpers**: `EncodePacket`, `EncodePayload`, `DecodePacketText`, `DecodePacketBinary`, `DecodePayload`, `EncodeOpenPacket`, `TextPacket`, `BinaryPacket`.
 
 ---
 
 ## 2. `github.com/Stevenhwang/go-socketio/socketio`
 
-实现 **Socket.IO v5**，内置默认 `"/"` 命名空间、多命名空间复用、房间广播、连接状态恢复与通用集群适配器。
+Implements **Socket.IO v5** with built-in `"/"` namespace, multiplexed namespaces, rooms/broadcasting, Connection State Recovery, and generic cluster adapters.
 
-### 2.1 `Config` 与 `Server`
+### 2.1 `Config` & `Server`
 
 ```go
 type Config struct {
-	Path                        string                        // 默认 "/socket.io"（自动补全前导 "/"）
-	ConnectTimeout              time.Duration                 // 默认 45s
-	MaxHTTPBufferSize           int64                         // 便捷字段，透传给 Engine.MaxHTTPBufferSize
+	Path                        string                        // default "/socket.io" (normalizes leading "/")
+	ConnectTimeout              time.Duration                 // default 45s
+	MaxHTTPBufferSize           int64                         // convenience shortcut for Engine.MaxHTTPBufferSize
 	CORS                        *engineio.CORSConfig
-	HTTPMiddlewares             []engineio.HTTPMiddleware     // 透传至 Engine
+	HTTPMiddlewares             []engineio.HTTPMiddleware     // forwarded to Engine
 	Engine                      engineio.Config
-	AdapterFactory              AdapterFactory                // func(*Namespace) Adapter，默认 NewMemoryAdapter
-	MaxAttachments              int                           // 默认 10
-	MaxPayloadElements          int                           // 默认 100
-	MaxBinaryDepth              int                           // 默认 100
-	CleanupEmptyChildNamespaces bool                          // 动态子命名空间空时自动清理
+	AdapterFactory              AdapterFactory                // func(*Namespace) Adapter, defaults to NewMemoryAdapter
+	MaxAttachments              int                           // default 10
+	MaxPayloadElements          int                           // default 100
+	MaxBinaryDepth              int                           // default 100
+	CleanupEmptyChildNamespaces bool                          // auto-remove empty dynamic child namespaces
 	ConnectionStateRecovery     *ConnectionStateRecoveryConfig
 	Logger                      *slog.Logger
 }
 ```
 
-`Server` 核心方法（实现 `http.Handler`）：
+Core `Server` methods (implements `http.Handler`):
 
-- **生命周期与绑定**：`ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)` / `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)` / `Engine() *engineio.Server`
-- **动态配置与中间件**：`Path()` / `SetPath(p)`（同步更新底层 Engine.IO 路由并立即生效） / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f)` / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
-- **命名空间**：`Of(name, onConn...)` / `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)` / `OnNewNamespace(fn)` / `OffNewNamespace(fn...)` / `Namespaces()` / `Sockets()` / `AllSockets()`
-- **连接与房间钩子**：`Use(mw)` / `OnConnection(fn)` / `OffConnection(fn...)` / `OnCreateRoom(fn)` / `OnDeleteRoom(fn)` / `OnJoinRoom(fn)` / `OnLeaveRoom(fn)`
-- **广播与集群快捷方法**：`Emit` / `EmitWithAck` / `Send` / `Write` / `SendWithAck` / `WriteWithAck` / `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `FetchSockets`
-- **服务端事件**：`OnServerSideEvent(ev, fn)` / `OnceServerSideEvent(ev, fn)` / `OffServerSideEvent(ev)` / `ServerSideEmit(ev, args...)` / `ServerSideEmitWithAck(ctx, ev, args...)`
-- **恢复配置查询**：`RecoveryMaxDisconnectionDuration()` / `RecoveryMaxBufferedPackets()`
+- **Lifecycle & binding**: `ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)` / `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)` / `Engine() *engineio.Server`
+- **Runtime config & middleware**: `Path()` / `SetPath(p)` (propagates live to Engine.IO) / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f)` / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
+- **Namespaces**: `Of(name, onConn...)` / `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)` / `OnNewNamespace(fn)` / `OffNewNamespace(fn...)` / `Namespaces()` / `Sockets()` / `AllSockets()`
+- **Connection & room hooks**: `Use(mw)` / `OnConnection(fn)` / `OffConnection(fn...)` / `OnCreateRoom(fn)` / `OnDeleteRoom(fn)` / `OnJoinRoom(fn)` / `OnLeaveRoom(fn)`
+- **Broadcast & cluster shortcuts**: `Emit` / `EmitWithAck` / `Send` / `Write` / `SendWithAck` / `WriteWithAck` / `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `FetchSockets`
+- **Server-side events**: `OnServerSideEvent(ev, fn)` / `OnceServerSideEvent(ev, fn)` / `OffServerSideEvent(ev)` / `ServerSideEmit(ev, args...)` / `ServerSideEmitWithAck(ctx, ev, args...)`
+- **Recovery settings**: `RecoveryMaxDisconnectionDuration()` / `RecoveryMaxBufferedPackets()`
 
-### 2.2 `Namespace` 与动态命名空间 `ParentNamespace`
+### 2.2 `Namespace` & Dynamic `ParentNamespace`
 
 ```go
-nsp := io.Of("/chat")                           // 自动补全前导 "/"，"" 归一化为 "/"
-nsp.Use(mw).OnConnection(fn).OffConnection(fn...) // 返回 *Namespace 可链式调用
+nsp := io.Of("/chat")                           // normalizes leading "/"; "" -> "/"
+nsp.Use(mw).OnConnection(fn).OffConnection(fn...) // chainable *Namespace
 nsp.Name() / nsp.Server() / nsp.Adapter() / nsp.Sockets() / nsp.AllSockets() / nsp.Count()
-nsp.SetCleanupEmpty(bool)                       // 显式覆盖单子命名空间清理策略
+nsp.SetCleanupEmpty(bool)                       // per-child cleanup override
 nsp.OnCreateRoom / nsp.OnDeleteRoom / nsp.OnJoinRoom / nsp.OnLeaveRoom
 nsp.Emit / nsp.EmitWithAck / nsp.Send / nsp.Write / nsp.To / nsp.In / nsp.Except / nsp.Local / nsp.Volatile / nsp.Compress / nsp.Timeout
 nsp.SocketsJoin / nsp.SocketsLeave / nsp.DisconnectSockets / nsp.FetchSockets
 nsp.OnServerSideEvent / nsp.OnceServerSideEvent / nsp.OffServerSideEvent
 nsp.ServerSideEmit / nsp.ServerSideEmitWithAck
 
-// 动态正则/匹配命名空间（支持跨全部子命名空间广播、FetchSockets、AllSockets 与 serverSideEmit）
-rooms := io.OfRegExp(regexp.MustCompile(`^/room-\d+$`), onConn) // 或 io.OfMatch(NamespaceMatcher, onConn)
+// Dynamic regexp / predicate parent namespace (cross-child broadcast, FetchSockets, AllSockets, serverSideEmit)
+rooms := io.OfRegExp(regexp.MustCompile(`^/room-\d+$`), onConn) // or io.OfMatch(NamespaceMatcher, onConn)
 rooms.Use(mw).OnConnection(fn).OffConnection(fn...).OnServerSideEvent(ev, fn).OnceServerSideEvent(ev, fn).OffServerSideEvent(ev).SetCleanupEmpty(true)
 rooms.Children() []*Namespace / rooms.AllSockets() []string / rooms.FetchSockets(ctx) ([]*RemoteSocket, error)
 rooms.Emit / rooms.EmitWithAck / rooms.Send / rooms.Write / rooms.SendWithAck / rooms.WriteWithAck
@@ -145,7 +147,7 @@ rooms.To / rooms.In / rooms.Except / rooms.Local / rooms.Volatile / rooms.Compre
 rooms.SocketsJoin / rooms.SocketsLeave / rooms.DisconnectSockets / rooms.ServerSideEmit / rooms.ServerSideEmitWithAck
 ```
 
-### 2.3 `Socket`、事件、二进制与断连原因
+### 2.3 `Socket`, Events, Binaries & Disconnect Reasons
 
 ```go
 io.OnConnection(func(sock *socketio.Socket) {
@@ -154,77 +156,77 @@ io.OnConnection(func(sock *socketio.Socket) {
 	hs.DecodeAuth(&dst)
 	sock.Connected() / sock.Disconnected() / sock.Context() / sock.Recovered()
 
-	// 自定义数据（连接状态恢复开启时随会话持久化）
+	// Per-socket data (persisted across Connection State Recovery when enabled)
 	sock.SetData("user", "alice") / sock.GetData("user") / sock.AllData()
 
-	// 房间与断开
+	// Rooms & disconnect
 	sock.Join("r1", "r2") / sock.Leave("r1", "r2") / sock.Rooms() []string
-	sock.Disconnect(closeTransport bool) // false 仅断该命名空间，true 断整个 Engine.IO 连接
+	sock.Disconnect(closeTransport bool) // false closes namespace only; true closes Engine.IO session too
 
-	// 事件与中间件（Off* 不传回调时清空全部，传回调时仅移除指定单个回调；
-	// "disconnect" / "disconnecting" / "error" 会路由至对应生命周期回调，对齐官方 socket.ts）
+	// Events & middleware (Off* clears all when omitted, or removes matching callbacks;
+	// "disconnect" / "disconnecting" / "error" route to lifecycle hooks matching official socket.ts)
 	sock.On("ev", fn) / sock.Once("ev", fn) / sock.Off("ev", fn...) / sock.Listeners("ev") / sock.ListenerCount("ev")
 	sock.OnAny(fn) / sock.PrependAny(fn) / sock.OffAny(fn...) / sock.ListenersAny()
 	sock.OnAnyOutgoing(fn) / sock.PrependAnyOutgoing(fn) / sock.OffAnyOutgoing(fn...) / sock.ListenersAnyOutgoing()
 	sock.Use(EventMiddlewareFunc) / sock.OnError(fn)
 	sock.OnDisconnecting(fn) / sock.OnDisconnectingWithError(fn) / sock.OnDisconnect(fn) / sock.OnDisconnectWithError(fn)
-	// OnDisconnecting 执行期间 Connected() 仍为 true 且房间未清空，允许发送告别消息；Join/Leave/Disconnect 返回 ErrNotConnected
+	// During OnDisconnecting, Connected() remains true and rooms stay intact for goodbye emits; Join/Leave/Disconnect return ErrNotConnected
 
-	// 发送与链式选项（返回不可变 *SocketEmitter）
-	sock.Emit("msg", "hi", []byte{1, 2}) // []byte 与 socketio.Binary 自动编码为二进制附件
-	sock.EmitWithAck(ctx, "ping", "hi") // 返回 (AckResult, error)
-	sock.SendWithAck(ctx, "hi")         // 等价于 EmitWithAck(ctx, "message", "hi")
-	sock.Local().Emit("ev")             // 发往当前 socket 自身（与官方 socket.local 一致）
-	sock.To("room").Emit("ev", 1)       // 排除自身的房间广播
+	// Emitting & chainable flags (immutable *SocketEmitter)
+	sock.Emit("msg", "hi", []byte{1, 2}) // []byte and socketio.Binary auto-encode as binary attachments
+	sock.EmitWithAck(ctx, "ping", "hi") // returns (AckResult, error)
+	sock.SendWithAck(ctx, "hi")         // alias for EmitWithAck(ctx, "message", "hi")
+	sock.Local().Emit("ev")             // targets this socket itself (matches official socket.local)
+	sock.To("room").Emit("ev", 1)       // broadcasts to room excluding this socket
 	sock.Volatile().Compress(false).Local().Timeout(time.Second).Emit("ev")
 	sock.WithOptions(socketio.EmitOptions{Volatile: true, Local: true})
 	sock.Broadcast() / sock.In(...) / sock.Except(...)
 })
 ```
 
-- **入站 `Event`**：`Name`、`Args []json.RawMessage`、`Binaries [][]byte`、`HasAck`、`AckID`；方法 `Decode(dst...)`、`ReconstructedArgs()`、`Binary(i)`、`Ack(args...)`（单次安全，重复调用为 no-op）。
-- **出站 ACK `AckResult`**：`Args []json.RawMessage`、`Binaries [][]byte`；方法 `Decode(dst...)`、`ReconstructedArgs()`、`Binary(i)`。
-- **拒绝连接**：在 `Namespace.Use` 中返回 `socketio.NewConnectError("Unauthorized", map[string]any{"code": 401})`，客户端收到结构化 `CONNECT_ERROR`。
-- **断连原因 `DisconnectReason`**：`ReasonTransportClose` (`"transport close"`)、`ReasonTransportError` (`"transport error"`)、`ReasonForcedClose` (`"forced close"`)、`ReasonPingTimeout` (`"ping timeout"`)、`ReasonParseError` (`"parse error"`)、`ReasonServerShutdown` (`"server shutting down"`)、`ReasonForcedServerClose` (`"forced server close"`)、`ReasonClientNamespaceDisconn` (`"client namespace disconnect"`)、`ReasonServerNamespaceDisconn` (`"server namespace disconnect"`)。
-- **保留事件名**：`IsReservedEvent(name)`（拒绝 `"connect"`、`"connect_error"`、`"disconnect"`、`"disconnecting"`、`"newListener"`、`"removeListener"`）与 `IsReservedServerSideEvent(name)`（拒绝 `"connection"`、`"new_namespace"`）。
+- **Inbound `Event`**: `Name`, `Args []json.RawMessage`, `Binaries [][]byte`, `HasAck`, `AckID`; methods `Decode(dst...)`, `ReconstructedArgs()`, `Binary(i)`, `Ack(args...)` (idempotent one-shot).
+- **Outbound `AckResult`**: `Args []json.RawMessage`, `Binaries [][]byte`; methods `Decode(dst...)`, `ReconstructedArgs()`, `Binary(i)`.
+- **Connection rejection**: return `socketio.NewConnectError("Unauthorized", map[string]any{"code": 401})` inside `Namespace.Use` to emit structured `CONNECT_ERROR`.
+- **Disconnect reasons (`DisconnectReason`)**: `ReasonTransportClose` (`"transport close"`), `ReasonTransportError` (`"transport error"`), `ReasonForcedClose` (`"forced close"`), `ReasonPingTimeout` (`"ping timeout"`), `ReasonParseError` (`"parse error"`), `ReasonServerShutdown` (`"server shutting down"`), `ReasonForcedServerClose` (`"forced server close"`), `ReasonClientNamespaceDisconn` (`"client namespace disconnect"`), `ReasonServerNamespaceDisconn` (`"server namespace disconnect"`).
+- **Reserved event names**: `IsReservedEvent(name)` (rejects `"connect"`, `"connect_error"`, `"disconnect"`, `"disconnecting"`, `"newListener"`, `"removeListener"`) and `IsReservedServerSideEvent(name)` (rejects `"connection"`, `"new_namespace"`).
 
-### 2.4 `BroadcastOperator` 与 `RemoteSocket`
+### 2.4 `BroadcastOperator` & `RemoteSocket`
 
-由 `Server` / `Namespace` / `Socket` 的 `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `Broadcast` 返回（每次链式调用返回新副本）：
+Returned by `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `Broadcast` on `Server`, `Namespace`, and `Socket` (immutable copies per call):
 
 ```go
 op := io.To("a").Except("bot").Local().Volatile().Compress(true).Timeout(time.Second)
 op.Emit("ev", args...)
-op.EmitWithAck(ctx, "ev", args...)   // 返回 ([]AckResult, error)，超时返回 (partial, ErrAckTimeout)
+op.EmitWithAck(ctx, "ev", args...)   // returns ([]AckResult, error); on timeout returns (partial, ErrAckTimeout)
 op.Send(args...) / op.Write(args...) / op.SendWithAck(ctx, args...) / op.WriteWithAck(ctx, args...)
 op.SocketsJoin("r1") / op.SocketsLeave("r1") / op.DisconnectSockets(closeTransport bool)
-remotes, err := op.FetchSockets(ctx) // 返回 []*RemoteSocket（本地活 *Socket + 集群远端快照）
+remotes, err := op.FetchSockets(ctx) // returns []*RemoteSocket (live local *Socket + remote cluster snapshots)
 ```
 
-`*RemoteSocket` 提供 `ID()`、`Handshake()`、`Rooms()`、`Data()`、`IsLocal()`、`LocalSocket()`、`Timeout(d)`、`Emit`、`Send`、`Write`、`EmitWithAck`、`SendWithAck`、`WriteWithAck`、`Join`、`Leave`、`Disconnect`。本地节点的 socket 绑定活 `*Socket`（`IsLocal() == true`，`LocalSocket() != nil`，房间/数据/事件/断开操作直接作用于本地实例）；远端集群节点返回快照并通过集群总线操作。
+`*RemoteSocket` exposes `ID()`, `Handshake()`, `Rooms()`, `Data()`, `IsLocal()`, `LocalSocket()`, `Timeout(d)`, `Emit`, `Send`, `Write`, `EmitWithAck`, `SendWithAck`, `WriteWithAck`, `Join`, `Leave`, and `Disconnect`. Sockets on the local node bind to the live `*Socket` (`IsLocal() == true`, `LocalSocket() != nil`) so room, data, event, and disconnect actions act directly on the local instance; remote cluster nodes return snapshots operated through the cluster bus.
 
-### 2.5 连接状态恢复（Connection State Recovery）
+### 2.5 Connection State Recovery
 
 ```go
 io := socketio.NewServer(socketio.Config{
 	ConnectionStateRecovery: &socketio.ConnectionStateRecoveryConfig{
-		Enabled:                  true,          // 默认 false
+		Enabled:                  true,          // default false
 		MaxDisconnectionDuration: 2 * time.Minute,
-		MaxBufferedPackets:       10_000,        // 恢复包缓冲上限，< 0 不限制
-		SkipMiddlewares:          nil,           // nil 默认 true（恢复成功且连接打开时跳过连接中间件）
+		MaxBufferedPackets:       10_000,        // < 0 for unlimited
+		SkipMiddlewares:          nil,           // nil defaults to true (skips namespace middleware on valid recovery)
 	},
 })
 ```
 
-- 服务端在 `CONNECT` 确认包中下发 `{"sid":"...","pid":"..."}`，在非 ACK 且非 `Volatile` 的 `EVENT`/`BINARY_EVENT` 末尾追加单调偏移。
-- 可恢复断线（`transport close` / `transport error` / `ping timeout` / `forced close` / `server shutting down` / `forced server close`）会在清理房间前自动持久化 `sid`/`pid`/`rooms`/`data`；主动客户端 `41`、`Disconnect(false)` 与 `ReasonParseError` 不持久化。
-- 客户端重连携带 `auth: { pid, offset }`（兼容仅带 `pid`）时自动恢复原 `sid`、`rooms`、`data` 并在 `CONNECT` 前补发漏包，`sock.Recovered()` 返回 `true`；恢复成功后消费删除 `pid` 防重放，若 `SkipMiddlewares: false` 且中间件拒绝则保留会话供后续重试。
-- `Local().Emit()` 与 `sock.Local().Emit()` 仅投递本节点，不写入共享 `SessionStore`；独立 Emitter 广播在各集群节点生成一致的确定性偏移，共享存储自动去重。
-- 默认使用 `MemoryAdapter` 内存存储；配合 `redisadapter` 且开启 `EnableRecoveryStore: true` 可跨集群节点恢复。
+- The server sends `{"sid":"...","pid":"..."}` in `CONNECT` acks and appends a monotonic offset to every non-ACK, non-`Volatile` `EVENT`/`BINARY_EVENT`.
+- Recoverable disconnects (`transport close`, `transport error`, `ping timeout`, `forced close`, `server shutting down`, `forced server close`) persist `sid`/`pid`/`rooms`/`data` before clearing rooms; client `41`, `Disconnect(false)`, and `ReasonParseError` are non-recoverable.
+- Reconnecting clients passing `auth: { pid, offset }` (or `pid` alone) restore their original `sid`, `rooms`, and `data`, receive missed packets before the `CONNECT` ack, and get `sock.Recovered() == true`. Upon completion `pid` is consumed and deleted; if `SkipMiddlewares: false` and middleware rejects, the session stays persisted for retry.
+- `Local().Emit()` and `sock.Local().Emit()` deliver only locally and never write to shared `SessionStore`; standalone emitter broadcasts generate identical deterministic offsets across cluster nodes for atomic deduplication.
+- Uses in-memory `MemoryAdapter` by default; pair with `redisadapter` and `EnableRecoveryStore: true` for cross-node cluster recovery.
 
-### 2.6 通用集群适配器、`InMemoryClusterBus` 与 `ClusterEmitter`
+### 2.6 Generic Cluster Adapters, `InMemoryClusterBus` & `ClusterEmitter`
 
-核心包不引入 Redis 依赖，可直接用于单进程多节点或自定义消息总线：
+The core `socketio` package has zero Redis dependencies and supports multi-node in-process clusters or custom message buses:
 
 ```go
 bus := socketio.NewInMemoryClusterBus()
@@ -252,92 +254,92 @@ _ = io.ServerSideEmit("cfg:reload", "v2")
 replies, err := io.ServerSideEmitWithAck(ctx, "cfg:reload", "v2")
 ```
 
-- **通用集群适配器**：`NewClusterAdapter`（无心跳轻量适配器，配合 `InMemoryClusterBus` 可通过 `PeerCounter` 自动感知对端数量）与 `NewClusterAdapterWithHeartbeat`（心跳节点发现 + 按需刷新空闲心跳 + 失联剔除）。
-- **自定义总线**：实现 `ClusterMessageBus`（`ClusterPublisher` + `ClusterSubscriber`）即可接入任意消息中间件；若总线支持精确统计对端数量，可额外实现可选接口 `PeerCounter`（`PeerCount(nsp, excludeUID string) int`）。
-- **通用独立 Emitter**：`socketio.NewClusterEmitter(pub EmitterPublisher)` 提供 `Of`、`Namespace`、`Emit`、`To`、`In`、`Except`、`Volatile`、`Compress`、`Timeout`、`SocketsJoin`、`SocketsLeave`、`DisconnectSockets`、`ServerSideEmit`。
-- **自定义 Adapter / SessionStore**：实现 `Adapter` 接口可替换房间与广播后端；额外实现 `SessionStore` 与可选 `SessionConsumer`（`DeleteSession`）即可接入自定义分布式连接状态恢复存储。
+- **Generic cluster adapters**: `NewClusterAdapter` (lightweight, heartbeat-free; discovers peer count via `PeerCounter` on `InMemoryClusterBus`) and `NewClusterAdapterWithHeartbeat` (peer discovery, idle-deferred heartbeat refresh, dead-peer eviction).
+- **Custom message bus**: implement `ClusterMessageBus` (`ClusterPublisher` + `ClusterSubscriber`) to integrate any message broker; optionally implement `PeerCounter` (`PeerCount(nsp, excludeUID string) int`) for exact peer counts.
+- **Generic standalone emitter**: `socketio.NewClusterEmitter(pub EmitterPublisher)` provides `Of`, `Namespace`, `Emit`, `To`, `In`, `Except`, `Volatile`, `Compress`, `Timeout`, `SocketsJoin`, `SocketsLeave`, `DisconnectSockets`, and `ServerSideEmit`.
+- **Custom `Adapter` / `SessionStore`**: implement `Adapter` to replace the room/broadcast backend; implement `SessionStore` and optional `SessionConsumer` (`DeleteSession`) for custom distributed recovery storage.
 
 ---
 
 ## 3. `github.com/Stevenhwang/go-socketio/redisadapter`
 
-基于 `github.com/redis/go-redis/v9` 的集群适配器与跨节点分布式恢复存储（面向纯 Go 集群）。
+Redis cluster adapter and distributed recovery store backed by `github.com/redis/go-redis/v9` (pure-Go cluster stack).
 
-### 3.1 传输模式与 `Config`
+### 3.1 Transport Modes & `Config`
 
 ```go
 const (
-	redisadapter.ModePubSub  // Redis PUBLISH / SUBSCRIBE（默认，适合单机/Sentinel）
-	redisadapter.ModeStreams // Redis Streams XADD / XREAD（适合多分片 Cluster / 海量动态命名空间）
+	redisadapter.ModePubSub  // Redis PUBLISH / SUBSCRIBE (default; single-node / Sentinel)
+	redisadapter.ModeStreams // Redis Streams XADD / XREAD (multi-shard Cluster / high-cardinality dynamic namespaces)
 )
 
 type Config struct {
-	Mode                TransportMode                  // ModePubSub（默认）或 ModeStreams
-	ChannelPrefix       string                         // 默认 "socket.io"（ModePubSub）
-	StreamName          string                         // 默认 "socket.io"（ModeStreams）
-	StreamMaxLen        int64                          // 默认 10000（XADD MAXLEN ~ N）
-	XReadBlock          time.Duration                  // 默认 2s
-	XReadCount          int64                          // 默认 100
-	EnableRecoveryStore bool                           // 启用跨节点分布式连接状态恢复
-	RecoveryKeyPrefix   string                         // 默认 "sio:rec"
-	Cluster             socketio.ClusterAdapterOptions // 心跳与请求超时配置
+	Mode                TransportMode                  // ModePubSub (default) or ModeStreams
+	ChannelPrefix       string                         // default "socket.io" (ModePubSub)
+	StreamName          string                         // default "socket.io" (ModeStreams)
+	StreamMaxLen        int64                          // default 10000 (XADD MAXLEN ~ N)
+	XReadBlock          time.Duration                  // default 2s
+	XReadCount          int64                          // default 100
+	EnableRecoveryStore bool                           // enables distributed Redis Connection State Recovery
+	RecoveryKeyPrefix   string                         // default "sio:rec"
+	Cluster             socketio.ClusterAdapterOptions // heartbeat and request timeout settings
 }
 ```
 
-### 3.2 构造与使用
+### 3.2 Construction & Usage
 
 ```go
-// 方式一：通过 AdapterFactory 配置所有静态/动态命名空间
+// Option 1: configure all static and dynamic namespaces via AdapterFactory
 io := socketio.NewServer(socketio.Config{
 	AdapterFactory: redisadapter.NewAdapterFactory(pubClient, subClient, cfg),
 })
 
-// 方式二：直接为单个 Namespace 构造
+// Option 2: construct directly for a single Namespace
 ad := redisadapter.NewAdapter(nsp, pubClient, subClient, cfg)
 defer ad.Close()
 ```
 
-- **连接说明**：参数类型为 `redis.UniversalClient`（兼容单机 `*redis.Client`、Sentinel `*redis.FailoverClient` 与 `*redis.ClusterClient`）：
-  - `ModeStreams`：`subClient` 可传 `nil`，复用 `pubClient`；点对点响应写入请求节点专属响应 Stream（`RedisStreamResponseKey`，自带 TTL 并在 `Unsubscribe`/`Close` 时清理），不污染广播 Stream。
-  - `ModePubSub`：需独立订阅连接；若 `subClient` 为 `nil` 且 `pubClient` 是 `*redis.Client`，内部自动克隆专用订阅连接并在 `Close()` 时关闭；订阅通道断线时自动指数退避重连。若 `pubClient` 为非 `*redis.Client`（如 `*redis.ClusterClient`），必须显式传入 `subClient`。
-- **跨节点恢复（`RecoveryStore`）**：同时设置 `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`。Redis key 自动带 `{<nsp>}` hash tag 规避 `CROSSSLOT`，通过 Lua 脚本原子去重并强制 `MaxBufferedPackets` 上限，保留 `Socket.Data` 的 Go 基础/二进制类型与纳秒级时间精度，`Local().Emit()` 不写入共享存储，恢复后 `DeleteSession` 删除 `pid` 防重放。也可通过 `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)` 单独构造。
+- **Connection rules**: accepts `redis.UniversalClient` (`*redis.Client`, `*redis.FailoverClient`, `*redis.ClusterClient`):
+  - `ModeStreams`: `subClient` may be `nil` (reuses `pubClient`); targeted responses are written to a per-requester response stream (`RedisStreamResponseKey`) with TTL and cleaned up on `Unsubscribe`/`Close`.
+  - `ModePubSub`: requires a dedicated subscription connection. If `subClient == nil` and `pubClient` is a `*redis.Client`, a dedicated connection is cloned automatically and closed in `Close()`. Broken Pub/Sub connections reconnect with exponential backoff. For non-`*redis.Client` clients (e.g. `*redis.ClusterClient`), `subClient` must be explicitly supplied.
+- **Cross-node recovery (`RecoveryStore`)**: enable both `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true`. Redis keys automatically include a `{<nsp>}` hash tag to avoid `CROSSSLOT` errors, Lua scripts deduplicate offsets atomically and enforce `MaxBufferedPackets`, `Socket.Data` preserves Go scalar/binary types with nanosecond timestamps, `Local().Emit()` never writes to shared Redis, and `DeleteSession` consumes `pid` after recovery. You can also construct a store directly via `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)`.
 
 ---
 
 ## 4. `github.com/Stevenhwang/go-socketio/redisemitter`
 
-独立于 `*socketio.Server` 的 Redis Emitter，可在任意后台服务、定时任务或 HTTP 控制器中直接向集群推送事件，与 `redisadapter` 在 `ModePubSub` 和 `ModeStreams` 下完全互通（需保持 `Mode` 及 `ChannelPrefix` / `StreamName` 一致）。
+Standalone Redis Emitter independent of `*socketio.Server`, usable from background workers, cron jobs, or HTTP handlers. Fully interoperable with `redisadapter` in both `ModePubSub` and `ModeStreams` (with matching `Mode` and `ChannelPrefix` / `StreamName`).
 
 ```go
 emitter := redisemitter.NewEmitter(rdb, redisemitter.Config{
-	Mode:          redisemitter.ModePubSub, // 或 redisemitter.ModeStreams
-	ChannelPrefix: "socket.io",             // 需与 redisadapter 一致
-	StreamName:    "socket.io",             // 需与 redisadapter 一致（ModeStreams）
+	Mode:          redisemitter.ModePubSub, // or redisemitter.ModeStreams
+	ChannelPrefix: "socket.io",             // must match redisadapter
+	StreamName:    "socket.io",             // must match redisadapter (ModeStreams)
 	StreamMaxLen:  10000,
 })
 ```
 
-所有网络写操作均接收 `context.Context` 并返回 `error`：
+All network publishing methods accept `context.Context` and return `error`:
 
 ```go
-emitter.Of("/chat")                                        // 切换命名空间（自动归一化）
-emitter.Namespace() / emitter.Mode()                       // 查询当前命名空间与传输模式
-emitter.Emit(ctx, "notice", "hi", []byte{1, 2})            // 全命名空间广播（支持二进制）
-emitter.To("room1", "room2").Except("bot").Emit(ctx, "ev") // 房间定向广播（In 为 To 别名）
+emitter.Of("/chat")                                        // switch namespace (normalized automatically)
+emitter.Namespace() / emitter.Mode()                       // inspect target namespace and transport mode
+emitter.Emit(ctx, "notice", "hi", []byte{1, 2})            // namespace-wide broadcast (binary supported)
+emitter.To("room1", "room2").Except("bot").Emit(ctx, "ev") // room-targeted broadcast (In is an alias for To)
 emitter.Volatile().Compress(true).Emit(ctx, "ev")
-emitter.SocketsJoin(ctx, "vip")                            // 批量让匹配 socket 加入房间
-emitter.In("room1").SocketsLeave(ctx, "vip")               // 批量让匹配 socket 离开房间
-emitter.DisconnectSockets(ctx, false)                      // 批量断开匹配 socket
-emitter.ServerSideEmit(ctx, "cache:reload", "v2")          // 向集群全部 Socket.IO 节点发送服务端事件（不支持 ACK）
+emitter.SocketsJoin(ctx, "vip")                            // add matching sockets to rooms
+emitter.In("room1").SocketsLeave(ctx, "vip")               // remove matching sockets from rooms
+emitter.DisconnectSockets(ctx, false)                      // disconnect matching sockets
+emitter.ServerSideEmit(ctx, "cache:reload", "v2")          // server-to-server event to all Socket.IO nodes (no ACKs)
 ```
 
 ---
 
-## 5. 常见错误值速查
+## 5. Exported Error Values
 
-| 包 | 导出错误变量 |
+| Package | Exported Errors |
 | --- | --- |
-| `engineio` | `ErrClosed`、`ErrInvalidPacket`、`ErrPayloadTooLarge`、`ErrTooManyChunks`、`ErrTransportClosed`、`ErrUpgradeTimeout`、`ErrDuplicateSID`、`ErrHTTPRequestTimeout`、`ErrInvalidContent` |
-| `socketio` | `ErrReservedEvent`、`ErrAckTimeout`、`ErrSocketClosed`、`ErrNotConnected`、`ErrNoAckExpected`、`ErrInvalidPacket`、`ErrInvalidPayload`、`ErrTooManyAttachments`、`ErrMaxDepthExceeded`、`ErrUnsupported`、`ErrClusterTimeout` |
-| `redisadapter` | `ErrNilRedisClient`、`ErrSubClientNeeded`、`ErrInvalidMode`、`ErrBusClosed` |
+| `engineio` | `ErrClosed`, `ErrInvalidPacket`, `ErrPayloadTooLarge`, `ErrTooManyChunks`, `ErrTransportClosed`, `ErrUpgradeTimeout`, `ErrDuplicateSID`, `ErrHTTPRequestTimeout`, `ErrInvalidContent` |
+| `socketio` | `ErrReservedEvent`, `ErrAckTimeout`, `ErrSocketClosed`, `ErrNotConnected`, `ErrNoAckExpected`, `ErrInvalidPacket`, `ErrInvalidPayload`, `ErrTooManyAttachments`, `ErrMaxDepthExceeded`, `ErrUnsupported`, `ErrClusterTimeout` |
+| `redisadapter` | `ErrNilRedisClient`, `ErrSubClientNeeded`, `ErrInvalidMode`, `ErrBusClosed` |
 | `redisemitter` | `ErrNilRedisClient` |

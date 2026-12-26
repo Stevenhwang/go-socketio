@@ -12,7 +12,7 @@
 - `redisemitter/` — Standalone Redis Emitter (`ModePubSub` & `ModeStreams`, wire-compatible with `redisadapter`).
 - `internal/` — shared helpers (`idgen`, `cors`).
 - `examples/` — `standalone`, `mux` (`http.ServeMux`), `chat`, `features` (dynamic `ParentNamespace`, recovery, in-memory dual-node cluster + `ServerSideEmitWithAck`, `ClusterEmitter`, request middleware), and `cluster_redis` (Redis multi-node cluster + standalone emitter) demos.
-- `README.md`, `docs/guide.md` & `docs/api.md` — concise project overview & quick start, integration/deployment guide, and source-verified Go API reference.
+- `README.md`, `docs/guide.md` & `docs/api.md` — English default documentation (project overview & quick start, integration/deployment guide, and source-verified Go API reference), with Simplified Chinese mirrors preserved at `README.zh-CN.md`, `docs/guide.zh-CN.md`, and `docs/api.zh-CN.md`.
 - `test/compliance/` & `test/interop/` — Go servers and JS client scripts for the official protocol compliance suites and real JS interop tests.
 - `./socket.io/` — **read-only** clone of official `socketio/socket.io` used strictly for protocol specs, package API docs, JS reference code, and compliance suites. **Do not modify `./socket.io/`.**
   - Engine.IO v4 spec & suite: `socket.io/docs/engine.io-protocol/v4-current.md`, `socket.io/docs/engine.io-protocol/v4-test-suite/test-suite.js`
