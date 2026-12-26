@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -365,5 +366,179 @@ func TestPointerReceiverMarshalerValueVsAddressableMatchingStdlib(t *testing.T) 
 	wantMapHdr := `51-["ev",{"k":{"blob":{"_placeholder":true,"num":0},"name":"x"}}]`
 	if encMap.Header != wantMapHdr {
 		t.Fatalf("map[string]T header = %q, want %q", encMap.Header, wantMapHdr)
+	}
+}
+
+type textMapKey struct {
+	K string
+}
+
+func (k textMapKey) MarshalText() ([]byte, error) {
+	return []byte("tk:" + k.K), nil
+}
+
+type ptrTextMapKey struct {
+	K string
+}
+
+func (k *ptrTextMapKey) MarshalText() ([]byte, error) {
+	return []byte("ptk:" + k.K), nil
+}
+
+type strKeyWithTextMarshaler string
+
+func (s strKeyWithTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte("should-not-use:" + string(s)), nil
+}
+
+type intKeyWithTextMarshaler int
+
+func (i intKeyWithTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("im:%d", i)), nil
+}
+
+type errTextMapKey struct{}
+
+func (errTextMapKey) MarshalText() ([]byte, error) {
+	return nil, errors.New("key marshal failed")
+}
+
+func TestBinaryExtractionNonStringMapKeys(t *testing.T) {
+	// 1. map[int][]byte — sorted lexicographically by stringified key ("-5" < "10" < "2"), matching encoding/json.
+	encIntMap, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[int][]byte{2: {2}, 10: {1}, -5: {3}},
+	}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("map[int][]byte encode failed: %v", err)
+	}
+	wantIntHdr := `53-["ev",{"-5":{"_placeholder":true,"num":0},"10":{"_placeholder":true,"num":1},"2":{"_placeholder":true,"num":2}}]`
+	if encIntMap.Header != wantIntHdr {
+		t.Fatalf("map[int][]byte header = %q, want %q", encIntMap.Header, wantIntHdr)
+	}
+	if len(encIntMap.Binaries) != 3 ||
+		!bytes.Equal(encIntMap.Binaries[0], []byte{3}) ||
+		!bytes.Equal(encIntMap.Binaries[1], []byte{1}) ||
+		!bytes.Equal(encIntMap.Binaries[2], []byte{2}) {
+		t.Fatalf("map[int][]byte binaries = %#v, want [{3} {1} {2}]", encIntMap.Binaries)
+	}
+	// Round-trip reconstruction into map[string]any{"-5": {3}, "10": {1}, "2": {2}}.
+	pkt, err := DecodePacket(encIntMap.Header, ParserConfig{})
+	if err != nil {
+		t.Fatalf("DecodePacket failed: %v", err)
+	}
+	decoded, err := ReconstructPacketArgs(pkt.Data, encIntMap.Binaries, 0)
+	if err != nil {
+		t.Fatalf("ReconstructPacketArgs failed: %v", err)
+	}
+	gotMap := decoded[1].(map[string]any)
+	if !bytes.Equal(gotMap["-5"].([]byte), []byte{3}) ||
+		!bytes.Equal(gotMap["10"].([]byte), []byte{1}) ||
+		!bytes.Equal(gotMap["2"].([]byte), []byte{2}) {
+		t.Fatalf("reconstructed map[int][]byte = %#v", gotMap)
+	}
+
+	// 2. Custom unsigned int key & custom string key.
+	type customU64 uint64
+	type customStr string
+	encCustomKeys, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[customU64][]byte{10: {1}, 2: {2}},
+		map[customStr][]byte{"b": {4}, "a": {3}},
+	}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("custom key maps encode failed: %v", err)
+	}
+	wantCustomHdr := `54-["ev",{"10":{"_placeholder":true,"num":0},"2":{"_placeholder":true,"num":1}},{"a":{"_placeholder":true,"num":2},"b":{"_placeholder":true,"num":3}}]`
+	if encCustomKeys.Header != wantCustomHdr {
+		t.Fatalf("custom key maps header = %q, want %q", encCustomKeys.Header, wantCustomHdr)
+	}
+
+	// 3. TextMarshaler value key & pointer key (including nil pointer key -> "").
+	encTM, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[textMapKey][]byte{{K: "b"}: {2}, {K: "a"}: {1}},
+		map[*ptrTextMapKey][]byte{nil: {9}, {K: "a"}: {8}},
+	}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("TextMarshaler key maps encode failed: %v", err)
+	}
+	wantTMHdr := `54-["ev",{"tk:a":{"_placeholder":true,"num":0},"tk:b":{"_placeholder":true,"num":1}},{"":{"_placeholder":true,"num":2},"ptk:a":{"_placeholder":true,"num":3}}]`
+	if encTM.Header != wantTMHdr {
+		t.Fatalf("TextMarshaler key maps header = %q, want %q", encTM.Header, wantTMHdr)
+	}
+
+	// 4. Precedence matching encoding/json's resolveKeyName:
+	//    - string kind wins over TextMarshaler
+	//    - TextMarshaler wins over integer kind
+	encPrec, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[strKeyWithTextMarshaler][]byte{"x": {1}},
+		map[intKeyWithTextMarshaler][]byte{7: {2}},
+	}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("key precedence maps encode failed: %v", err)
+	}
+	wantPrecHdr := `52-["ev",{"x":{"_placeholder":true,"num":0}},{"im:7":{"_placeholder":true,"num":1}}]`
+	if encPrec.Header != wantPrecHdr {
+		t.Fatalf("key precedence header = %q, want %q", encPrec.Header, wantPrecHdr)
+	}
+
+	// 5. Non-string-key map nested inside a struct (valueContainsBinary must detect & extract).
+	type structWithIntKeyMap struct {
+		ID    int            `json:"id"`
+		Blobs map[int][]byte `json:"blobs"`
+	}
+	encStruct, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		structWithIntKeyMap{ID: 42, Blobs: map[int][]byte{1: {5, 6}}},
+	}, ParserConfig{})
+	if err != nil {
+		t.Fatalf("struct with map[int][]byte failed: %v", err)
+	}
+	wantStructHdr := `51-["ev",{"blobs":{"1":{"_placeholder":true,"num":0}},"id":42}]`
+	if encStruct.Header != wantStructHdr || len(encStruct.Binaries) != 1 || !bytes.Equal(encStruct.Binaries[0], []byte{5, 6}) {
+		t.Fatalf("struct with map[int][]byte = (%q, bins=%#v), want (%q, [{5 6}])", encStruct.Header, encStruct.Binaries, wantStructHdr)
+	}
+
+	// 6. Struct with non-binary map[int]string / nil map[int][]byte stays plain EVENT (2["ev",...]).
+	type structNoBinIntMap struct {
+		Names map[int]string `json:"names"`
+		Empty map[int][]byte `json:"empty"`
+	}
+	encNoBin, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		structNoBinIntMap{Names: map[int]string{1: "one"}, Empty: nil},
+	}, ParserConfig{})
+	if err != nil || len(encNoBin.Binaries) != 0 || encNoBin.Header != `2["ev",{"names":{"1":"one"},"empty":null}]` {
+		t.Fatalf("structNoBinIntMap = (%q, bins=%#v, err=%v)", encNoBin.Header, encNoBin.Binaries, err)
+	}
+
+	// 7. Non-addressable struct value inside map[int]T with pointer-receiver MarshalJSON -> extracts binary like stdlib.
+	valT := ptrReceiverBinStruct{Blob: []byte{7, 8}, Name: "z"}
+	encMapValT, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[int]ptrReceiverBinStruct{1: valT},
+	}, ParserConfig{})
+	if err != nil || len(encMapValT.Binaries) != 1 || !bytes.Equal(encMapValT.Binaries[0], []byte{7, 8}) {
+		t.Fatalf("map[int]ptrReceiverBinStruct = (%q, bins=%#v, err=%v)", encMapValT.Header, encMapValT.Binaries, err)
+	}
+	wantMapValTHdr := `51-["ev",{"1":{"blob":{"_placeholder":true,"num":0},"name":"z"}}]`
+	if encMapValT.Header != wantMapValTHdr {
+		t.Fatalf("map[int]ptrReceiverBinStruct header = %q, want %q", encMapValT.Header, wantMapValTHdr)
+	}
+
+	// 8. TextMarshaler key error is propagated.
+	if _, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[errTextMapKey][]byte{{}: {1}},
+	}, ParserConfig{}); err == nil {
+		t.Fatalf("expected error from failing TextMarshaler key, got nil")
+	}
+
+	// 9. Unsupported map key type (map[bool][]byte) returns error matching encoding/json.
+	if _, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		map[bool][]byte{true: {1}},
+	}, ParserConfig{}); err == nil {
+		t.Fatalf("expected error for map[bool][]byte, got nil")
+	}
+
+	// 10. Cyclic map[int]any does not stack overflow and returns ErrMaxDepthExceeded.
+	cyclic := map[int]any{}
+	cyclic[1] = cyclic
+	if _, err := EncodeEventPacket("/", false, 0, "ev", []any{cyclic}, ParserConfig{}); !errors.Is(err, ErrMaxDepthExceeded) {
+		t.Fatalf("cyclic map[int]any err = %v, want ErrMaxDepthExceeded", err)
 	}
 }

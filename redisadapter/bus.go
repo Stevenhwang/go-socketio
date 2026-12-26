@@ -547,7 +547,7 @@ func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
 	sub.closePubSub()
 
 	go func() {
-		defer b.releaseSlot(key, slot)
+		defer close(closingCh)
 		sub.wg.Wait()
 		if sub.respStreamKey != "" && b.pubClient != nil && b.shouldCleanupRespStream(key, sub.gen) {
 			delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -561,7 +561,7 @@ func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
 			slot.closingSub = nil
 		}
 		slot.mu.Unlock()
-		close(closingCh)
+		b.releaseSlot(key, slot)
 	}()
 
 	select {

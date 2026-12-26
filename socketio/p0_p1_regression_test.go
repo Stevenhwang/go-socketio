@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -422,6 +425,100 @@ func dialSocketIOWSPath(t *testing.T, httpURL, path string) (*testWSClient, stri
 		t.Fatalf("expected EIO open, got (%q, %v)", string(openMsg), err)
 	}
 	return tc, ""
+}
+
+func TestConcurrentSetPathKeepsSocketIOAndEngineIOConsistent(t *testing.T) {
+	srv := NewServer(Config{})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	paths := []string{"/p-a", "/p-b", "/p-c", "/p-d"}
+	tsClient := &http.Client{Timeout: 2 * time.Second}
+
+	// Run multiple waves of concurrent SetPath calls while readers hammer Path(), Engine().Path(),
+	// and live HTTP requests. After each wave joins, Socket.IO, Engine.IO, and live HTTP routing
+	// must be 100% consistent (never diverging due to interleaved SetPath calls).
+	for wave := 0; wave < 25; wave++ {
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					srv.SetPath(paths[(id+i+wave)%len(paths)])
+				}
+			}(w)
+		}
+		for r := 0; r < 2; r++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 15; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = srv.Path()
+					_ = srv.Engine().Path()
+					resp, err := tsClient.Get(ts.URL + paths[(id+i)%len(paths)] + "/?EIO=4&transport=polling")
+					if err == nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+				}
+			}(r)
+		}
+
+		wg.Wait()
+		close(stop)
+
+		gotSIO := srv.Path()
+		gotEIO := srv.Engine().Path()
+		if gotSIO != gotEIO {
+			t.Fatalf("wave %d: srv.Path()=%q != srv.Engine().Path()=%q", wave, gotSIO, gotEIO)
+		}
+	}
+
+	// Deterministic final SetPath after concurrency -> Socket.IO, Engine.IO, and HTTP routing match.
+	srv.SetPath(paths[2])
+	finalSIO := srv.Path()
+	finalEIO := srv.Engine().Path()
+	if finalSIO != finalEIO || finalSIO != paths[2] {
+		t.Fatalf("final path mismatch: srv.Path()=%q srv.Engine().Path()=%q, want %q", finalSIO, finalEIO, paths[2])
+	}
+	for _, p := range paths {
+		resp, err := tsClient.Get(ts.URL + p + "/?EIO=4&transport=polling")
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", p, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		wantStatus := http.StatusNotFound
+		if p == finalSIO {
+			wantStatus = http.StatusOK
+		}
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("GET %s status = %d, want %d (final path = %q)", p, resp.StatusCode, wantStatus, finalSIO)
+		}
+	}
+
+	// Bind to an external Engine.IO server with a distinct path -> srv.Path() must reflect it,
+	// and subsequent SetPath must update both.
+	extEIO := engineio.NewServer(engineio.Config{Path: "/ext-eio"})
+	defer extEIO.Close()
+	srv.Bind(extEIO)
+	if srv.Path() != "/ext-eio" || srv.Engine().Path() != "/ext-eio" {
+		t.Fatalf("after Bind(extEIO): srv.Path()=%q eio.Path()=%q, want /ext-eio", srv.Path(), srv.Engine().Path())
+	}
+	srv.SetPath("/after-bind")
+	if srv.Path() != "/after-bind" || extEIO.Path() != "/after-bind" {
+		t.Fatalf("after SetPath(/after-bind): srv.Path()=%q extEIO.Path()=%q", srv.Path(), extEIO.Path())
+	}
 }
 
 var _ = json.Marshal

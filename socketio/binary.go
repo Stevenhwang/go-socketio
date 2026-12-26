@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -213,19 +214,31 @@ func extractBinaryReflect(rv reflect.Value, buffers *[][]byte, depth, maxDepth i
 		}
 		return out, nil
 	}
-	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+	if rv.Kind() == reflect.Map && isJSONSupportedMapKeyType(rv.Type().Key()) {
 		if rv.IsNil() {
 			return nil, nil
 		}
 		keys := rv.MapKeys()
-		sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
-		out := make(map[string]any, len(keys))
+		type mapEntry struct {
+			keyStr string
+			val    reflect.Value
+		}
+		entries := make([]mapEntry, 0, len(keys))
 		for _, k := range keys {
-			ev, err := extractBinaryReflect(rv.MapIndex(k), buffers, depth+1, maxDepth)
+			ks, err := resolveJSONMapKeyName(k)
 			if err != nil {
 				return nil, err
 			}
-			out[k.String()] = ev
+			entries = append(entries, mapEntry{keyStr: ks, val: rv.MapIndex(k)})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].keyStr < entries[j].keyStr })
+		out := make(map[string]any, len(entries))
+		for _, entry := range entries {
+			ev, err := extractBinaryReflect(entry.val, buffers, depth+1, maxDepth)
+			if err != nil {
+				return nil, err
+			}
+			out[entry.keyStr] = ev
 		}
 		return out, nil
 	}
@@ -241,7 +254,7 @@ func extractBinaryReflect(rv reflect.Value, buffers *[][]byte, depth, maxDepth i
 	}
 	if rv.Kind() == reflect.Struct {
 		visited := make(map[reflect.Type]bool)
-		if valueContainsBinary(rv, visited) {
+		if valueContainsBinary(rv, visited, depth, maxDepth) {
 			out := make(map[string]any)
 			if err := extractStructFields(rv, out, buffers, depth+1, maxDepth); err != nil {
 				return nil, err
@@ -256,6 +269,48 @@ func extractBinaryReflect(rv reflect.Value, buffers *[][]byte, depth, maxDepth i
 	}
 
 	return rv.Interface(), nil
+}
+
+var textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+
+// isJSONSupportedMapKeyType reports whether kt is a map key type supported by Go's
+// encoding/json.Marshal (string, integer, or encoding.TextMarshaler).
+func isJSONSupportedMapKeyType(kt reflect.Type) bool {
+	switch kt.Kind() {
+	case reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	default:
+		return kt.Implements(textMarshalerType)
+	}
+}
+
+// resolveJSONMapKeyName converts a map key to its JSON object member name following
+// Go's encoding/json rules (string kind -> direct, encoding.TextMarshaler -> MarshalText, integer -> base 10).
+func resolveJSONMapKeyName(k reflect.Value) (string, error) {
+	if k.Kind() == reflect.String {
+		return k.String(), nil
+	}
+	if k.CanInterface() {
+		if tm, ok := k.Interface().(encoding.TextMarshaler); ok {
+			if k.Kind() == reflect.Pointer && k.IsNil() {
+				return "", nil
+			}
+			buf, err := tm.MarshalText()
+			if err != nil {
+				return "", err
+			}
+			return string(buf), nil
+		}
+	}
+	switch k.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(k.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(k.Uint(), 10), nil
+	}
+	return "", ErrInvalidPayload
 }
 
 // activeMarshalerTarget returns the exact value (either rv.Addr().Interface() for an
@@ -289,7 +344,10 @@ func activeMarshalerTarget(rv reflect.Value) (any, bool) {
 
 // valueContainsBinary reports whether rv (given its runtime pointerness and addressability)
 // will contain any binary attachment when encoded without a custom marshaler.
-func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
+func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool, depth, maxDepth int) bool {
+	if depth > maxDepth {
+		return false
+	}
 	if !rv.IsValid() {
 		return false
 	}
@@ -300,10 +358,10 @@ func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
 		return false
 	}
 	if rv.Kind() == reflect.Interface {
-		return valueContainsBinary(rv.Elem(), visited)
+		return valueContainsBinary(rv.Elem(), visited, depth+1, maxDepth)
 	}
 	if rv.Kind() == reflect.Pointer {
-		return valueContainsBinary(rv.Elem(), visited)
+		return valueContainsBinary(rv.Elem(), visited, depth+1, maxDepth)
 	}
 	t := rv.Type()
 	if t == reflect.TypeOf(Binary(nil)) || (t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8) {
@@ -333,7 +391,7 @@ func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
 					fv = fv.Elem()
 				}
 				if fv.Kind() == reflect.Struct {
-					if valueContainsBinary(fv, visited) {
+					if valueContainsBinary(fv, visited, depth+1, maxDepth) {
 						return true
 					}
 					continue
@@ -342,7 +400,7 @@ func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
 			if sf.PkgPath != "" {
 				continue
 			}
-			if valueContainsBinary(rv.Field(i), visited) {
+			if valueContainsBinary(rv.Field(i), visited, depth+1, maxDepth) {
 				return true
 			}
 		}
@@ -353,16 +411,16 @@ func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool) bool {
 	}
 	if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
 		for i := 0; i < rv.Len(); i++ {
-			if valueContainsBinary(rv.Index(i), visited) {
+			if valueContainsBinary(rv.Index(i), visited, depth+1, maxDepth) {
 				return true
 			}
 		}
 		return false
 	}
-	if t.Kind() == reflect.Map && t.Key().Kind() == reflect.String {
+	if t.Kind() == reflect.Map && isJSONSupportedMapKeyType(t.Key()) {
 		iter := rv.MapRange()
 		for iter.Next() {
-			if valueContainsBinary(iter.Value(), visited) {
+			if valueContainsBinary(iter.Value(), visited, depth+1, maxDepth) {
 				return true
 			}
 		}

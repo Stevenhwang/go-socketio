@@ -207,15 +207,20 @@ func (s *Server) Bind(eio *engineio.Server) {
 	if eio == nil {
 		return
 	}
+	s.cfgMu.Lock()
 	s.mu.Lock()
 	if s.boundEio == eio {
 		s.eio = eio
+		s.pathVal = eio.Path()
 		s.mu.Unlock()
+		s.cfgMu.Unlock()
 		return
 	}
 	s.eio = eio
 	s.boundEio = eio
+	s.pathVal = eio.Path()
 	s.mu.Unlock()
+	s.cfgMu.Unlock()
 	s.bindEngine(eio)
 }
 
@@ -242,9 +247,7 @@ func (s *Server) SetConnectTimeout(d time.Duration) {
 	s.cfgMu.Unlock()
 }
 
-// SetPath dynamically updates the Socket.IO endpoint path (normalized with leading "/")
-// and propagates it to the underlying Engine.IO server.
-func (s *Server) SetPath(p string) {
+func normalizeSocketIOPath(p string) string {
 	if p == "" {
 		p = DefaultPath
 	}
@@ -255,17 +258,23 @@ func (s *Server) SetPath(p string) {
 	for len(trimmed) > 1 && trimmed[len(trimmed)-1] == '/' {
 		trimmed = trimmed[:len(trimmed)-1]
 	}
+	return trimmed
+}
+
+// SetPath dynamically updates the Socket.IO endpoint path (normalized with leading "/")
+// and propagates it to the underlying Engine.IO server.
+func (s *Server) SetPath(p string) {
+	trimmed := normalizeSocketIOPath(p)
 
 	s.cfgMu.Lock()
 	s.pathVal = trimmed
-	s.cfgMu.Unlock()
-
 	s.mu.RLock()
 	eio := s.eio
-	s.mu.RUnlock()
 	if eio != nil {
 		eio.SetPath(trimmed)
 	}
+	s.mu.RUnlock()
+	s.cfgMu.Unlock()
 }
 
 // Adapter returns the configured AdapterFactory.
@@ -588,7 +597,15 @@ func (s *Server) nextOffset() string {
 // Path returns the configured Socket.IO HTTP endpoint path (e.g. "/socket.io").
 func (s *Server) Path() string {
 	s.cfgMu.RLock()
-	p := s.pathVal
+	s.mu.RLock()
+	eio := s.eio
+	s.mu.RUnlock()
+	var p string
+	if eio != nil {
+		p = eio.Path()
+	} else {
+		p = s.pathVal
+	}
 	s.cfgMu.RUnlock()
 	return p
 }
