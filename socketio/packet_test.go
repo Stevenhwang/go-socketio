@@ -262,4 +262,18 @@ func TestBatch5P3ProtocolEdgeCases(t *testing.T) {
 	if err != nil || string(raw) == "null" || !bytes.Contains(raw, []byte(`"message"`)) {
 		t.Fatalf("BuildConnectErrorPayload(typed-nil) = (%q, %v), want JSON object with message", string(raw), err)
 	}
+
+	// 4. EncodePacket preserves literal "null" for EVENT/ACK/CONNECT_ERROR, omitting only for CONNECT/DISCONNECT.
+	if got, err := EncodePacket(Packet{Type: PacketEvent, Data: json.RawMessage("null")}); err != nil || got != "2null" {
+		t.Fatalf("EncodePacket(EVENT, null) = (%q, %v), want \"2null\"", got, err)
+	}
+	if got, err := EncodePacket(Packet{Type: PacketAck, HasAckID: true, AckID: 1, Data: json.RawMessage("null")}); err != nil || got != "31null" {
+		t.Fatalf("EncodePacket(ACK, null) = (%q, %v), want \"31null\"", got, err)
+	}
+	if got, err := EncodePacket(Packet{Type: PacketConnectError, Data: json.RawMessage("null")}); err != nil || got != "4null" {
+		t.Fatalf("EncodePacket(CONNECT_ERROR, null) = (%q, %v), want \"4null\"", got, err)
+	}
+	if got, err := EncodePacket(Packet{Type: PacketConnect, Data: json.RawMessage("null")}); err != nil || got != "0" {
+		t.Fatalf("EncodePacket(CONNECT, null) = (%q, %v), want \"0\"", got, err)
+	}
 }

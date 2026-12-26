@@ -53,9 +53,9 @@ type redisBroadcastOptionsWire struct {
 }
 
 // Lua script atomically deduplicates by offset, increments seq, inserts into pkts/offsets,
-// trims to maxBuf (when > 0) in lockstep, records eviction timestamp, and refreshes TTLs.
+// trims to maxBuf (when > 0) in lockstep, records eviction timestamp (ms and ns), and refreshes TTLs.
 // KEYS[1]=offsKey, KEYS[2]=seqKey, KEYS[3]=pktsKey, KEYS[4]=evictKey
-// ARGV[1]=offset, ARGV[2]=payload, ARGV[3]=keyTTLms, ARGV[4]=maxBuf, ARGV[5]=emittedAtMs
+// ARGV[1]=offset, ARGV[2]=payload, ARGV[3]=keyTTLms, ARGV[4]=maxBuf, ARGV[5]=emittedAtNano
 var recordPacketLua = redis.NewScript(`
 if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
 	return 0
@@ -421,12 +421,13 @@ func decodeRecoveryValue(raw json.RawMessage) any {
 }
 
 // RecordPacket stores an outgoing event packet in Redis sorted sets indexed by monotonic sequence.
-// Local-only broadcasts (opts.Flags.Local == true) are never written to shared Redis state.
+// Matching official SessionAwareAdapter (in-memory-adapter.ts:461-498), local broadcasts also record
+// their offset in the shared store so clients can recover after receiving a Local().Emit() offset.
 func (r *RecoveryStore) RecordPacket(offset string, pkt socketio.EncodedPacket, opts socketio.BroadcastOptions) error {
 	if r.client == nil {
 		return ErrNilRedisClient
 	}
-	if offset == "" || opts.Flags.Local {
+	if offset == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -456,7 +457,7 @@ func (r *RecoveryStore) RecordPacket(offset string, pkt socketio.EncodedPacket, 
 
 	// Atomically deduplicate by offset, increment seq, insert into pkts/offsets, and trim to maxBuf (all share {hashTag}).
 	maxBuf := r.maxBufferedPackets()
-	_, err = recordPacketLua.Run(ctx, r.client, []string{r.offsetsKey(), r.seqKey(), r.packetsKey(), r.evictKey()}, offset, string(payload), keyTTL.Milliseconds(), maxBuf, now.UnixMilli()).Int64()
+	_, err = recordPacketLua.Run(ctx, r.client, []string{r.offsetsKey(), r.seqKey(), r.packetsKey(), r.evictKey()}, offset, string(payload), keyTTL.Milliseconds(), maxBuf, now.UnixNano()).Int64()
 	if err != nil {
 		return err
 	}
@@ -480,7 +481,7 @@ func (r *RecoveryStore) DeleteSession(pid string) error {
 // RestoreSession restores a persisted session from Redis and replays all matching missed packets
 // emitted after offset across ANY node in the cluster.
 func (r *RecoveryStore) RestoreSession(pid string, offset string) (*socketio.RestoredSession, bool) {
-	if r.client == nil || pid == "" {
+	if r.client == nil || pid == "" || offset == "" {
 		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -549,35 +550,20 @@ func (r *RecoveryStore) RestoreSession(pid string, offset string) (*socketio.Res
 		return nil, false
 	}
 
-	var rawPackets []string
-	if offset != "" {
-		offScore, err := r.client.ZScore(ctx, r.offsetsKey(), offset).Result()
-		if err != nil {
-			// Offset not found or expired -> cannot guarantee complete recovery.
-			return nil, false
-		}
-		min := "(" + strconv.FormatFloat(offScore, 'f', -1, 64)
-		rawPackets, err = r.client.ZRangeByScore(ctx, r.packetsKey(), &redis.ZRangeBy{
-			Min: min,
-			Max: "+inf",
-		}).Result()
-		if err != nil {
-			return nil, false
-		}
-	} else {
-		if evictStr, err := r.client.Get(ctx, r.evictKey()).Result(); err == nil {
-			if evictMs, convErr := strconv.ParseInt(evictStr, 10, 64); convErr == nil {
-				evictAt := time.UnixMilli(evictMs)
-				if sess.ConnectedAt.IsZero() || evictAt.After(sess.ConnectedAt) {
-					// Packets emitted after the client connected were evicted due to MaxBufferedPackets overflow.
-					return nil, false
-				}
-			}
-		}
-		rawPackets, err = r.client.ZRange(ctx, r.packetsKey(), 0, -1).Result()
-		if err != nil {
-			return nil, false
-		}
+	// Match official SessionAwareAdapter.restoreSession (in-memory-adapter.ts:461-465):
+	// offset must exist in the recorded offsets sorted set.
+	offScore, err := r.client.ZScore(ctx, r.offsetsKey(), offset).Result()
+	if err != nil {
+		// Offset not found or expired -> cannot guarantee complete recovery.
+		return nil, false
+	}
+	min := "(" + strconv.FormatFloat(offScore, 'f', -1, 64)
+	rawPackets, err := r.client.ZRangeByScore(ctx, r.packetsKey(), &redis.ZRangeBy{
+		Min: min,
+		Max: "+inf",
+	}).Result()
+	if err != nil {
+		return nil, false
 	}
 
 	roomSet := make(map[string]struct{}, len(sess.Rooms))
@@ -598,9 +584,6 @@ func (r *RecoveryStore) RestoreSession(pid string, offset string) (*socketio.Res
 		}
 		emittedAt := rp.emittedTime()
 		if !cutoffTime.IsZero() && emittedAt.Before(cutoffTime) {
-			continue
-		}
-		if offset == "" && !sess.ConnectedAt.IsZero() && emittedAt.Before(sess.ConnectedAt) {
 			continue
 		}
 		if shouldIncludeRedisPacket(roomSet, rp.Opts) {

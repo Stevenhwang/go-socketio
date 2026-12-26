@@ -130,8 +130,8 @@ if err := io.Shutdown(shutdownCtx); err != nil {
 ### 4.2 配置建议
 
 - **单节点**：默认内置 `MemoryAdapter` 即可工作。
-- **多节点集群**：必须**同时开启** `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`，才能在客户端从 Node 1 断线并重连到 Node 2 时恢复会话并补发其他节点或独立 `redisemitter` 发出的消息（独立 Emitter 广播在各集群节点使用确定性偏移，Redis 自动去重仅存一份）。
-- **`Local().Emit()` 隔离**：`Local().Emit()` 与 `sock.Local().Emit()` 仅限当前节点投递，不会写入共享 Redis `RecoveryStore`，也不会在其他节点恢复时被误回放。
+- **多节点集群**：必须**同时开启** `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`，才能在客户端从 Node 1 断线并重连到 Node 2 时恢复会话并补发其他节点或独立 `redisemitter` 发出的消息（独立 Emitter 广播在各集群节点生成确定性唯一偏移，Redis 自动去重仅存一份）。
+- **`Local().Emit()` 投递与恢复**：`Local().Emit()` 与 `sock.Local().Emit()` 仅向本节点投递、不跨节点广播，但会将偏移记入共享 `RecoveryStore`（与官方 `SessionAwareAdapter` 一致），确保客户端带新偏移重连任意节点时均可正常恢复。
 - **容量控制**：高吞吐广播服务务必设置合理的 `MaxBufferedPackets`（默认 `10_000`）与 `MaxDisconnectionDuration`（默认 `2m`），控制内存与 Redis 占用。
 
 ---

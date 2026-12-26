@@ -133,7 +133,8 @@ func mustNewReq(t *testing.T, method, url string, mod func(*http.Request)) *http
 }
 
 func TestEngineIOP0UpgradeTimeoutUnlimitedBufferDeflateAndWriteBuffer(t *testing.T) {
-	// 1. UpgradeTimeout < 0 must NOT abort WS upgrades immediately; MaxHTTPBufferSize < 0 allows >64KiB WS frames!
+	// 1. UpgradeTimeout < 0 clamps to 0 (immediate upgrade timeout, matching official engine.io setTimeout(..., <0));
+	//    MaxHTTPBufferSize < 0 still allows >64KiB WS frames!
 	unlimitedSrv := NewServer(Config{
 		PingInterval:      5 * time.Second,
 		PingTimeout:       2 * time.Second,
@@ -151,7 +152,7 @@ func TestEngineIOP0UpgradeTimeoutUnlimitedBufferDeflateAndWriteBuffer(t *testing
 		ts.Close()
 	}()
 
-	// Polling -> WS upgrade with UpgradeTimeout: -1 must succeed!
+	// Polling -> WS upgrade with UpgradeTimeout: -1 (clamped to 0) must immediately abort pending probe upgrade!
 	open := initPolling(t, ts.URL)
 	if open.MaxPayload <= 0 {
 		t.Fatalf("MaxHTTPBufferSize < 0 handshake maxPayload=%d, want > 0", open.MaxPayload)
@@ -164,9 +165,45 @@ func TestEngineIOP0UpgradeTimeoutUnlimitedBufferDeflateAndWriteBuffer(t *testing
 	defer ws.CloseNow()
 	ws.SetReadLimit(-1)
 	_ = ws.Write(ctx, websocket.MessageText, []byte("2probe"))
+	// With UpgradeTimeout: -1 -> 0ms, server immediately aborts uncompleted upgrade!
+	_, _, err = ws.Read(ctx)
+	if err == nil {
+		t.Fatalf("expected UpgradeTimeout: -1 (clamped to 0) to abort uncompleted probe upgrade immediately")
+	}
+
+	// Now test MaxHTTPBufferSize: -1 allowing >64KiB binary frames with normal UpgradeTimeout.
+	_ = unlimitedSrv.Close()
+	ts.Close()
+
+	unlimitedSrv2 := NewServer(Config{
+		PingInterval:      5 * time.Second,
+		PingTimeout:       2 * time.Second,
+		MaxHTTPBufferSize: -1,
+	})
+	unlimitedSrv2.OnConnection(func(sock *Socket) {
+		sock.OnMessage(func(msg Message) {
+			_ = sock.SendMessage(msg)
+		})
+	})
+	tsBig := httptest.NewServer(unlimitedSrv2)
+	defer func() {
+		_ = unlimitedSrv2.Close()
+		tsBig.Close()
+	}()
+
+	// Polling -> WS upgrade with MaxHTTPBufferSize: -1 must succeed and handle >64KiB binary frames!
+	open = initPolling(t, tsBig.URL)
+	ctx = context.Background()
+	ws, _, err = websocket.Dial(ctx, wsURL(tsBig.URL)+"/engine.io/?EIO=4&transport=websocket&sid="+open.SID, nil)
+	if err != nil {
+		t.Fatalf("WS dial 2: %v", err)
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(-1)
+	_ = ws.Write(ctx, websocket.MessageText, []byte("2probe"))
 	_, probeResp, err := ws.Read(ctx)
 	if err != nil || string(probeResp) != "3probe" {
-		t.Fatalf("probe with UpgradeTimeout=-1 failed: (%q, %v)", string(probeResp), err)
+		t.Fatalf("probe failed: (%q, %v)", string(probeResp), err)
 	}
 	_ = ws.Write(ctx, websocket.MessageText, []byte("5"))
 	time.Sleep(25 * time.Millisecond)
@@ -631,6 +668,116 @@ func TestBatch4EngineIOP2Fixes(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("NewServer(Config{Path:\"custom-eio\"}) GET status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	// 6. Invalid Origin includes "origin" in ProtocolError.Context, and OnConnectionError uses canonical "Forbidden" with custom detail in context.message.
+	{
+		var gotErr *ProtocolError
+		var mu sync.Mutex
+		srv := NewServer(Config{
+			AllowRequest: func(r *http.Request) error { return errors.New("custom-deny-reason") },
+			OnConnectionError: func(r *http.Request, err *ProtocolError) {
+				mu.Lock()
+				gotErr = err
+				mu.Unlock()
+			},
+		})
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		defer srv.Close()
+
+		// Use httptest.NewRequest + ServeHTTP directly since Go's http.Client rejects control bytes in headers.
+		reqBadOrig := httptest.NewRequest(http.MethodGet, "http://example.com/engine.io/?EIO=4&transport=polling", nil)
+		reqBadOrig.Header.Set("Origin", "bad\x7forigin")
+		recBadOrig := httptest.NewRecorder()
+		srv.ServeHTTP(recBadOrig, reqBadOrig)
+		var pe ProtocolError
+		if err := json.Unmarshal(recBadOrig.Body.Bytes(), &pe); err != nil || pe.Context["name"] != "INVALID_ORIGIN" || pe.Context["origin"] != "bad\x7forigin" {
+			t.Fatalf("invalid origin body = %q, want context.name=INVALID_ORIGIN & context.origin=bad\\x7forigin", recBadOrig.Body.String())
+		}
+
+		// AllowRequest denial via httptest.NewRequest + ServeHTTP -> OnConnectionError receives canonical "Forbidden" with custom detail in context.message, HTTP body keeps custom detail.
+		reqDeny := httptest.NewRequest(http.MethodGet, "http://example.com/engine.io/?EIO=4&transport=polling", nil)
+		recDeny := httptest.NewRecorder()
+		srv.ServeHTTP(recDeny, reqDeny)
+		if !strings.Contains(recDeny.Body.String(), "custom-deny-reason") {
+			t.Fatalf("HTTP response body should keep custom message, got %q", recDeny.Body.String())
+		}
+		mu.Lock()
+		ce := gotErr
+		mu.Unlock()
+		if ce == nil || ce.Code != ErrCodeForbidden || ce.Message != "Forbidden" || ce.Context["message"] != "custom-deny-reason" {
+			t.Fatalf("OnConnectionError = %+v, want Code=4 Message=Forbidden Context.message=custom-deny-reason", ce)
+		}
+	}
+
+	// 7. Polling OnMessage calling WriteBuffer() does not deadlock dispatchLoop/s.run(), and polling->WS upgrade does not duplicate OnPacketCreate.
+	{
+		var srvSock atomic.Pointer[Socket]
+		var pktCreateMu sync.Mutex
+		var pktCreateTypes []PacketType
+		srv := NewServer(Config{
+			PingInterval: 5 * time.Second,
+			PingTimeout:  2 * time.Second,
+		})
+		srv.OnConnection(func(sock *Socket) {
+			srvSock.Store(sock)
+			sock.OnPacketCreate(func(p Packet) {
+				pktCreateMu.Lock()
+				pktCreateTypes = append(pktCreateTypes, p.Type)
+				pktCreateMu.Unlock()
+			})
+			sock.OnMessage(func(m Message) {
+				// Calling WriteBuffer() synchronously inside polling OnMessage must NOT deadlock!
+				_ = sock.SendText("buf-ok")
+			})
+		})
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		defer srv.Close()
+
+		resp1, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling")
+		if err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+		b1, _ := io.ReadAll(resp1.Body)
+		resp1.Body.Close()
+		var open OpenPayload
+		_ = json.Unmarshal(b1[1:], &open)
+
+		// POST message and verify no deadlock!
+		respPost, err := http.Post(ts.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID, "text/plain", strings.NewReader("4ping"))
+		if err != nil {
+			t.Fatalf("POST failed: %v", err)
+		}
+		respPost.Body.Close()
+
+		// Drain "4buf-ok" via GET, then verify pktCreateTypes does not duplicate buffered packets on WS upgrade.
+		respGet, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling&sid=" + open.SID)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		_, _ = io.ReadAll(respGet.Body)
+		respGet.Body.Close()
+
+		// Send one more buffered message while no active poll, wait briefly to enter writeBuffer,
+		// then upgrade -> must NOT re-emit OnPacketCreate for the already-created buffered message!
+		_ = srvSock.Load().SendText("buffered-before-upgrade")
+		time.Sleep(25 * time.Millisecond)
+		wsConn, _, err := websocket.Dial(context.Background(), wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket&sid="+open.SID, nil)
+		if err != nil {
+			t.Fatalf("upgrade WS failed: %v", err)
+		}
+		_ = wsConn.Write(context.Background(), websocket.MessageText, []byte("5"))
+		time.Sleep(25 * time.Millisecond)
+		_ = wsConn.CloseNow()
+		pktCreateMu.Lock()
+		creates := len(pktCreateTypes)
+		pktCreateMu.Unlock()
+		// "buf-ok" (1) + "buffered-before-upgrade" (1) = 2 total (NOT 3 — proves upgrade did NOT re-fire OnPacketCreate for buffered message!).
+		if creates != 2 {
+			t.Fatalf("OnPacketCreate count = %d, want 2 (no duplicate on upgrade)", creates)
 		}
 	}
 }

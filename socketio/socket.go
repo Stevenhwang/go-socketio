@@ -3,7 +3,6 @@ package socketio
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -112,7 +111,27 @@ func (e *SocketEmitter) EmitWithAck(ctx context.Context, event string, args ...a
 		return nil, ErrNotConnected
 	}
 	parentCtx := ctx
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
 	if e.hasTimeout || e.opts.TimeoutSet || e.opts.Timeout > 0 {
+		if e.opts.Timeout <= 0 {
+			// Caller ctx is active with Timeout(0): emit event and return ErrAckTimeout immediately,
+			// matching official JS setTimeout(..., 0).
+			ackID := e.socket.nsp.nextAckID()
+			enc, err := EncodeEventPacket(e.socket.nsp.Name(), true, ackID, event, args, e.socket.nsp.server.rc.parserCfg)
+			if err != nil {
+				return nil, err
+			}
+			e.socket.fireAnyOutgoing(event, args)
+			if err := e.socket.sendEncoded(enc, BroadcastFlags{
+				Volatile: e.opts.Volatile,
+				Compress: e.opts.Compress,
+			}); err != nil {
+				return nil, err
+			}
+			return nil, ErrAckTimeout
+		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, e.opts.Timeout)
 		defer cancel()
@@ -159,6 +178,9 @@ type eventListener struct {
 type reservedBinding struct {
 	userFn  func(ev Event)
 	boundFn any
+	once    bool
+	called  *atomic.Bool
+	remove  func()
 }
 
 type pendingAck struct {
@@ -513,7 +535,7 @@ func (s *Socket) registerReservedListener(event string, fn func(ev Event), once 
 		}
 		wBound = w
 		s.disconnectFn = append(s.disconnectFn, w)
-		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
+		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w, once: once, called: called, remove: func() { removeOnceBinding(w) }})
 	case "disconnecting":
 		var w func(DisconnectReason, error)
 		w = func(r DisconnectReason, _ error) {
@@ -528,7 +550,7 @@ func (s *Socket) registerReservedListener(event string, fn func(ev Event), once 
 		}
 		wBound = w
 		s.disconnectingFn = append(s.disconnectingFn, w)
-		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
+		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w, once: once, called: called, remove: func() { removeOnceBinding(w) }})
 	case "error":
 		var w func(error)
 		w = func(err error) {
@@ -547,7 +569,7 @@ func (s *Socket) registerReservedListener(event string, fn func(ev Event), once 
 		}
 		wBound = w
 		s.errorFns = append(s.errorFns, w)
-		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
+		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w, once: once, called: called, remove: func() { removeOnceBinding(w) }})
 	}
 	_ = wBound
 	s.mu.Unlock()
@@ -938,16 +960,15 @@ func (s *Socket) emitWithOptions(opts EmitOptions, event string, args ...any) er
 		if err != nil {
 			return err
 		}
-		// Only persist in SessionStore for cluster-wide emits (Local().Emit targets this node only).
-		if !opts.Local {
-			if store, ok := s.nsp.getAdapter().(SessionStore); ok {
-				_ = store.RecordPacket(offset, enc, BroadcastOptions{
-					Rooms:                 []string{s.id},
-					SessionOffset:         offset,
-					SessionOffsetAppended: true,
-					Flags:                 BroadcastFlags{Compress: opts.Compress},
-				})
-			}
+		// Match official SessionAwareAdapter (in-memory-adapter.ts:461-498): Local().Emit()
+		// targets this node only for delivery, but still records its offset in the shared SessionStore.
+		if store, ok := s.nsp.getAdapter().(SessionStore); ok {
+			_ = store.RecordPacket(offset, enc, BroadcastOptions{
+				Rooms:                 []string{s.id},
+				SessionOffset:         offset,
+				SessionOffsetAppended: true,
+				Flags:                 BroadcastFlags{Compress: opts.Compress},
+			})
 		} else if mem := s.nsp.localMemoryAdapter(); mem != nil {
 			_ = mem.RecordPacket(offset, enc, BroadcastOptions{
 				Rooms:                 []string{s.id},
@@ -978,8 +999,8 @@ func (s *Socket) emitWithOptions(opts EmitOptions, event string, args ...any) er
 		// (skipping local re-delivery) in case this client already migrated to another node
 		// (matching official socket.ts:261-267).
 		if !opts.Local {
-			if ca, ok := s.nsp.getAdapter().(*ClusterAdapter); ok {
-				ca.broadcastRemoteOnly(enc, BroadcastOptions{
+			if rb, ok := s.nsp.getAdapter().(remoteOnlyBroadcaster); ok {
+				rb.broadcastRemoteOnly(enc, BroadcastOptions{
 					Rooms:                 []string{s.id},
 					SessionOffset:         offset,
 					SessionOffsetAppended: true,
@@ -1003,6 +1024,9 @@ func (s *Socket) emitWithOptions(opts EmitOptions, event string, args ...any) er
 func (s *Socket) emitWithAckOptions(ctx context.Context, opts EmitOptions, event string, args ...any) (AckResult, error) {
 	if !s.Connected() {
 		return AckResult{}, ErrNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return AckResult{}, err
 	}
 	ackID := s.nsp.nextAckID()
 	enc, err := EncodeEventPacket(s.nsp.Name(), true, ackID, event, args, s.nsp.server.rc.parserCfg)
@@ -1134,30 +1158,34 @@ func (s *Socket) Broadcast() *BroadcastOperator {
 // namespaces on this Engine.IO session and the transport itself are closed.
 func (s *Socket) Disconnect(closeTransport bool) error {
 	s.mu.Lock()
-	if !s.connected || s.disconnecting {
+	if !s.connected {
 		s.mu.Unlock()
 		return nil
 	}
-	if !closeTransport {
-		// Atomically claim disconnecting state BEFORE transmitting PacketDisconnect so concurrent
-		// Disconnect(false) calls cannot send duplicate DISCONNECT packets on the wire.
-		s.disconnecting = true
+	if closeTransport {
+		// Match official socket.ts:645-647, 707-709: allow Disconnect(true) even while
+		// inside OnDisconnecting (s.connected && s.disconnecting) to force-close the Engine.IO transport.
 		s.mu.Unlock()
-		header, err := EncodePacket(Packet{
-			Type:      PacketDisconnect,
-			Namespace: s.nsp.Name(),
-		})
-		if err == nil {
-			_ = s.sendEncoded(EncodedPacket{Header: header}, BroadcastFlags{})
-		}
-		s.closeWithReasonClaimed(ReasonServerNamespaceDisconn)
+		s.client.disconnectAllWithReason(ReasonServerNamespaceDisconn, true)
+		_ = s.conn.Disconnect(false)
 		return nil
 	}
+	if s.disconnecting {
+		s.mu.Unlock()
+		return nil
+	}
+	// Atomically claim disconnecting state BEFORE transmitting PacketDisconnect so concurrent
+	// Disconnect(false) calls cannot send duplicate DISCONNECT packets on the wire.
+	s.disconnecting = true
 	s.mu.Unlock()
-	// Match official JS socket.disconnect(true): send Socket.IO DISCONNECT packets to all namespaces
-	// on this client, disconnect each namespace with ReasonServerNamespaceDisconn, then close transport cleanly.
-	s.client.disconnectAllWithReason(ReasonServerNamespaceDisconn, true)
-	_ = s.conn.Disconnect(false)
+	header, err := EncodePacket(Packet{
+		Type:      PacketDisconnect,
+		Namespace: s.nsp.Name(),
+	})
+	if err == nil {
+		_ = s.sendEncoded(EncodedPacket{Header: header}, BroadcastFlags{})
+	}
+	s.closeWithReasonClaimed(ReasonServerNamespaceDisconn)
 	return nil
 }
 
@@ -1374,28 +1402,27 @@ func (s *Socket) dispatchEvent(ev Event) {
 			s.listeners[ev.Name] = remaining
 		}
 	}
-	var reservedErrFns []func(error)
+	var reservedErrBindings []reservedBinding
 	if ev.Name == "error" && len(s.reservedBindings["error"]) > 0 {
-		reservedErrFns = make([]func(error), 0, len(s.reservedBindings["error"]))
-		for _, b := range s.reservedBindings["error"] {
-			if bf, ok := b.boundFn.(func(error)); ok {
-				reservedErrFns = append(reservedErrFns, bf)
-			}
-		}
+		reservedErrBindings = make([]reservedBinding, len(s.reservedBindings["error"]))
+		copy(reservedErrBindings, s.reservedBindings["error"])
 	}
 	s.mu.Unlock()
 
 	for _, l := range matched {
 		l.fn(ev)
 	}
-	for _, fn := range reservedErrFns {
-		var msg string
-		if len(ev.Args) > 0 {
-			if err := ev.Decode(&msg); err != nil {
-				msg = string(ev.Args[0])
-			}
+	// Match official socket.ts:193, 627-633, 821: when a client explicitly emits "error",
+	// dispatch the raw Event arguments directly to On("error") listeners (preserving once removal);
+	// server/internal errors still invoke boundFn via fireError(err).
+	for _, rb := range reservedErrBindings {
+		if rb.once && rb.called != nil && !rb.called.CompareAndSwap(false, true) {
+			continue
 		}
-		fn(errors.New(msg))
+		if rb.once && rb.remove != nil {
+			rb.remove()
+		}
+		rb.userFn(ev)
 	}
 }
 

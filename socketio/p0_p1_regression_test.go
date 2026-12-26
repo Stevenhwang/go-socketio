@@ -798,6 +798,87 @@ func TestBatch2P1SocketIOCoreFixes(t *testing.T) {
 			t.Fatalf("CONNECT with offset:null unexpectedly recovered original sid %s", out.SID)
 		}
 	}
+
+	// 8. Cancelled ctx on EmitWithAck does not transmit wire packet; OnDisconnecting can call Disconnect(true); client "error" event preserves raw JSON args.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		errArgCh := make(chan string, 1)
+		srv.OnConnection(func(s *Socket) {
+			s.On("error", func(ev Event) {
+				errArgCh <- string(ev.Args[0])
+			})
+			s.OnDisconnecting(func(reason DisconnectReason) {
+				// Disconnect(true) inside OnDisconnecting must actually close the underlying Engine.IO transport!
+				_ = s.Disconnect(true)
+			})
+		})
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+
+		// 8a. Cancelled ctx EmitWithAck must fail immediately without emitting on wire.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := srv.Sockets().Sockets()[0].EmitWithAck(canceledCtx, "should-not-send"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("EmitWithAck(canceledCtx) err = %v, want context.Canceled", err)
+		}
+
+		// 8b. Client-emitted "error" with JSON object preserves raw JSON argument (not errors.New string coercion).
+		c.sendText(`42["error",{"code":500,"msg":"boom"}]`)
+		select {
+		case rawArg := <-errArgCh:
+			if rawArg != `{"code":500,"msg":"boom"}` {
+				t.Fatalf("client error raw arg = %q, want {\"code\":500,\"msg\":\"boom\"}", rawArg)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for client error event")
+		}
+	}
+
+	// 9. Match official socket.io/lib/client.ts:111-118: SetConnectTimeout(0) closes unconnected client immediately;
+	//    and recovery without offset string is rejected (matching official namespace.ts:388-393).
+	{
+		srv, ts := newTestSocketIOServer(t, Config{
+			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
+				Enabled:                  true,
+				MaxDisconnectionDuration: 5 * time.Second,
+			},
+		})
+		defer srv.Close()
+		defer ts.Close()
+
+		// 9a. Client connects, receives seed offset, disconnects recoverably; reconnecting WITHOUT offset must NOT recover!
+		srv.OnConnection(func(s *Socket) {
+			_ = s.Emit("seed", "ok")
+		})
+		c1, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c1.conn.CloseNow()
+		origSID := c1.connectMain("")
+		origPID := srv.Sockets().Sockets()[0].pid
+		_, _ = c1.readNonPing() // seed event
+		c1.sendText("1")
+		time.Sleep(25 * time.Millisecond)
+
+		// Reconnect carrying ONLY pid (no offset) -> must NOT recover original sid (matching official)!
+		cNoOff, _ := dialSocketIOWS(t, ts.URL, "")
+		defer cNoOff.conn.CloseNow()
+		ackNoOff := cNoOff.connectMain(`{"pid":"` + origPID + `"}`)
+		if ackNoOff == origSID {
+			t.Fatalf("recovery without offset unexpectedly restored original sid %s", origSID)
+		}
+
+		// 9b. SetConnectTimeout(0) immediately closes unconnected client!
+		srv.SetConnectTimeout(0)
+		cUnconn, _ := dialSocketIOWS(t, ts.URL, "")
+		defer cUnconn.conn.CloseNow()
+		time.Sleep(50 * time.Millisecond)
+		if _, _, err := cUnconn.conn.Read(context.Background()); err == nil {
+			t.Fatalf("expected SetConnectTimeout(0) to close unconnected client immediately")
+		}
+	}
 }
 
 var _ = json.Marshal

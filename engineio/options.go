@@ -197,6 +197,7 @@ func resolveConfig(in Config) resolvedConfig {
 	if cfg.PingInterval == 0 {
 		cfg.PingInterval = DefaultPingInterval
 	} else if cfg.PingInterval < 0 {
+		// Match official engine.io setTimeout(..., <0): clamp negative duration to 0 (immediate trigger).
 		cfg.PingInterval = 0
 	}
 	if cfg.PingTimeout == 0 {
@@ -323,12 +324,14 @@ func (rc resolvedConfig) maxPayloadWireValue() int64 {
 }
 
 // PathMatches reports whether reqPath targets this server's configured endpoint.
+// When AddTrailingSlash is true (default), reqPath must begin with the trailing-slash path
+// (e.g. "/engine.io/"), matching official engine.io/lib/server.ts:268-277,989-992.
 func (rc resolvedConfig) PathMatches(reqPath string) bool {
 	if rc.addTrailingSlash {
 		if rc.normalizedPath == "/" {
 			return strings.HasPrefix(reqPath, "/")
 		}
-		return strings.HasPrefix(reqPath, rc.normalizedPath) || reqPath == rc.pathNoSlash
+		return strings.HasPrefix(reqPath, rc.normalizedPath)
 	}
 	if rc.pathNoSlash == "/" {
 		return strings.HasPrefix(reqPath, "/")

@@ -3,19 +3,55 @@ package socketio
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Stevenhwang/go-socketio/internal/idgen"
 )
 
+// NewInstanceToken returns a short URL-safe random token for disambiguating
+// standalone emitter offset sequences across multiple processes/instances.
+func NewInstanceToken() string {
+	id := idgen.NewID()
+	if len(id) > 6 {
+		return id[:6]
+	}
+	return id
+}
+
 type emitterOffsetGen struct {
-	mu    sync.Mutex
-	yeast Yeast
+	mu     sync.Mutex
+	instID string
+	seq    atomic.Uint64
+	yeast  Yeast
+}
+
+func newEmitterOffsetGen() *emitterOffsetGen {
+	return &emitterOffsetGen{
+		instID: NewInstanceToken(),
+	}
 }
 
 func (g *emitterOffsetGen) Next() string {
 	g.mu.Lock()
 	off := g.yeast.Next()
 	g.mu.Unlock()
-	return off
+	return off + "-" + g.instID + "-" + formatEmitterBase36(g.seq.Add(1))
+}
+
+func formatEmitterBase36(n uint64) string {
+	if n == 0 {
+		return "0"
+	}
+	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+	var buf [16]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = digits[n%36]
+		n /= 36
+	}
+	return string(buf[i:])
 }
 
 // ClusterEmitter is a transport-agnostic standalone emitter that publishes cluster messages
@@ -33,7 +69,7 @@ func NewClusterEmitter(pub EmitterPublisher) *ClusterEmitter {
 		pub:   pub,
 		nsp:   "/",
 		cfg:   DefaultParserConfig(),
-		offMu: &emitterOffsetGen{},
+		offMu: newEmitterOffsetGen(),
 	}
 }
 
@@ -41,7 +77,7 @@ func NewClusterEmitter(pub EmitterPublisher) *ClusterEmitter {
 func (e *ClusterEmitter) Of(nsp string) *ClusterEmitter {
 	offMu := e.offMu
 	if offMu == nil {
-		offMu = &emitterOffsetGen{}
+		offMu = newEmitterOffsetGen()
 	}
 	return &ClusterEmitter{
 		pub:   e.pub,

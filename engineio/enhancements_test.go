@@ -75,14 +75,26 @@ func TestHTTPDeflateUsesRFC1950ZlibAndAcceptEncodingNegotiation(t *testing.T) {
 	}
 }
 
-func TestPathMatchesAndNegativeTimerDisable(t *testing.T) {
+func TestPathMatchesAndNegativeTimeoutImmediateSemantics(t *testing.T) {
+	// Default AddTrailingSlash=true matches official engine.io/lib/server.ts:268-277,989-992:
+	// requires trailing slash ("/engine.io/..."), rejects "/engine.io" without trailing slash.
+	rcDefault := resolveConfig(Config{Path: "/engine.io"})
+	if rcDefault.PathMatches("/engine.io") {
+		t.Fatalf("AddTrailingSlash=true must NOT match /engine.io without trailing slash (official returns 404)")
+	}
+	if !rcDefault.PathMatches("/engine.io/") || !rcDefault.PathMatches("/engine.io/?EIO=4&transport=polling") {
+		t.Fatalf("AddTrailingSlash=true must match /engine.io/...")
+	}
+
+	// AddTrailingSlash=false matches "/engine.io" and subpaths.
 	noSlash := false
 	rc1 := resolveConfig(Config{Path: "/engine.io", AddTrailingSlash: &noSlash, PingInterval: -1, PingTimeout: -1})
-	if !rc1.PathMatches("/engine.io/foo/bar/") {
-		t.Fatalf("AddTrailingSlash=false must match subpaths")
+	if !rc1.PathMatches("/engine.io/foo/bar/") || !rc1.PathMatches("/engine.io") {
+		t.Fatalf("AddTrailingSlash=false must match /engine.io and subpaths")
 	}
+	// Match official engine.io setTimeout(..., <0): clamp negative durations to 0 (immediate timeout).
 	if rc1.cfg.PingInterval != 0 || rc1.cfg.PingTimeout != 0 {
-		t.Fatalf("negative durations must disable timers, got (%v, %v)", rc1.cfg.PingInterval, rc1.cfg.PingTimeout)
+		t.Fatalf("negative durations must clamp to 0 (immediate trigger, matching official setTimeout), got (%v, %v)", rc1.cfg.PingInterval, rc1.cfg.PingTimeout)
 	}
 
 	rcRoot := resolveConfig(Config{Path: "/", AddTrailingSlash: &noSlash})

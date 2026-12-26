@@ -157,4 +157,23 @@ func TestCORS_PNAOnlyOnPreflightVaryAndSubSecondMaxAge(t *testing.T) {
 	if IsOriginAllowed("https://ok.com\r\nX: 1", nil) {
 		t.Fatalf("IsOriginAllowed accepted CRLF origin when cfg==nil")
 	}
+
+	// 4. Preflight with disallowed Origin must NOT emit Allow-Methods or Allow-Headers (only Vary: Origin).
+	reqDisallowedOpt := httptest.NewRequest(http.MethodOptions, "/socket.io/?EIO=4&transport=polling", nil)
+	reqDisallowedOpt.Header.Set("Origin", "https://evil.com")
+	reqDisallowedOpt.Header.Set("Access-Control-Request-Method", "GET")
+	reqDisallowedOpt.Header.Set("Access-Control-Request-Headers", "X-Custom")
+	recDisallowedOpt := httptest.NewRecorder()
+	if !Apply(recDisallowedOpt, reqDisallowedOpt, cfg) {
+		t.Fatalf("expected preflight=true")
+	}
+	if got := recDisallowedOpt.Header().Get("Access-Control-Allow-Methods"); got != "" {
+		t.Fatalf("disallowed origin preflight emitted Allow-Methods: %q", got)
+	}
+	if got := recDisallowedOpt.Header().Get("Access-Control-Allow-Headers"); got != "" {
+		t.Fatalf("disallowed origin preflight emitted Allow-Headers: %q", got)
+	}
+	if got := recDisallowedOpt.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("disallowed origin preflight Vary = %q, want Origin", got)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,16 +38,18 @@ type wsTransport struct {
 	drainWaiters []chan struct{}
 	writeSignal  chan struct{}
 
-	ctx           context.Context
-	cancel        context.CancelFunc
-	done          chan struct{}
-	readerOnce    sync.Once
-	readerStarted atomic.Bool
-	closeOnce     sync.Once
-	writable      atomic.Bool
-	pending       atomic.Int32
-	closed        atomic.Bool
-	state         atomic.Int32
+	ctx             context.Context
+	cancel          context.CancelFunc
+	done            chan struct{}
+	readerOnce      sync.Once
+	readerStarted   atomic.Bool
+	closeOnce       sync.Once
+	writable        atomic.Bool
+	pending         atomic.Int32
+	closed          atomic.Bool
+	closeAfterDrain atomic.Bool
+	writerLoopGID   atomic.Uint64
+	state           atomic.Int32
 
 	onPacket   func(t *wsTransport, pkt Packet)
 	onError    func(t *wsTransport, err error)
@@ -181,11 +184,42 @@ func (t *wsTransport) waitForDrain(timeout time.Duration) {
 	}
 }
 
+func (t *wsTransport) currentGID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	s := string(buf[:n])
+	const prefix = "goroutine "
+	if !strings.HasPrefix(s, prefix) {
+		return 0
+	}
+	s = s[len(prefix):]
+	var id uint64
+	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		id = id*10 + uint64(s[i]-'0')
+	}
+	return id
+}
+
 func (t *wsTransport) Close(discard bool) error {
+	// If graceful Close(false) is invoked synchronously from inside SendOptions.OnSent
+	// on writerLoop itself, do not block writerLoop in waitForDrain(200ms) (which would
+	// deadlock draining and drop queued frames). Instead let writerLoop finish draining
+	// remaining queued frames and then finalize closure.
+	if !discard && t.writerLoopGID.Load() != 0 && t.writerLoopGID.Load() == t.currentGID() {
+		t.state.Store(int32(TransportClosing))
+		t.closeAfterDrain.Store(true)
+		t.signalWriter()
+		return nil
+	}
 	if !discard && !t.closed.Load() {
 		t.state.Store(int32(TransportClosing))
 		t.waitForDrain(wsGracefulDrainMax)
 	}
+	t.finalizeClose(discard)
+	return nil
+}
+
+func (t *wsTransport) finalizeClose(discard bool) {
 	t.closeOnce.Do(func() {
 		t.closed.Store(true)
 		t.state.Store(int32(TransportClosed))
@@ -232,7 +266,6 @@ func (t *wsTransport) Close(discard bool) error {
 		_ = t.conn.CloseNow()
 		close(t.done)
 	})
-	return nil
 }
 
 func (t *wsTransport) popFrame() (wsFrame, bool) {
@@ -252,6 +285,9 @@ func (t *wsTransport) popFrame() (wsFrame, bool) {
 }
 
 func (t *wsTransport) writerLoop() {
+	t.writerLoopGID.Store(t.currentGID())
+	defer t.writerLoopGID.Store(0)
+
 	for {
 		t.writeMu.Lock()
 		t.notifyDrainedLocked()
@@ -259,6 +295,10 @@ func (t *wsTransport) writerLoop() {
 		t.writeMu.Unlock()
 
 		if !hasNext {
+			if t.closeAfterDrain.Load() {
+				t.finalizeClose(false)
+				return
+			}
 			select {
 			case <-t.ctx.Done():
 				return
@@ -285,14 +325,10 @@ func (t *wsTransport) writerLoop() {
 			if !t.closed.Load() && t.onError != nil {
 				t.onError(t, err)
 			}
-			_ = t.Close(true)
+			t.finalizeClose(true)
 			return
 		}
-		if frame.onSent != nil {
-			frame.onSent(t)
-		}
 		rem := t.pending.Add(-1)
-
 		t.writeMu.Lock()
 		t.notifyDrainedLocked()
 		idle := len(t.writeQueue) == 0
@@ -305,6 +341,9 @@ func (t *wsTransport) writerLoop() {
 					t.onWritable(t)
 				}
 			}
+		}
+		if frame.onSent != nil {
+			frame.onSent(t)
 		}
 	}
 }

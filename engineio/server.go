@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -436,7 +437,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Validate Origin header syntax; if invalid, remove it and reject before preflight/handler execution,
 	// applying safe CORS headers first when configured (matching official engine.io/lib/server.ts:245-247,313-322).
-	invalidOrigin := isInvalidOriginHeader(r.Header.Get("Origin"))
+	origHeader := r.Header.Get("Origin")
+	invalidOrigin := isInvalidOriginHeader(origHeader)
 	if invalidOrigin {
 		r.Header.Del("Origin")
 	}
@@ -457,13 +459,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if invalidOrigin {
+		errCtx := map[string]any{"name": "INVALID_ORIGIN", "origin": origHeader}
 		if isWebSocketUpgrade(r) {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "INVALID_ORIGIN"})
+			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", errCtx)
 			s.fireConnError(r, pe)
 			abortUpgrade(w, pe)
 			return
 		}
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "INVALID_ORIGIN"}))
+		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", errCtx))
 		return
 	}
 
@@ -672,7 +675,11 @@ func (s *Server) handlePollingRequest(w http.ResponseWriter, r *http.Request, si
 }
 
 func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Socket, cookieSID string, isInitial bool, cfg ...resolvedConfig) {
-	if sock.upgradedAt.Load() || sock.ReadyState() == StateClosed {
+	if sock.ReadyState() == StateClosed {
+		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sock.id}))
+		return
+	}
+	if sock.upgradedAt.Load() || sock.pollingDiscarded || sock.Transport().Name() != TransportPolling {
 		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "TRANSPORT_MISMATCH"}))
 		return
 	}
@@ -795,8 +802,22 @@ func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Sock
 }
 
 func (s *Server) servePollPost(w http.ResponseWriter, r *http.Request, sock *Socket, cfg ...resolvedConfig) {
-	if sock.upgradedAt.Load() || sock.ReadyState() != StateOpen {
+	if sock.ReadyState() == StateClosed {
+		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sock.id}))
+		return
+	}
+	if sock.upgradedAt.Load() || sock.Transport().Name() != TransportPolling {
 		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "TRANSPORT_MISMATCH"}))
+		return
+	}
+	// Match official engine.io/lib/server.ts:325-342 & polling.ts:101-187:
+	// while a polling session is orderly closing (StateClosing), still accept matching-transport
+	// POST requests with HTTP 200 "ok" rather than returning a misleading TRANSPORT_MISMATCH.
+	if sock.ReadyState() == StateClosing {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
 		return
 	}
 
@@ -1387,15 +1408,25 @@ func (s *Server) fireConnection(sock *Socket) {
 }
 
 func (s *Server) fireConnError(r *http.Request, err *ProtocolError) {
+	// Match official engine.io/lib/server.ts:823-828,874-880: connection_error carries
+	// the canonical protocol error message (defaultErrorMessages[code]) with custom detail in context.message.
+	evtErr := err
+	if err != nil {
+		if canonical, ok := defaultErrorMessages[err.Code]; ok && canonical != "" {
+			cp := *err
+			cp.Message = canonical
+			evtErr = &cp
+		}
+	}
 	rc := s.configSnapshot()
 	if rc.cfg.OnConnectionError != nil {
-		rc.cfg.OnConnectionError(r, err)
+		rc.cfg.OnConnectionError(r, evtErr)
 	}
 	s.mu.RLock()
 	fns := append([]func(*http.Request, *ProtocolError){}, s.connErrHandlers...)
 	s.mu.RUnlock()
 	for _, fn := range fns {
-		fn(r, err)
+		fn(r, evtErr)
 	}
 }
 

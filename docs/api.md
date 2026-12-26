@@ -17,20 +17,20 @@ Implements **Engine.IO v4** (`ProtocolVersion = 4`, rejects `EIO=3`) with HTTP l
 
 ### 1.1 `Config` & Sub-Configs
 
-Zero values apply safe protocol defaults. `0` selects the default value; `< 0` disables limits/timeouts where noted:
+Zero values apply safe protocol defaults. `0` selects the default value; negative timeout durations (`< 0`) clamp to `0` (immediate trigger, matching official `setTimeout(..., <0)`); negative size limits disable the limit:
 
 | Field | Type | Default / Description |
 | --- | --- | --- |
 | `Path` | `string` | `"/engine.io"` |
-| `AddTrailingSlash` | `*bool` | `nil` defaults to `true` |
+| `AddTrailingSlash` | `*bool` | `nil` defaults to `true` (requires trailing slash e.g. `"/engine.io/"`; set `false` to accept `"/engine.io"` without trailing slash) |
 | `DestroyUpgrade` | `*bool` | `nil` defaults to `true` (closes unmatched `Upgrade` connections on timeout) |
 | `DestroyUpgradeTimeout` | `time.Duration` | `1s` |
-| `PingInterval` | `time.Duration` | `25s` (`< 0` disabled) |
-| `PingTimeout` | `time.Duration` | `20s` (`< 0` disabled) |
-| `UpgradeTimeout` | `time.Duration` | `10s` (`< 0` disabled) |
+| `PingInterval` | `time.Duration` | `25s` (`< 0` clamps to `0`, immediate trigger) |
+| `PingTimeout` | `time.Duration` | `20s` (`< 0` clamps to `0`, immediate timeout) |
+| `UpgradeTimeout` | `time.Duration` | `10s` (`< 0` clamps to `0`, immediate timeout) |
 | `MaxHTTPBufferSize` | `int64` | `1_000_000` (`< 0` unlimited) |
 | `MaxBufferedChunks` | `int` | `10_000` (`< 0` unlimited) |
-| `HTTPRequestBodyTimeout` | `time.Duration` | `30s` (`< 0` disabled) |
+| `HTTPRequestBodyTimeout` | `time.Duration` | `30s` (`< 0` clamps to `0`, immediate timeout) |
 | `AllowUpgrades` | `*bool` | `nil` defaults to `true` |
 | `Transports` | `[]TransportName` | defaults to `["polling", "websocket"]` |
 | `DisableHTTPCompression` | `bool` | disables `gzip`/`deflate` compression on HTTP long-polling |
@@ -100,7 +100,7 @@ Implements **Socket.IO v5** with built-in `"/"` namespace, multiplexed namespace
 ```go
 type Config struct {
 	Path                        string                        // default "/socket.io" (normalizes leading "/")
-	ConnectTimeout              time.Duration                 // default 45s
+	ConnectTimeout              time.Duration                 // default 45s (0 uses default 45s; < 0 or SetConnectTimeout(<=0) times out immediately)
 	MaxHTTPBufferSize           int64                         // convenience shortcut for Engine.MaxHTTPBufferSize
 	CORS                        *engineio.CORSConfig
 	HTTPMiddlewares             []engineio.HTTPMiddleware     // forwarded to Engine
@@ -138,10 +138,10 @@ nsp.SocketsJoin / nsp.SocketsLeave / nsp.DisconnectSockets / nsp.FetchSockets
 nsp.OnServerSideEvent / nsp.OnceServerSideEvent / nsp.OffServerSideEvent
 nsp.ServerSideEmit / nsp.ServerSideEmitWithAck
 
-// Dynamic regexp / predicate parent namespace (cross-child broadcast, FetchSockets, AllSockets, serverSideEmit)
+// Dynamic regexp / predicate parent namespace (cross-child broadcast, AllSockets, serverSideEmit; FetchSockets returns ErrParentFetchUnsupported matching official socket.io)
 rooms := io.OfRegExp(regexp.MustCompile(`^/room-\d+$`), onConn) // or io.OfMatch(NamespaceMatcher, onConn)
 rooms.Use(mw).OnConnection(fn).OffConnection(fn...).OnServerSideEvent(ev, fn).OnceServerSideEvent(ev, fn).OffServerSideEvent(ev).SetCleanupEmpty(true)
-rooms.Children() []*Namespace / rooms.AllSockets() []string / rooms.FetchSockets(ctx) ([]*RemoteSocket, error)
+rooms.Children() []*Namespace / rooms.AllSockets() []string / rooms.FetchSockets(ctx) ([]*RemoteSocket, error) // ErrParentFetchUnsupported
 rooms.Emit / rooms.EmitWithAck / rooms.Send / rooms.Write / rooms.SendWithAck / rooms.WriteWithAck
 rooms.To / rooms.In / rooms.Except / rooms.Local / rooms.Volatile / rooms.Compress / rooms.Timeout
 rooms.SocketsJoin / rooms.SocketsLeave / rooms.DisconnectSockets / rooms.ServerSideEmit / rooms.ServerSideEmitWithAck
@@ -221,8 +221,8 @@ io := socketio.NewServer(socketio.Config{
 
 - The server sends `{"sid":"...","pid":"..."}` in `CONNECT` acks and appends a monotonic offset to every non-ACK, non-`Volatile` `EVENT`/`BINARY_EVENT`.
 - Recoverable disconnects (`transport close`, `transport error`, `ping timeout`, `forced close`, `server shutting down`, `forced server close`) persist `sid`/`pid`/`rooms`/`data` before clearing rooms; client `41`, `Disconnect(false)`, and `ReasonParseError` are non-recoverable.
-- Reconnecting clients passing `auth: { pid, offset }` (or `pid` alone) restore their original `sid`, `rooms`, and `data`, receive missed packets before the `CONNECT` ack, and get `sock.Recovered() == true`. Upon completion `pid` is consumed and deleted; if `SkipMiddlewares: false` and middleware rejects, the session stays persisted for retry.
-- `Local().Emit()` and `sock.Local().Emit()` deliver only locally and never write to shared `SessionStore`; standalone emitter broadcasts generate identical deterministic offsets across cluster nodes for atomic deduplication.
+- Reconnecting clients passing `auth: { pid, offset }` (both strings, matching a recorded packet offset per official `socket.io`) restore their original `sid`, `rooms`, and `data`, receive missed packets before the `CONNECT` ack, and get `sock.Recovered() == true`. Upon completion `pid` is consumed and deleted; if `SkipMiddlewares: false` and middleware rejects, the session stays persisted for retry.
+- `Local().Emit()` and `sock.Local().Emit()` deliver only to local sockets on this node without broadcasting to remote peers, while recording their offset in the shared `SessionStore` (matching official `SessionAwareAdapter`); standalone emitter broadcasts generate unique deterministic offsets across cluster nodes for atomic deduplication.
 - Uses in-memory `MemoryAdapter` by default; pair with `redisadapter` and `EnableRecoveryStore: true` for cross-node cluster recovery.
 
 ### 2.6 Generic Cluster Adapters, `InMemoryClusterBus` & `ClusterEmitter`
@@ -303,7 +303,7 @@ defer ad.Close()
 - **Connection rules**: accepts `redis.UniversalClient` (`*redis.Client`, `*redis.FailoverClient`, `*redis.ClusterClient`):
   - `ModeStreams`: `subClient` may be `nil` (reuses `pubClient`); targeted responses are written to a per-requester response stream (`RedisStreamResponseKey`) with TTL and cleaned up on `Unsubscribe`/`Close`.
   - `ModePubSub`: requires a dedicated subscription connection. If `subClient == nil` and `pubClient` is a `*redis.Client`, a dedicated connection is cloned automatically and closed in `Close()`. Broken Pub/Sub connections reconnect with exponential backoff. For non-`*redis.Client` clients (e.g. `*redis.ClusterClient`), `subClient` must be explicitly supplied.
-- **Cross-node recovery (`RecoveryStore`)**: enable both `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true`. Redis keys automatically include a `{<nsp>}` hash tag to avoid `CROSSSLOT` errors, Lua scripts deduplicate offsets atomically and enforce `MaxBufferedPackets`, `Socket.Data` preserves Go scalar/binary types with nanosecond timestamps, `Local().Emit()` never writes to shared Redis, and `DeleteSession` consumes `pid` after recovery. You can also construct a store directly via `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)`.
+- **Cross-node recovery (`RecoveryStore`)**: enable both `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true`. Redis keys automatically include a `{<nsp>}` hash tag to avoid `CROSSSLOT` errors, Lua scripts deduplicate offsets atomically and enforce `MaxBufferedPackets`, `Socket.Data` preserves Go scalar/binary types with nanosecond timestamps, `Local().Emit()` records its offset in the shared Redis store (matching official `SessionAwareAdapter`), and `DeleteSession` consumes `pid` after recovery. You can also construct a store directly via `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)`.
 
 ---
 

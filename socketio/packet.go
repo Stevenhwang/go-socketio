@@ -140,8 +140,12 @@ func EncodePacket(pkt Packet) (string, error) {
 	}
 
 	trimmed := bytes.TrimSpace(pkt.Data)
-	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		buf.Write(trimmed)
+	if len(trimmed) > 0 {
+		// Only CONNECT and DISCONNECT treat JSON null as an omitted payload;
+		// official socket.io-parser encodes null for EVENT/ACK/CONNECT_ERROR as "null".
+		if !bytes.Equal(trimmed, []byte("null")) || (pkt.Type != PacketConnect && pkt.Type != PacketDisconnect) {
+			buf.Write(trimmed)
+		}
 	}
 
 	return buf.String(), nil

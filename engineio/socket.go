@@ -71,9 +71,10 @@ type sentCallbackEntry struct {
 }
 
 type writeBufferEntry struct {
-	pkt      Packet
-	compress bool
-	onSent   func(Transport)
+	pkt            Packet
+	compress       bool
+	onSent         func(Transport)
+	createdEmitted bool
 }
 
 type sockSendReq struct {
@@ -240,7 +241,7 @@ func newSocket(id string, srv *Server, initReq *http.Request, tr Transport, supp
 	ctx, cancel := context.WithCancel(context.Background())
 	buf := make([]writeBufferEntry, 0, len(initialPackets))
 	for _, p := range initialPackets {
-		buf = append(buf, writeBufferEntry{pkt: p, compress: true})
+		buf = append(buf, writeBufferEntry{pkt: p, compress: true, createdEmitted: true})
 	}
 	s := &Socket{
 		id:               id,
@@ -973,7 +974,7 @@ func (s *Socket) run() {
 			s.upgrading = true
 			s.upgradeWS = req.ws
 			req.resp <- true
-			if s.rc.cfg.UpgradeTimeout > 0 {
+			if s.rc.cfg.UpgradeTimeout >= 0 {
 				s.upgradeTimeoutTimer = time.NewTimer(s.rc.cfg.UpgradeTimeout)
 			}
 
@@ -982,7 +983,7 @@ func (s *Socket) run() {
 				s.heartbeatStarted = true
 				// Match official Engine.IO v4 (socket.ts:155): arm ONLY pingIntervalTimer on open;
 				// pingTimeoutTimer is started once the first ping ("2") packet is actually sent.
-				if s.rc.cfg.PingInterval > 0 {
+				if s.rc.cfg.PingInterval >= 0 {
 					if s.pingIntervalTimer != nil {
 						stopTimer(s.pingIntervalTimer)
 					}
@@ -1404,9 +1405,10 @@ func (s *Socket) writePacketLocked(pkt Packet, compress bool, onSent func(Transp
 	}
 
 	s.writeBuffer = append(s.writeBuffer, writeBufferEntry{
-		pkt:      pkt,
-		compress: compress,
-		onSent:   onSent,
+		pkt:            pkt,
+		compress:       compress,
+		onSent:         onSent,
+		createdEmitted: true,
 	})
 	if s.activePoll != nil && !s.pollFlushing {
 		s.tryFlushPollLocked()
@@ -1500,7 +1502,7 @@ func (s *Socket) processIncomingPacketsLocked(packets []Packet, postResp chan er
 			s.hasRefreshedPingTimeout = false
 			s.pingDeadline = time.Time{}
 			s.pingDeadline = time.Time{}
-			if s.rc.cfg.PingInterval > 0 {
+			if s.rc.cfg.PingInterval >= 0 {
 				if s.pingIntervalTimer == nil {
 					s.pingIntervalTimer = time.NewTimer(s.rc.cfg.PingInterval)
 				} else {
@@ -1587,6 +1589,25 @@ func (s *Socket) waitForDispatchDoneNoReply(doneCh <-chan struct{}) {
 			req.err <- s.handleCloseLocked(req.discard, req.reason, req.errVal)
 			if s.ReadyState() == StateClosed {
 				return
+			}
+		case req := <-s.writeBufReqCh:
+			pkts := make([]Packet, len(s.writeBuffer))
+			for i, e := range s.writeBuffer {
+				cp := make([]byte, len(e.pkt.Data))
+				copy(cp, e.pkt.Data)
+				pkts[i] = Packet{Type: e.pkt.Type, Data: cp, IsBinary: e.pkt.IsBinary}
+			}
+			req <- pkts
+		case req := <-s.attachWSCh:
+			if s.ReadyState() != StateOpen || s.upgrading || s.upgraded || s.Transport().Name() != TransportPolling {
+				req.resp <- false
+			} else {
+				s.upgrading = true
+				s.upgradeWS = req.ws
+				req.resp <- true
+				if s.rc.cfg.UpgradeTimeout >= 0 {
+					s.upgradeTimeoutTimer = time.NewTimer(s.rc.cfg.UpgradeTimeout)
+				}
 			}
 		case waiter := <-s.pollAbortCh:
 			if s.activePoll == waiter {
@@ -1680,6 +1701,25 @@ func (s *Socket) waitForDispatchBatchLocked(doneCh <-chan struct{}, postResp cha
 			if s.ReadyState() == StateClosed {
 				postResp <- nil
 				return
+			}
+		case req := <-s.writeBufReqCh:
+			pkts := make([]Packet, len(s.writeBuffer))
+			for i, e := range s.writeBuffer {
+				cp := make([]byte, len(e.pkt.Data))
+				copy(cp, e.pkt.Data)
+				pkts[i] = Packet{Type: e.pkt.Type, Data: cp, IsBinary: e.pkt.IsBinary}
+			}
+			req <- pkts
+		case req := <-s.attachWSCh:
+			if s.ReadyState() != StateOpen || s.upgrading || s.upgraded || s.Transport().Name() != TransportPolling {
+				req.resp <- false
+			} else {
+				s.upgrading = true
+				s.upgradeWS = req.ws
+				req.resp <- true
+				if s.rc.cfg.UpgradeTimeout >= 0 {
+					s.upgradeTimeoutTimer = time.NewTimer(s.rc.cfg.UpgradeTimeout)
+				}
 			}
 		case startResp := <-s.pollPostStartCh:
 			if s.ReadyState() == StateClosed || s.pollingDiscarded || s.upgraded {
@@ -1777,7 +1817,7 @@ func (s *Socket) waitForDispatchBatchLocked(doneCh <-chan struct{}, postResp cha
 				s.upgrading = true
 				s.upgradeWS = req.ws
 				req.resp <- true
-				if s.rc.cfg.UpgradeTimeout > 0 {
+				if s.rc.cfg.UpgradeTimeout >= 0 {
 					s.upgradeTimeoutTimer = time.NewTimer(s.rc.cfg.UpgradeTimeout)
 				}
 			}
@@ -1912,7 +1952,9 @@ func (s *Socket) handleWSPacketLocked(in wsInboundPacket) {
 				var sentFns []func(Transport)
 				for i, e := range entries {
 					pkts[i] = e.pkt
-					s.enqueueDispatch(dispatchEvent{kind: dispatchPacketCreate, pkt: e.pkt})
+					if !e.createdEmitted {
+						s.enqueueDispatch(dispatchEvent{kind: dispatchPacketCreate, pkt: e.pkt})
+					}
 					if e.onSent != nil {
 						sentFns = append(sentFns, e.onSent)
 					}

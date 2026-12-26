@@ -3,6 +3,7 @@ package redisadapter_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -75,7 +76,8 @@ func TestRedisFlowDeterministicEmitterRecoveryLocalIsolationAndStreamTTL(t *test
 	if err != nil {
 		t.Fatalf("PersistSession failed: %v", err)
 	}
-	// Local: true packet must NOT be recorded in shared Redis RecoveryStore!
+	// Match official SessionAwareAdapter (in-memory-adapter.ts:461-498): Local: true packet IS recorded
+	// in shared Redis RecoveryStore so clients can recover across any node using its offset!
 	_ = store.RecordPacket("local-off", socketio.EncodedPacket{Header: `2["local-only"]`}, socketio.BroadcastOptions{
 		Rooms: []string{"r1"},
 		Flags: socketio.BroadcastFlags{Local: true},
@@ -84,12 +86,16 @@ func TestRedisFlowDeterministicEmitterRecoveryLocalIsolationAndStreamTTL(t *test
 	_ = store.RecordPacket("after-conn", socketio.EncodedPacket{Header: `2["after"]`}, socketio.BroadcastOptions{
 		Rooms: []string{"r1"},
 	})
-	restored, ok := store.RestoreSession("pid-types-1", "")
+	// Empty offset must be rejected (matching official in-memory-adapter.ts:461-465).
+	if _, ok := store.RestoreSession("pid-types-1", ""); ok {
+		t.Fatalf("expected RestoreSession with empty offset to fail (matching official)")
+	}
+	restored, ok := store.RestoreSession("pid-types-1", "local-off")
 	if !ok || restored == nil {
-		t.Fatalf("expected RestoreSession to succeed")
+		t.Fatalf("expected RestoreSession with recorded offset to succeed")
 	}
 	if len(restored.MissedPackets) != 1 || restored.MissedPackets[0].Header != `2["after"]` {
-		t.Fatalf("expected only non-local packet ['after'], got %+v", restored.MissedPackets)
+		t.Fatalf("expected packet ['after'] after local-off, got %+v", restored.MissedPackets)
 	}
 	if v, ok := restored.Data["i"].(int); !ok || v != 42 {
 		t.Fatalf("restored Data[i] = (%T, %v), want int(42)", restored.Data["i"], restored.Data["i"])
@@ -197,13 +203,29 @@ func TestRedisStandaloneEmitterDeterministicRecoveryOffsetNoDuplicateRedisEntrie
 				time.Sleep(15 * time.Millisecond)
 			}
 
-			// Connect client to node 1, disconnect recoverably, then emit ONCE via standalone RedisEmitter!
-			w1 := dialWS(t, ts1.URL)
-			defer w1.conn.CloseNow()
-			origSID, origPID := w1.connectMain("")
-			n1Sock := n1.Sockets().Sockets()[0]
-			_ = n1Sock.Conn().DisconnectWithReason(engineio.CloseReasonTransportClose, true, nil)
-			_ = w1.conn.CloseNow()
+			// Connect client to node 1 and receive a seed event with real offset!
+			w1b := dialWS(t, ts1.URL)
+			defer w1b.conn.CloseNow()
+			sid1b, pid1b := w1b.connectMain("")
+			_ = n1.Emit("seed", "go")
+			_, seedWire := w1b.readNonPing()
+			var seedArr []any
+			_ = json.Unmarshal([]byte(strings.TrimPrefix(seedWire, "42")), &seedArr)
+			seedOff := seedArr[2].(string)
+
+			// Match official SessionAwareAdapter: empty offset cannot recover!
+			wEmpty := dialWS(t, ts2.URL)
+			defer wEmpty.conn.CloseNow()
+			wEmpty.sendText("40" + fmt.Sprintf(`{"pid":%q,"offset":""}`, pid1b))
+			_, ackEmpty := wEmpty.readNonPing()
+			if strings.Contains(ackEmpty, sid1b) {
+				t.Fatalf("empty offset must NOT recover original sid %s, got %q", sid1b, ackEmpty)
+			}
+
+			// Disconnect recoverably from node 1, then emit ONCE via standalone RedisEmitter!
+			w1b.sendText("1")
+			_ = n1.Sockets().Sockets()[0].Conn().DisconnectWithReason(engineio.CloseReasonTransportClose, true, nil)
+			_ = w1b.conn.CloseNow()
 			time.Sleep(30 * time.Millisecond)
 
 			em := redisemitter.NewEmitter(rdb, redisemitter.Config{
@@ -216,27 +238,27 @@ func TestRedisStandaloneEmitterDeterministicRecoveryOffsetNoDuplicateRedisEntrie
 			}
 			time.Sleep(60 * time.Millisecond)
 
-			// Verify Redis ZSET has strictly ONE entry for the single emitter broadcast (NO N× duplicate writes!).
+			// Verify Redis ZSET has strictly 2 entries (seed + once-only, NO N× duplicate writes!).
 			pktsKey := "test:emreckey:" + string(mode) + ":{/}:pkts"
 			offsKey := "test:emreckey:" + string(mode) + ":{/}:offs"
-			if cnt, err := rdb.ZCard(context.Background(), offsKey).Result(); err != nil || cnt != 1 {
-				t.Fatalf("expected strictly 1 deduplicated offset in Redis (%s), got cnt=%d err=%v", offsKey, cnt, err)
+			if cnt, err := rdb.ZCard(context.Background(), offsKey).Result(); err != nil || cnt != 2 {
+				t.Fatalf("expected strictly 2 deduplicated offsets in Redis (%s), got cnt=%d err=%v", offsKey, cnt, err)
 			}
-			if cnt, err := rdb.ZCard(context.Background(), pktsKey).Result(); err != nil || cnt != 1 {
-				t.Fatalf("expected strictly 1 deduplicated packet in Redis (%s), got cnt=%d err=%v", pktsKey, cnt, err)
+			if cnt, err := rdb.ZCard(context.Background(), pktsKey).Result(); err != nil || cnt != 2 {
+				t.Fatalf("expected strictly 2 deduplicated packets in Redis (%s), got cnt=%d err=%v", pktsKey, cnt, err)
 			}
 
-			// Recover on NODE 2 with offset="" -> receives strictly ONE "once-only" packet and restores origSID!
+			// Recover on NODE 2 with real offset=seedOff -> receives strictly ONE "once-only" packet and restores sid1b!
 			w2 := dialWS(t, ts2.URL)
 			defer w2.conn.CloseNow()
-			w2.sendText("40" + fmt.Sprintf(`{"pid":%q,"offset":""}`, origPID))
+			w2.sendText("40" + fmt.Sprintf(`{"pid":%q,"offset":%q}`, pid1b, seedOff))
 			_, missedFrame := w2.readNonPing()
 			_, ackFrame := w2.readNonPing()
 			if !strings.Contains(missedFrame, "once-only") {
 				t.Fatalf("expected once-only missed packet, got %q", missedFrame)
 			}
-			if !strings.Contains(ackFrame, origSID) {
-				t.Fatalf("expected restored origSID %s, got %q", origSID, ackFrame)
+			if !strings.Contains(ackFrame, sid1b) {
+				t.Fatalf("expected restored sid1b %s, got %q", sid1b, ackFrame)
 			}
 		})
 	}
@@ -762,7 +784,11 @@ func TestRedisRecoveryStoreTypesEmptyPIDAndAtomicMaxBuf(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PersistSession failed: %v", err)
 	}
-	restored, ok := store.RestoreSession("pid-types", "")
+	_ = store.RecordPacket("seed-off", socketio.EncodedPacket{Header: `2["seed"]`}, socketio.BroadcastOptions{Rooms: []string{"r1"}})
+	if _, ok := store.RestoreSession("pid-types", ""); ok {
+		t.Fatalf("expected RestoreSession with empty offset to fail")
+	}
+	restored, ok := store.RestoreSession("pid-types", "seed-off")
 	if !ok || restored == nil {
 		t.Fatalf("RestoreSession failed")
 	}

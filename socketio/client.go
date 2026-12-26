@@ -53,8 +53,8 @@ func newClient(srv *Server, conn *engineio.Socket) *client {
 	}
 
 	// Start connectTimeout: if client never connects to any namespace within ConnectTimeout,
-	// forcibly close the underlying Engine.IO connection (v5 spec).
-	if ct := srv.ConnectTimeout(); ct > 0 {
+	// forcibly close the underlying Engine.IO connection (matching official socket.io/lib/client.ts:111-118).
+	if ct := srv.ConnectTimeout(); ct >= 0 {
 		c.connectTimerMu.Lock()
 		if !c.closed {
 			c.connectTimer = time.AfterFunc(ct, func() {
@@ -242,22 +242,19 @@ func (c *client) handleConnect(pkt Packet) {
 
 	hs := buildHandshake(c.conn, auth)
 
-	// Attempt Connection State Recovery if enabled and auth carries string pid (and optional string offset, rejecting null).
+	// Attempt Connection State Recovery if enabled and auth carries string pid and string offset
+	// (matching official socket.io/lib/namespace.ts:386-405: typeof sessionId === "string" && typeof offset === "string").
 	var sock *Socket
 	var claimedRecoveryPID string
 	if c.server.rc.recoveryEnabled && len(pkt.Data) > 0 {
 		var rawAuth map[string]json.RawMessage
 		if err := json.Unmarshal(pkt.Data, &rawAuth); err == nil && rawAuth != nil {
-			var pidStr string
+			var pidStr, offStr string
 			pidRaw, hasPID := rawAuth["pid"]
 			offRaw, hasOff := rawAuth["offset"]
 			pidValid := hasPID && len(bytes.TrimSpace(pidRaw)) > 0 && bytes.TrimSpace(pidRaw)[0] == '"' && json.Unmarshal(pidRaw, &pidStr) == nil && pidStr != ""
-			offValid := !hasOff || (len(bytes.TrimSpace(offRaw)) > 0 && bytes.TrimSpace(offRaw)[0] == '"' && json.Unmarshal(offRaw, new(string)) == nil)
+			offValid := hasOff && len(bytes.TrimSpace(offRaw)) > 0 && bytes.TrimSpace(offRaw)[0] == '"' && json.Unmarshal(offRaw, &offStr) == nil && offStr != ""
 			if pidValid && offValid {
-				var offStr string
-				if hasOff {
-					_ = json.Unmarshal(offRaw, &offStr)
-				}
 				if nsp.claimRecoveryPID(pidStr) {
 					claimedRecoveryPID = pidStr
 					restored, ok := nsp.tryRestoreSession(pidStr, offStr)
@@ -503,7 +500,12 @@ func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func
 		nsp.removeSocket(sock.ID())
 		c.removeSocket(sock.ID())
 		sock.markClosed()
-		if claimedRecoveryPID != "" {
+		// If the client explicitly disconnected via Socket.IO DISCONNECT (non-recoverable)
+		// after the recovery CONNECT ack was already sent, consume the stale recovery pid
+		// so it cannot be replayed later (matches official explicit disconnect semantics).
+		if sock.recovered && sock.pid != "" && (c.isClosed() || !c.server.isOpen()) {
+			nsp.tryConsumeSession(sock.pid)
+		} else if claimedRecoveryPID != "" {
 			nsp.releaseRecoveryPID(claimedRecoveryPID)
 		}
 		return

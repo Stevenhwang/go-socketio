@@ -2,6 +2,7 @@ package socketio
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -130,12 +131,12 @@ func (op *BroadcastOperator) Emit(event string, args ...any) error {
 		opts := op.opts()
 		opts.SessionOffset = offset
 		opts.SessionOffsetAppended = true
-		if !op.flags.Local {
-			if store, ok := adapter.(SessionStore); ok {
-				_ = store.RecordPacket(offset, enc, opts)
-			}
+		// Match official SessionAwareAdapter (in-memory-adapter.ts:461-498): Local().Emit()
+		// does not broadcast across nodes, but still records its offset in the shared SessionStore
+		// so reconnects to any node can recover using the received offset.
+		if store, ok := adapter.(SessionStore); ok {
+			_ = store.RecordPacket(offset, enc, opts)
 		} else if mem := op.nsp.localMemoryAdapter(); mem != nil {
-			// Local().Emit() records only in node-local MemoryAdapter, never in shared Redis RecoveryStore.
 			_ = mem.RecordPacket(offset, enc, opts)
 		}
 		return adapter.Broadcast(enc, opts)
@@ -151,6 +152,12 @@ func (op *BroadcastOperator) Emit(event string, args ...any) error {
 // and waits until all responses arrive, target sockets disconnect, or ctx/Timeout expires.
 func (op *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
 	parentCtx := ctx
+	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && op.hasTimeout {
+			return []AckResult{}, ErrAckTimeout
+		}
+		return []AckResult{}, err
+	}
 	if op.hasTimeout {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, op.timeout)

@@ -2,6 +2,7 @@ package socketio
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -186,6 +187,12 @@ func (r *RemoteSocket) WriteWithAck(ctx context.Context, args ...any) (AckResult
 }
 
 func (r *RemoteSocket) EmitWithAck(ctx context.Context, event string, args ...any) (AckResult, error) {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && (r.hasTimeout || (r.target != nil && r.target.hasTimeout)) {
+			return AckResult{}, ErrAckTimeout
+		}
+		return AckResult{}, err
+	}
 	if r.local != nil {
 		opts := r.localEmitOptions()
 		res, err := r.local.WithOptions(opts).EmitWithAck(ctx, event, args...)
@@ -465,32 +472,27 @@ func (m *MemoryAdapter) RestoreSession(pid string, offset string) (*RestoredSess
 		roomSet[r] = struct{}{}
 	}
 
-	startIdx := 0
-	if offset != "" {
-		idx := -1
-		for i := range m.packets {
-			if m.packets[i].id == offset {
-				idx = i
-				break
-			}
-		}
-		if idx == -1 {
-			return nil, false
-		}
-		startIdx = idx + 1
-	} else if !m.evictedThrough.IsZero() && (sess.ConnectedAt.IsZero() || m.evictedThrough.After(sess.ConnectedAt)) {
-		// Client reconnected without an offset, but packets emitted after it connected were evicted
-		// due to MaxBufferedPackets overflow -> reject recovery rather than silently dropping events.
+	// Match official SessionAwareAdapter.restoreSession (in-memory-adapter.ts:461-465):
+	// offset must match a recorded packet.id exactly; empty or missing offset cannot recover.
+	if offset == "" {
 		return nil, false
 	}
+	idx := -1
+	for i := range m.packets {
+		if m.packets[i].id == offset {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
+		return nil, false
+	}
+	startIdx := idx + 1
 
 	missed := make([]EncodedPacket, 0)
 	for i := startIdx; i < len(m.packets); i++ {
 		p := m.packets[i]
 		if m.maxDisconnectionDuration > 0 && now.Sub(p.emittedAt) > m.maxDisconnectionDuration {
-			continue
-		}
-		if offset == "" && !sess.ConnectedAt.IsZero() && p.emittedAt.Before(sess.ConnectedAt) {
 			continue
 		}
 		if shouldIncludePacket(roomSet, p.opts) {
@@ -767,6 +769,12 @@ func (m *MemoryAdapter) BroadcastWithAck(
 	onAck func(res AckResult),
 	onTargetGone func(),
 ) error {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && (opts.Flags.TimeoutSet || opts.Flags.Timeout > 0) {
+			return ErrAckTimeout
+		}
+		return err
+	}
 	m.mu.RLock()
 	targets := m.resolveTargetsLocked(opts)
 	m.mu.RUnlock()

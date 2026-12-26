@@ -151,11 +151,9 @@ func (c *ClusterAdapter) DeleteSession(pid string) error {
 }
 
 // RecordPacket records an outgoing event packet for Connection State Recovery.
-// Local-only broadcasts (opts.Flags.Local == true) are never written to a shared external SessionStore.
+// Matching official SessionAwareAdapter (in-memory-adapter.ts:461-498), Local().Emit() offsets
+// are also recorded in the shared SessionStore so reconnects to any node can recover seamlessly.
 func (c *ClusterAdapter) RecordPacket(offset string, pkt EncodedPacket, opts BroadcastOptions) error {
-	if opts.Flags.Local {
-		return c.MemoryAdapter.RecordPacket(offset, pkt, opts)
-	}
 	if store := c.getSessionStore(); store != nil {
 		return store.RecordPacket(offset, pkt, opts)
 	}
@@ -419,6 +417,10 @@ func (c *ClusterAdapter) DoPublishResponse(ctx context.Context, requesterUID str
 	return c.bus.PublishResponse(ctx, requesterUID, resp)
 }
 
+type remoteOnlyBroadcaster interface {
+	broadcastRemoteOnly(pkt EncodedPacket, opts BroadcastOptions)
+}
+
 func (c *ClusterAdapter) broadcastRemoteOnly(pkt EncodedPacket, opts BroadcastOptions) {
 	if c.bus == nil || opts.Flags.Local {
 		return
@@ -442,6 +444,10 @@ func (c *ClusterAdapter) broadcastRemoteOnly(pkt EncodedPacket, opts BroadcastOp
 			nsp.server.rc.logger.Debug("socketio: cluster remote broadcast publish failed", "uid", c.uid, "err", err)
 		}
 	}
+}
+
+func (c *ClusterAdapterWithHeartbeat) broadcastRemoteOnly(pkt EncodedPacket, opts BroadcastOptions) {
+	c.ClusterAdapter.broadcastRemoteOnly(pkt, opts)
 }
 
 // Broadcast sends a packet to matching sockets across all cluster nodes (unless Local is set)
@@ -810,8 +816,23 @@ func (c *ClusterAdapter) FetchSockets(ctx context.Context, opts BroadcastOptions
 	}
 
 	requestID := idgen.NewID()
+	var missingUIDs map[string]struct{}
+	if cbus, ok := c.bus.(*InMemoryClusterBus); ok && cbus != nil {
+		norm := NormalizeNamespace(c.nspName())
+		cbus.mu.RLock()
+		for uid := range cbus.subs[norm] {
+			if uid != c.uid {
+				if missingUIDs == nil {
+					missingUIDs = make(map[string]struct{})
+				}
+				missingUIDs[uid] = struct{}{}
+			}
+		}
+		cbus.mu.RUnlock()
+	}
 	req := &remoteFetchRequest{
 		kind:         MsgFetchSockets,
+		missingUIDs:  missingUIDs,
 		receivedUIDs: make(map[string]struct{}, expectedRemote),
 		totalPeers:   expectedRemote,
 		responses:    append([]*RemoteSocket(nil), localSockets...),
@@ -970,8 +991,23 @@ func (c *ClusterAdapter) ServerSideEmitWithAck(ctx context.Context, event string
 	}
 
 	requestID := idgen.NewID()
+	var missingUIDs map[string]struct{}
+	if cbus, ok := c.bus.(*InMemoryClusterBus); ok && cbus != nil {
+		norm := NormalizeNamespace(c.nspName())
+		cbus.mu.RLock()
+		for uid := range cbus.subs[norm] {
+			if uid != c.uid {
+				if missingUIDs == nil {
+					missingUIDs = make(map[string]struct{})
+				}
+				missingUIDs[uid] = struct{}{}
+			}
+		}
+		cbus.mu.RUnlock()
+	}
 	req := &remoteFetchRequest{
 		kind:         MsgServerSideEmit,
+		missingUIDs:  missingUIDs,
 		receivedUIDs: make(map[string]struct{}, expectedRemote),
 		totalPeers:   expectedRemote,
 		origTotal:    expectedRemote,
@@ -1757,7 +1793,8 @@ func (c *ClusterAdapterWithHeartbeat) Close() error {
 		pubCancel()
 	}
 
-	// Complete any pending custom requests cleanly on shutdown.
+	// Complete any pending custom requests and ackBroadcasts cleanly on shutdown.
+	var doneCallbacks []func()
 	c.nodeMu.Lock()
 	for id, req := range c.customReqs {
 		if !req.done {
@@ -1770,7 +1807,7 @@ func (c *ClusterAdapterWithHeartbeat) Close() error {
 		if !ar.completed {
 			ar.completed = true
 			if ar.onDone != nil {
-				ar.onDone()
+				doneCallbacks = append(doneCallbacks, ar.onDone)
 			}
 		}
 		delete(c.ackBroadcasts, id)
@@ -1778,6 +1815,9 @@ func (c *ClusterAdapterWithHeartbeat) Close() error {
 	c.ackCallbacks = make(map[string]*ackBroadcastCallbacks)
 	c.nodes = make(map[string]time.Time)
 	c.nodeMu.Unlock()
+	for _, fn := range doneCallbacks {
+		fn()
+	}
 
 	return c.ClusterAdapter.Close()
 }
@@ -1794,6 +1834,12 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 	onServerGone func(),
 	onExpectedServers func(total int),
 ) error {
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && (opts.Flags.TimeoutSet || opts.Flags.Timeout > 0) {
+			return ErrAckTimeout
+		}
+		return err
+	}
 	if opts.Flags.Local || c.bus == nil || c.ClusterAdapter.isClosed() {
 		if onExpectedServers != nil {
 			onExpectedServers(1)
@@ -1850,10 +1896,15 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 		cancelAck()
 	})
 
-	ar.onDone = func() {
+	onDoneFn := func() {
 		timer.Stop()
 		cancelAck()
 	}
+	c.nodeMu.Lock()
+	if cur, exists := c.ackBroadcasts[requestID]; exists && cur == ar {
+		ar.onDone = onDoneFn
+	}
+	c.nodeMu.Unlock()
 
 	pktCopy := cloneEncodedPacket(pkt)
 	wireOpts := ToWireBroadcastOptions(opts)
@@ -1878,7 +1929,7 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 		reportState.failAllUnreported(onServerGone)
 		localOpts := opts
 		localOpts.Flags.Local = true
-		return c.MemoryAdapter.BroadcastWithAck(ackCtx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
+		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
 	}
 
 	go func() {
@@ -2123,7 +2174,7 @@ func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts Bro
 		return res, ErrSocketClosed
 	case <-timer.C:
 		res, remaining := c.snapshotFetchSockets(req, requestID)
-		if remaining == 0 && len(res) > 0 {
+		if remaining == 0 {
 			return res, nil
 		}
 		return nil, fmt.Errorf("%w: missing %d of %d responses", ErrClusterTimeout, remaining, peers)

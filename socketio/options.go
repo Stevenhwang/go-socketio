@@ -64,8 +64,11 @@ func resolveConfig(in Config) resolvedConfig {
 	if cfg.Path == "" {
 		cfg.Path = DefaultPath
 	}
-	if cfg.ConnectTimeout <= 0 {
+	if cfg.ConnectTimeout == 0 {
 		cfg.ConnectTimeout = DefaultConnectTimeout
+	} else if cfg.ConnectTimeout < 0 {
+		// Match official setTimeout(..., <0): clamp negative duration to 0 (immediate timeout).
+		cfg.ConnectTimeout = 0
 	}
 	if cfg.MaxAttachments <= 0 {
 		cfg.MaxAttachments = DefaultMaxAttachments

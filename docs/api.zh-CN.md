@@ -100,7 +100,7 @@ sock.OnFlush(fn) / sock.OnDrain(fn) / sock.WriteBuffer() []Packet
 ```go
 type Config struct {
 	Path                        string                        // 默认 "/socket.io"（自动补全前导 "/"）
-	ConnectTimeout              time.Duration                 // 默认 45s
+	ConnectTimeout              time.Duration                 // 默认 45s（0 取默认 45s；< 0 或 SetConnectTimeout(<=0) 立即超时）
 	MaxHTTPBufferSize           int64                         // 便捷字段，透传给 Engine.MaxHTTPBufferSize
 	CORS                        *engineio.CORSConfig
 	HTTPMiddlewares             []engineio.HTTPMiddleware     // 透传至 Engine
@@ -138,10 +138,10 @@ nsp.SocketsJoin / nsp.SocketsLeave / nsp.DisconnectSockets / nsp.FetchSockets
 nsp.OnServerSideEvent / nsp.OnceServerSideEvent / nsp.OffServerSideEvent
 nsp.ServerSideEmit / nsp.ServerSideEmitWithAck
 
-// 动态正则/匹配命名空间（支持跨全部子命名空间广播、FetchSockets、AllSockets 与 serverSideEmit）
+// 动态正则/匹配命名空间（支持跨全部子命名空间广播、AllSockets 与 serverSideEmit；FetchSockets 返回 ErrParentFetchUnsupported，与官方一致）
 rooms := io.OfRegExp(regexp.MustCompile(`^/room-\d+$`), onConn) // 或 io.OfMatch(NamespaceMatcher, onConn)
 rooms.Use(mw).OnConnection(fn).OffConnection(fn...).OnServerSideEvent(ev, fn).OnceServerSideEvent(ev, fn).OffServerSideEvent(ev).SetCleanupEmpty(true)
-rooms.Children() []*Namespace / rooms.AllSockets() []string / rooms.FetchSockets(ctx) ([]*RemoteSocket, error)
+rooms.Children() []*Namespace / rooms.AllSockets() []string / rooms.FetchSockets(ctx) ([]*RemoteSocket, error) // ErrParentFetchUnsupported
 rooms.Emit / rooms.EmitWithAck / rooms.Send / rooms.Write / rooms.SendWithAck / rooms.WriteWithAck
 rooms.To / rooms.In / rooms.Except / rooms.Local / rooms.Volatile / rooms.Compress / rooms.Timeout
 rooms.SocketsJoin / rooms.SocketsLeave / rooms.DisconnectSockets / rooms.ServerSideEmit / rooms.ServerSideEmitWithAck
@@ -221,8 +221,8 @@ io := socketio.NewServer(socketio.Config{
 
 - 服务端在 `CONNECT` 确认包中下发 `{"sid":"...","pid":"..."}`，在非 ACK 且非 `Volatile` 的 `EVENT`/`BINARY_EVENT` 末尾追加单调偏移。
 - 可恢复断线（`transport close` / `transport error` / `ping timeout` / `forced close` / `server shutting down` / `forced server close`）会在清理房间前自动持久化 `sid`/`pid`/`rooms`/`data`；主动客户端 `41`、`Disconnect(false)` 与 `ReasonParseError` 不持久化。
-- 客户端重连携带 `auth: { pid, offset }`（兼容仅带 `pid`）时自动恢复原 `sid`、`rooms`、`data` 并在 `CONNECT` 前补发漏包，`sock.Recovered()` 返回 `true`；恢复成功后消费删除 `pid` 防重放，若 `SkipMiddlewares: false` 且中间件拒绝则保留会话供后续重试。
-- `Local().Emit()` 与 `sock.Local().Emit()` 仅投递本节点，不写入共享 `SessionStore`；独立 Emitter 广播在各集群节点生成一致的确定性偏移，共享存储自动去重。
+- 客户端重连携带 `auth: { pid, offset }`（两者均须为字符串且 `offset` 命中已记录的包偏移，与官方 `socket.io` 一致）时自动恢复原 `sid`、`rooms`、`data` 并在 `CONNECT` 前补发漏包，`sock.Recovered()` 返回 `true`；恢复成功后消费删除 `pid` 防重放，若 `SkipMiddlewares: false` 且中间件拒绝则保留会话供后续重试。
+- `Local().Emit()` 与 `sock.Local().Emit()` 仅向本节点投递、不跨节点广播，但会将偏移记入共享 `SessionStore`（与官方 `SessionAwareAdapter` 一致）；独立 Emitter 广播在各集群节点生成确定性唯一偏移，共享存储自动去重。
 - 默认使用 `MemoryAdapter` 内存存储；配合 `redisadapter` 且开启 `EnableRecoveryStore: true` 可跨集群节点恢复。
 
 ### 2.6 通用集群适配器、`InMemoryClusterBus` 与 `ClusterEmitter`
@@ -303,7 +303,7 @@ defer ad.Close()
 - **连接说明**：参数类型为 `redis.UniversalClient`（兼容单机 `*redis.Client`、Sentinel `*redis.FailoverClient` 与 `*redis.ClusterClient`）：
   - `ModeStreams`：`subClient` 可传 `nil`，复用 `pubClient`；点对点响应写入请求节点专属响应 Stream（`RedisStreamResponseKey`，自带 TTL 并在 `Unsubscribe`/`Close` 时清理），不污染广播 Stream。
   - `ModePubSub`：需独立订阅连接；若 `subClient` 为 `nil` 且 `pubClient` 是 `*redis.Client`，内部自动克隆专用订阅连接并在 `Close()` 时关闭；订阅通道断线时自动指数退避重连。若 `pubClient` 为非 `*redis.Client`（如 `*redis.ClusterClient`），必须显式传入 `subClient`。
-- **跨节点恢复（`RecoveryStore`）**：同时设置 `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`。Redis key 自动带 `{<nsp>}` hash tag 规避 `CROSSSLOT`，通过 Lua 脚本原子去重并强制 `MaxBufferedPackets` 上限，保留 `Socket.Data` 的 Go 基础/二进制类型与纳秒级时间精度，`Local().Emit()` 不写入共享存储，恢复后 `DeleteSession` 删除 `pid` 防重放。也可通过 `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)` 单独构造。
+- **跨节点恢复（`RecoveryStore`）**：同时设置 `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`。Redis key 自动带 `{<nsp>}` hash tag 规避 `CROSSSLOT`，通过 Lua 脚本原子去重并强制 `MaxBufferedPackets` 上限，保留 `Socket.Data` 的 Go 基础/二进制类型与纳秒级时间精度，`Local().Emit()` 的偏移同样记入共享 Redis 存储（与官方 `SessionAwareAdapter` 一致），恢复后 `DeleteSession` 删除 `pid` 防重放。也可通过 `redisadapter.NewRecoveryStore(client, nsp, keyPrefix)` 单独构造。
 
 ---
 

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -387,4 +388,57 @@ func TestRedisEmitterPubSubAgainstThreeNodeCluster(t *testing.T) {
 
 func TestRedisEmitterStreamsAgainstThreeNodeCluster(t *testing.T) {
 	runStandaloneRedisEmitterSuite(t, redisadapter.ModeStreams)
+}
+
+func TestSeparateEmittersProduceDistinctOffsetsSameMillisecond(t *testing.T) {
+	bus := socketio.NewInMemoryClusterBus()
+	defer bus.Close()
+
+	var mu sync.Mutex
+	var offsets []string
+	if err := bus.Subscribe(context.Background(), "collector", "/", func(msg socketio.ClusterMessage) {
+		mu.Lock()
+		offsets = append(offsets, msg.Offset)
+		mu.Unlock()
+	}, nil); err != nil {
+		t.Fatalf("bus.Subscribe failed: %v", err)
+	}
+
+	e1 := socketio.NewClusterEmitter(bus)
+	e2 := socketio.NewClusterEmitter(bus)
+	// Emit synchronously back-to-back within the same millisecond from two distinct emitter instances.
+	for i := 0; i < 20; i++ {
+		if err := e1.Emit(context.Background(), "e", i); err != nil {
+			t.Fatalf("e1.Emit: %v", err)
+		}
+		if err := e2.Emit(context.Background(), "e", i); err != nil {
+			t.Fatalf("e2.Emit: %v", err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(offsets)
+		mu.Unlock()
+		if n >= 40 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	got := append([]string(nil), offsets...)
+	mu.Unlock()
+	if len(got) != 40 {
+		t.Fatalf("collected %d offsets, want 40", len(got))
+	}
+	seen := make(map[string]struct{}, len(got))
+	for _, off := range got {
+		if off == "" {
+			t.Fatalf("empty emitter offset")
+		}
+		if _, dup := seen[off]; dup {
+			t.Fatalf("duplicate offset %q from distinct emitter instances", off)
+		}
+		seen[off] = struct{}{}
+	}
 }

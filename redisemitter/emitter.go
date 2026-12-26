@@ -14,12 +14,19 @@ import (
 var ErrNilRedisClient = errors.New("redisemitter: redis client is nil")
 
 type emitterOffsetGen struct {
-	seq   atomic.Uint64
-	yeast socketio.Yeast
+	instID string
+	seq    atomic.Uint64
+	yeast  socketio.Yeast
+}
+
+func newEmitterOffsetGen() *emitterOffsetGen {
+	return &emitterOffsetGen{
+		instID: socketio.NewInstanceToken(),
+	}
 }
 
 func (g *emitterOffsetGen) Next() string {
-	return g.yeast.Next() + "-" + formatBase36(g.seq.Add(1))
+	return g.yeast.Next() + "-" + g.instID + "-" + formatBase36(g.seq.Add(1))
 }
 
 func formatBase36(n uint64) string {
@@ -55,7 +62,7 @@ func NewEmitter(client redis.UniversalClient, cfg Config) *Emitter {
 		cfg:    cfg.withDefaults(),
 		nsp:    "/",
 		pCfg:   socketio.DefaultParserConfig(),
-		offGen: &emitterOffsetGen{},
+		offGen: newEmitterOffsetGen(),
 	}
 }
 
@@ -130,7 +137,7 @@ func (e *Emitter) ServerSideEmit(ctx context.Context, event string, args ...any)
 func (e *Emitter) newOperator() *EmitterOperator {
 	offGen := e.offGen
 	if offGen == nil {
-		offGen = &emitterOffsetGen{}
+		offGen = newEmitterOffsetGen()
 	}
 	return &EmitterOperator{
 		emitter: e,

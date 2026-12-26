@@ -3,6 +3,7 @@ package socketio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -110,17 +111,12 @@ func TestSocketIOAllSocketsAndParentNamespaceFetchSockets(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	fetched, err := parent.FetchSockets(ctx)
-	if err != nil || len(fetched) != 2 {
-		t.Fatalf("parent.FetchSockets() = (len=%d, err=%v), want 2/nil", len(fetched), err)
+	// Match official socket.io/lib/parent-namespace.ts:101-108: FetchSockets is not supported on parent namespaces.
+	if _, err := parent.FetchSockets(ctx); !errors.Is(err, ErrParentFetchUnsupported) {
+		t.Fatalf("parent.FetchSockets() err = %v, want ErrParentFetchUnsupported", err)
 	}
-	fetchedRoom, err := parent.To("org-room").FetchSockets(ctx)
-	if err != nil || len(fetchedRoom) != 2 {
-		t.Fatalf("parent.To(org-room).FetchSockets() = (len=%d, err=%v), want 2/nil", len(fetchedRoom), err)
-	}
-	fetchedEmpty, err := parent.To("no-such-room").FetchSockets(ctx)
-	if err != nil || len(fetchedEmpty) != 0 {
-		t.Fatalf("parent.To(no-such-room).FetchSockets() = (len=%d, err=%v), want 0/nil", len(fetchedEmpty), err)
+	if _, err := parent.To("org-room").FetchSockets(ctx); !errors.Is(err, ErrParentFetchUnsupported) {
+		t.Fatalf("parent.To(org-room).FetchSockets() err = %v, want ErrParentFetchUnsupported", err)
 	}
 }
 

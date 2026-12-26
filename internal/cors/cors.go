@@ -64,6 +64,11 @@ func Apply(w http.ResponseWriter, r *http.Request, cfg *Config) (isPreflight boo
 	}
 
 	if r.Method == http.MethodOptions && (origin != "" || r.Header.Get("Access-Control-Request-Method") != "") {
+		// When Origin was supplied and rejected, do not emit Allow-Methods / Allow-Headers
+		// on the preflight response (Vary: Origin was already recorded above).
+		if origin != "" && !allowed {
+			return true
+		}
 		methods := cfg.AllowMethods
 		if len(methods) == 0 {
 			methods = []string{http.MethodGet, http.MethodPost, http.MethodOptions}

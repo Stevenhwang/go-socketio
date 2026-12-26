@@ -134,9 +134,9 @@ func (p *ParentNamespace) DisconnectSockets(closeTransport bool) error {
 	return p.newOperator().DisconnectSockets(closeTransport)
 }
 
-// FetchSockets fetches matching RemoteSockets across all active dynamic child namespaces of this parent.
+// FetchSockets is not supported on parent namespaces (matching official socket.io/lib/parent-namespace.ts:101-108).
 func (p *ParentNamespace) FetchSockets(ctx context.Context) ([]*RemoteSocket, error) {
-	return p.newOperator().FetchSockets(ctx)
+	return nil, ErrParentFetchUnsupported
 }
 
 // AllSockets returns a sorted, deduplicated slice of all connected socket IDs across all active child namespaces.
@@ -320,20 +320,7 @@ func (op *ParentBroadcastOperator) DisconnectSockets(closeTransport bool) error 
 	return nil
 }
 
-// FetchSockets fetches matching RemoteSockets across all active child namespaces matching this operator.
+// FetchSockets is not supported on parent namespaces (matching official socket.io/lib/parent-namespace.ts:101-108).
 func (op *ParentBroadcastOperator) FetchSockets(ctx context.Context) ([]*RemoteSocket, error) {
-	children := op.parent.Children()
-	if len(children) == 0 {
-		return []*RemoteSocket{}, nil
-	}
-	var all []*RemoteSocket
-	var firstErr error
-	for _, ch := range children {
-		res, err := op.applyTo(ch).FetchSockets(ctx)
-		all = append(all, res...)
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return all, firstErr
+	return nil, ErrParentFetchUnsupported
 }

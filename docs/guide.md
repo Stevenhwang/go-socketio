@@ -130,8 +130,8 @@ When `Config.ConnectionStateRecovery.Enabled = true`:
 ### 4.2 Configuration Recommendations
 
 - **Single node**: Built-in `MemoryAdapter` works out of the box.
-- **Multi-node cluster**: Enable **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true` so a client disconnecting from Node 1 and reconnecting to Node 2 recovers its session and receives missed events emitted from any node or standalone `redisemitter` (standalone emitter broadcasts use deterministic offsets across cluster nodes and are deduplicated atomically in Redis).
-- **`Local().Emit()` isolation**: `Local().Emit()` and `sock.Local().Emit()` deliver only to the local node and never write to shared Redis `RecoveryStore`, preventing spurious replays on other nodes.
+- **Multi-node cluster**: Enable **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true` so a client disconnecting from Node 1 and reconnecting to Node 2 recovers its session and receives missed events emitted from any node or standalone `redisemitter` (standalone emitter broadcasts use unique deterministic offsets across cluster nodes and are deduplicated atomically in Redis).
+- **`Local().Emit()` delivery vs. recovery**: `Local().Emit()` and `sock.Local().Emit()` deliver only to sockets on the local node without broadcasting to remote peers, while recording their offset in the shared `RecoveryStore` (matching official `SessionAwareAdapter`) so reconnects to any node can recover cleanly.
 - **Capacity limits**: For high-throughput broadcasts, configure `MaxBufferedPackets` (default `10_000`) and `MaxDisconnectionDuration` (default `2m`) to bound memory and Redis usage.
 
 ---

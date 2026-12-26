@@ -442,13 +442,21 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 	// Match official index.ts:813-818 outside Server.mu: Server.Of(name) only matches
 	// regex-based parent namespaces (OfRegExp), never function-based OfMatch whose matcher
 	// may depend on a real client auth payload.
-	var matchedParent *ParentNamespace
+	var regexParents []*ParentNamespace
 	if norm != "/" {
-		for _, p := range parents {
-			if p.isRegExp && p.matchFn != nil && p.matchFn(norm, nil) {
-				matchedParent = p
-				break
+		s.mu.RLock()
+		for _, p := range s.parents {
+			if p.isRegExp {
+				regexParents = append(regexParents, p)
 			}
+		}
+		s.mu.RUnlock()
+	}
+	var matchedParent *ParentNamespace
+	for _, p := range regexParents {
+		if p.matchFn != nil && p.matchFn(norm, nil) {
+			matchedParent = p
+			break
 		}
 	}
 
@@ -501,29 +509,30 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 // OfRegExp registers a dynamic parent namespace matching any namespace name against re.
 // Optional onConn callbacks are registered immediately on the parent namespace.
 func (s *Server) OfRegExp(re *regexp.Regexp, onConn ...func(*Socket)) *ParentNamespace {
-	p := s.OfMatch(func(name string, _ json.RawMessage) bool {
+	return s.registerParent(func(name string, _ json.RawMessage) bool {
 		return re != nil && re.MatchString(name)
-	}, onConn...)
-	s.mu.Lock()
-	p.isRegExp = true
-	s.mu.Unlock()
-	return p
+	}, true, onConn...)
 }
 
 // OfMatch registers a dynamic parent namespace whose match function authorizes child namespace creation.
 // Optional onConn callbacks are registered immediately on the parent namespace.
 func (s *Server) OfMatch(fn NamespaceMatcher, onConn ...func(*Socket)) *ParentNamespace {
+	return s.registerParent(fn, false, onConn...)
+}
+
+func (s *Server) registerParent(fn NamespaceMatcher, isRegExp bool, onConn ...func(*Socket)) *ParentNamespace {
 	pn := &ParentNamespace{
 		server:   s,
 		matchFn:  fn,
+		isRegExp: isRegExp,
 		children: make(map[string]*Namespace),
+	}
+	for _, cb := range onConn {
+		pn.OnConnection(cb)
 	}
 	s.mu.Lock()
 	s.parents = append(s.parents, pn)
 	s.mu.Unlock()
-	for _, cb := range onConn {
-		pn.OnConnection(cb)
-	}
 	return pn
 }
 

@@ -441,6 +441,7 @@ func decodeYeastInt(s string) int64 {
 
 type fakeSessionStore struct {
 	MemoryAdapter
+	recorded int
 }
 
 func (f *fakeSessionStore) RestoreSession(pid, offset string) (*RestoredSession, bool) {
@@ -448,6 +449,7 @@ func (f *fakeSessionStore) RestoreSession(pid, offset string) (*RestoredSession,
 }
 
 func (f *fakeSessionStore) RecordPacket(offset string, pkt EncodedPacket, opts BroadcastOptions) error {
+	f.recorded++
 	return nil
 }
 
@@ -484,8 +486,13 @@ func TestBatch2P1RecoveryFixes(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			_ = ad.RecordPacket("off-"+string(rune('a'+i)), EncodedPacket{Header: `2["m"]`}, BroadcastOptions{})
 		}
+		// Match official SessionAwareAdapter: empty offset must always fail recovery!
 		if _, ok := ad.RestoreSession("p1", ""); ok {
-			t.Fatalf("expected RestoreSession(offset=\"\") to fail after MaxBufferedPackets overflow, got ok=true")
+			t.Fatalf("expected RestoreSession(offset=\"\") to fail (matching official SessionAwareAdapter)")
+		}
+		// And evicted offset "off-a" must also fail recovery!
+		if _, ok := ad.RestoreSession("p1", "off-a"); ok {
+			t.Fatalf("expected RestoreSession with evicted offset off-a to fail")
 		}
 	}
 
@@ -580,8 +587,10 @@ func TestBatch2P1RecoveryFixes(t *testing.T) {
 		}
 	}
 
-	// 3. ClusterAdapter with external SessionStore still enforces MaxBufferedPackets on Local().Emit().
+	// 3. ClusterAdapter with external SessionStore records Local().Emit() offsets into the shared
+	//    SessionStore (matching official in-memory-adapter.ts:461-498) without leaking into MemoryAdapter.packets!
 	{
+		fstore := &fakeSessionStore{}
 		srv := NewServer(Config{
 			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
 				Enabled:                  true,
@@ -590,7 +599,7 @@ func TestBatch2P1RecoveryFixes(t *testing.T) {
 			},
 			AdapterFactory: func(n *Namespace) Adapter {
 				ca := NewClusterAdapter(n, NewInMemoryClusterBus(), ClusterAdapterOptions{ServerID: "node-ext"})
-				ca.SetSessionStore(&fakeSessionStore{})
+				ca.SetSessionStore(fstore)
 				return ca
 			},
 		})
@@ -600,12 +609,12 @@ func TestBatch2P1RecoveryFixes(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			_ = ad.RecordPacket(srv.nextOffset(), EncodedPacket{Header: `2["local-ev"]`}, BroadcastOptions{Flags: BroadcastFlags{Local: true}})
 		}
-		ad.MemoryAdapter.recoveryMu.Lock()
+		fstore.MemoryAdapter.recoveryMu.Lock()
 		gotLen := len(ad.MemoryAdapter.packets)
 		gotMax := ad.MemoryAdapter.maxBufferedPackets
-		ad.MemoryAdapter.recoveryMu.Unlock()
-		if gotMax != 3 || gotLen != 3 {
-			t.Fatalf("MemoryAdapter under external SessionStore: maxBuf=%d len=%d, want (3, 3)", gotMax, gotLen)
+		fstore.MemoryAdapter.recoveryMu.Unlock()
+		if fstore.recorded != 10 || gotLen != 0 || gotMax != 3 {
+			t.Fatalf("Local().Emit() under external SessionStore: recorded=%d memLen=%d maxBuf=%d, want (10, 0, 3)", fstore.recorded, gotLen, gotMax)
 		}
 	}
 }
