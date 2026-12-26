@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,14 +421,18 @@ func TestRedisBusUnsubscribeRespectsContextDeadline(t *testing.T) {
 				t.Fatalf("Unsubscribe took %v, expected prompt return on ctx deadline", elapsed)
 			}
 
-			// Unblock callback and verify background goroutine exits cleanly.
+			// Unblock callback and verify background goroutine exits cleanly and reclaims slot.
 			close(releaseCallback)
-			time.Sleep(30 * time.Millisecond)
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) && bus.SlotCountForTest() != 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
 			if n := bus.SlotCountForTest(); n != 0 {
-				t.Fatalf("expected 0 slots after Unsubscribe, got %d", n)
+				t.Fatalf("expected 0 slots after Unsubscribe cleanup completed, got %d", n)
 			}
 
-			// Also verify an already-canceled ctx returns ctx.Err() immediately without hanging.
+			// Also verify an already-canceled ctx returns ctx.Err() immediately without hanging,
+			// and background cleanup still reclaims the slot cleanly.
 			if err := bus.Subscribe(ctx, "cancel-node", "/cancel-nsp", func(socketio.ClusterMessage) {}, func(socketio.ClusterResponse) {}); err != nil {
 				t.Fatalf("Subscribe(/cancel-nsp) failed: %v", err)
 			}
@@ -436,8 +441,174 @@ func TestRedisBusUnsubscribeRespectsContextDeadline(t *testing.T) {
 			if err := bus.Unsubscribe(alreadyCanceled, "cancel-node", "/cancel-nsp"); !errors.Is(err, context.Canceled) {
 				t.Fatalf("Unsubscribe(alreadyCanceled) err=%v, want context.Canceled", err)
 			}
+			deadline = time.Now().Add(time.Second)
+			for time.Now().Before(deadline) && bus.SlotCountForTest() != 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
 			if n := bus.SlotCountForTest(); n != 0 {
-				t.Fatalf("expected 0 slots after canceled Unsubscribe, got %d", n)
+				t.Fatalf("expected 0 slots after canceled Unsubscribe cleanup completed, got %d", n)
+			}
+		})
+	}
+}
+
+func TestRedisBusRejectsSameKeyResubscribeWhileClosingAndProtectsNewRespStream(t *testing.T) {
+	for _, mode := range []redisadapter.TransportMode{redisadapter.ModePubSub, redisadapter.ModeStreams} {
+		t.Run(string(mode), func(t *testing.T) {
+			flushTestRedis(t)
+			rdb := newRedisClient(t)
+			prefix := "test:closing:" + string(mode)
+			bus := redisadapter.NewBus(rdb, nil, redisadapter.Config{
+				Mode:          mode,
+				ChannelPrefix: prefix,
+				StreamName:    prefix,
+				XReadBlock:    200 * time.Millisecond,
+			})
+			defer bus.Close()
+			ctx := context.Background()
+
+			inOldCb := make(chan struct{}, 1)
+			releaseOldCb := make(chan struct{})
+
+			oldOnMsg := func(msg socketio.ClusterMessage) {
+				if mode == redisadapter.ModePubSub {
+					select {
+					case inOldCb <- struct{}{}:
+					default:
+					}
+					<-releaseOldCb
+				}
+			}
+			oldOnResp := func(resp socketio.ClusterResponse) {
+				if mode == redisadapter.ModeStreams {
+					select {
+					case inOldCb <- struct{}{}:
+					default:
+					}
+					<-releaseOldCb
+				}
+			}
+
+			if err := bus.Subscribe(ctx, "re-node", "/re", oldOnMsg, oldOnResp); err != nil {
+				t.Fatalf("Subscribe(old) failed: %v", err)
+			}
+
+			// Trigger old callback so old reader goroutine is actively blocked.
+			if mode == redisadapter.ModePubSub {
+				if _, err := bus.Publish(ctx, socketio.ClusterMessage{
+					Type: socketio.MsgBroadcast,
+					UID:  socketio.EmitterUID,
+					NSP:  "/re",
+				}); err != nil {
+					t.Fatalf("Publish failed: %v", err)
+				}
+			} else {
+				if err := bus.PublishResponse(ctx, "re-node", socketio.ClusterResponse{
+					Type:      socketio.MsgFetchSocketsResponse,
+					UID:       "peer",
+					TargetUID: "re-node",
+					NSP:       "/re",
+					RequestID: "req-old",
+				}); err != nil {
+					t.Fatalf("PublishResponse(old) failed: %v", err)
+				}
+			}
+			select {
+			case <-inOldCb:
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for old callback to block")
+			}
+
+			// 1. Unsubscribe times out while old callback is still blocked.
+			shortCtx, cancelShort := context.WithTimeout(ctx, 30*time.Millisecond)
+			defer cancelShort()
+			if err := bus.Unsubscribe(shortCtx, "re-node", "/re"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Unsubscribe(old, 30ms) err=%v, want context.DeadlineExceeded", err)
+			}
+			// Slot must remain tracked in closing state while old reader is still running.
+			if n := bus.SlotCountForTest(); n != 1 {
+				t.Fatalf("while old reader is closing, SlotCountForTest() = %d, want 1", n)
+			}
+
+			// 2. Same-key Subscribe while old reader is still blocked MUST be rejected immediately
+			//    (even with context.Background()) so no second overlapping reader can start.
+			var newCalled atomic.Int32
+			err := bus.Subscribe(context.Background(), "re-node", "/re",
+				func(socketio.ClusterMessage) { newCalled.Add(1) },
+				func(socketio.ClusterResponse) { newCalled.Add(1) },
+			)
+			if !errors.Is(err, redisadapter.ErrUnsubscribeInProgress) {
+				t.Fatalf("Subscribe(same key while closing) err=%v, want ErrUnsubscribeInProgress", err)
+			}
+
+			// 3. Second Unsubscribe while still blocked also respects deadline cleanly.
+			shortCtx2, cancelShort2 := context.WithTimeout(ctx, 25*time.Millisecond)
+			defer cancelShort2()
+			if err := bus.Unsubscribe(shortCtx2, "re-node", "/re"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("second Unsubscribe while closing err=%v, want context.DeadlineExceeded", err)
+			}
+
+			// 4. Unblock old callback and wait for old subscription cleanup to finish.
+			close(releaseOldCb)
+			waitCtx, cancelWait := context.WithTimeout(ctx, time.Second)
+			defer cancelWait()
+			if err := bus.Unsubscribe(waitCtx, "re-node", "/re"); err != nil {
+				t.Fatalf("Unsubscribe(wait after release) failed: %v", err)
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("after old sub exited, SlotCountForTest() = %d, want 0", n)
+			}
+
+			// 5. Now same-key Subscribe succeeds cleanly and receives fresh traffic without stream clobbering.
+			gotNewResp := make(chan string, 1)
+			if err := bus.Subscribe(ctx, "re-node", "/re",
+				func(socketio.ClusterMessage) {},
+				func(resp socketio.ClusterResponse) {
+					if resp.RequestID != "" {
+						select {
+						case gotNewResp <- resp.RequestID:
+						default:
+						}
+					}
+				},
+			); err != nil {
+				t.Fatalf("Subscribe(new after drain) failed: %v", err)
+			}
+			if newCalled.Load() != 0 {
+				t.Fatalf("rejected Subscribe callback was unexpectedly invoked %d times", newCalled.Load())
+			}
+
+			if mode == redisadapter.ModeStreams {
+				if err := bus.PublishResponse(ctx, "re-node", socketio.ClusterResponse{
+					Type:      socketio.MsgFetchSocketsResponse,
+					UID:       "peer",
+					TargetUID: "re-node",
+					NSP:       "/re",
+					RequestID: "req-new",
+				}); err != nil {
+					t.Fatalf("PublishResponse(new) failed: %v", err)
+				}
+				select {
+				case rid := <-gotNewResp:
+					if rid != "req-new" {
+						t.Fatalf("got RequestID=%q, want req-new", rid)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("timed out waiting for new subscription response")
+				}
+				// Verify the new subscription's response stream key is still intact in Redis.
+				respKey := socketio.RedisStreamResponseKey(prefix, "re-node", "/re")
+				if exists, err := rdb.Exists(ctx, respKey).Result(); err != nil || exists != 1 {
+					t.Fatalf("expected new response stream key %q to exist, exists=%d err=%v", respKey, exists, err)
+				}
+			}
+
+			// Cleanup new subscription.
+			if err := bus.Unsubscribe(ctx, "re-node", "/re"); err != nil {
+				t.Fatalf("Unsubscribe(new) failed: %v", err)
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("after final Unsubscribe, SlotCountForTest() = %d, want 0", n)
 			}
 		})
 	}

@@ -17,10 +17,11 @@ import (
 )
 
 var (
-	ErrNilRedisClient  = errors.New("redisadapter: redis client is nil")
-	ErrSubClientNeeded = errors.New("redisadapter: ModePubSub requires a dedicated subClient when pubClient is not *redis.Client")
-	ErrInvalidMode     = errors.New("redisadapter: invalid transport mode")
-	ErrBusClosed       = errors.New("redisadapter: bus is closed")
+	ErrNilRedisClient        = errors.New("redisadapter: redis client is nil")
+	ErrSubClientNeeded       = errors.New("redisadapter: ModePubSub requires a dedicated subClient when pubClient is not *redis.Client")
+	ErrInvalidMode           = errors.New("redisadapter: invalid transport mode")
+	ErrBusClosed             = errors.New("redisadapter: bus is closed")
+	ErrUnsubscribeInProgress = errors.New("redisadapter: previous subscription for this key is still closing")
 )
 
 type activeSubscription struct {
@@ -28,6 +29,7 @@ type activeSubscription struct {
 	cancel        context.CancelFunc
 	pubSub        *redis.PubSub
 	respStreamKey string
+	gen           uint64
 	wg            sync.WaitGroup
 }
 
@@ -42,9 +44,11 @@ func (s *activeSubscription) closePubSub() {
 }
 
 type subSlot struct {
-	mu   sync.Mutex
-	sub  *activeSubscription
-	refs int // active Subscribe/Unsubscribe calls holding this slot; guarded by Bus.mu
+	mu         sync.Mutex
+	sub        *activeSubscription
+	closing    chan struct{}       // non-nil while a previous sub is still stopping in background
+	closingSub *activeSubscription // draining subscription pointer so Close() can ensure cancellation
+	refs       int                 // active Subscribe/Unsubscribe calls holding this slot; guarded by Bus.mu
 }
 
 // Bus implements socketio.ClusterMessageBus and socketio.EmitterPublisher backed by Redis
@@ -61,10 +65,11 @@ type Bus struct {
 	offsetMu   sync.Mutex
 	yeast      socketio.Yeast
 
-	mu     sync.Mutex
-	subs   map[string]*activeSubscription // key: nsp + "\x00" + uid
-	slots  map[string]*subSlot            // per-key serialization for Subscribe/Unsubscribe
-	closed bool
+	mu      sync.Mutex
+	subs    map[string]*activeSubscription // key: nsp + "\x00" + uid
+	slots   map[string]*subSlot            // per-key serialization for Subscribe/Unsubscribe
+	subGens map[string]uint64              // key -> latest subscription generation for response stream cleanup isolation
+	closed  bool
 }
 
 // NewBus constructs a Redis-backed ClusterMessageBus.
@@ -82,6 +87,7 @@ func NewBus(pubClient, subClient redis.UniversalClient, cfg Config) *Bus {
 		lifeCancel: lifeCancel,
 		subs:       make(map[string]*activeSubscription),
 		slots:      make(map[string]*subSlot),
+		subGens:    make(map[string]uint64),
 	}
 	if cfg.Mode == ModePubSub && b.subClient == nil {
 		if rc, ok := pubClient.(*redis.Client); ok && rc != nil {
@@ -150,8 +156,26 @@ func (b *Bus) acquireExistingSlot(key string) *subSlot {
 func (b *Bus) releaseSlot(key string, slot *subSlot) {
 	b.mu.Lock()
 	slot.refs--
-	if slot.refs == 0 && slot.sub == nil && b.slots[key] == slot {
+	if slot.refs == 0 && slot.sub == nil && slot.closing == nil && b.slots[key] == slot {
 		delete(b.slots, key)
+	}
+	b.mu.Unlock()
+}
+
+func (b *Bus) shouldCleanupRespStream(key string, gen uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	curGen, exists := b.subGens[key]
+	return !exists || curGen <= gen
+}
+
+func (b *Bus) clearSubGenIfMatch(key string, gen uint64) {
+	b.mu.Lock()
+	if b.subGens[key] == gen && b.subs[key] == nil {
+		delete(b.subGens, key)
 	}
 	b.mu.Unlock()
 }
@@ -193,9 +217,21 @@ func (b *Bus) Subscribe(
 	if b.isClosed() {
 		return ErrBusClosed
 	}
+	if slot.closing != nil {
+		return ErrUnsubscribeInProgress
+	}
 	if slot.sub != nil {
 		return nil
 	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrBusClosed
+	}
+	b.subGens[key]++
+	gen := b.subGens[key]
+	b.mu.Unlock()
 
 	var sub *activeSubscription
 	var err error
@@ -206,8 +242,10 @@ func (b *Bus) Subscribe(
 		sub, err = b.subscribeStreams(ctx, uid, norm, onMessage, onResponse)
 	}
 	if err != nil {
+		b.clearSubGenIfMatch(key, gen)
 		return err
 	}
+	sub.gen = gen
 
 	b.mu.Lock()
 	if b.closed {
@@ -215,6 +253,7 @@ func (b *Bus) Subscribe(
 		sub.cancel()
 		sub.closePubSub()
 		sub.wg.Wait()
+		b.clearSubGenIfMatch(key, gen)
 		return ErrBusClosed
 	}
 	slot.sub = sub
@@ -476,42 +515,61 @@ func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
 
 	slot.mu.Lock()
 	sub := slot.sub
+	if sub == nil && slot.closing == nil {
+		slot.mu.Unlock()
+		b.releaseSlot(key, slot)
+		return nil
+	}
+	if sub == nil && slot.closing != nil {
+		ch := slot.closing
+		slot.mu.Unlock()
+		b.releaseSlot(key, slot)
+		select {
+		case <-ch:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	// Transition slot to closing state BEFORE releasing slot.mu and keep the slot reference
+	// owned by the cleanup goroutine so same-key Subscribe cannot overlap until sub fully exits.
 	slot.sub = nil
+	closingCh := make(chan struct{})
+	slot.closing = closingCh
+	slot.closingSub = sub
 	b.mu.Lock()
 	delete(b.subs, key)
 	b.mu.Unlock()
 	slot.mu.Unlock()
-	b.releaseSlot(key, slot)
 
-	if sub != nil {
-		sub.cancel()
-		sub.closePubSub()
-		done := make(chan struct{})
-		go func() {
-			sub.wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			if sub.respStreamKey != "" && b.pubClient != nil && ctx.Err() == nil {
-				delCtx, delCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-				_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
-				delCancel()
-			}
-			return nil
-		case <-ctx.Done():
-			if sub.respStreamKey != "" && b.pubClient != nil {
-				go func(respKey string) {
-					<-done
-					delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-					_ = b.pubClient.Del(delCtx, respKey).Err()
-					delCancel()
-				}(sub.respStreamKey)
-			}
-			return ctx.Err()
+	sub.cancel()
+	sub.closePubSub()
+
+	go func() {
+		defer b.releaseSlot(key, slot)
+		sub.wg.Wait()
+		if sub.respStreamKey != "" && b.pubClient != nil && b.shouldCleanupRespStream(key, sub.gen) {
+			delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
+			delCancel()
 		}
+		b.clearSubGenIfMatch(key, sub.gen)
+		slot.mu.Lock()
+		if slot.closing == closingCh {
+			slot.closing = nil
+			slot.closingSub = nil
+		}
+		slot.mu.Unlock()
+		close(closingCh)
+	}()
+
+	select {
+	case <-closingCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 // Close stops all active subscriptions and closes any internally cloned Redis connection.
@@ -531,21 +589,30 @@ func (b *Bus) Close() error {
 	}
 	b.subs = make(map[string]*activeSubscription)
 	b.slots = make(map[string]*subSlot)
+	b.subGens = make(map[string]uint64)
 	owned := b.ownedSub
 	b.ownedSub = nil
 	b.mu.Unlock()
 
-	all := make([]*activeSubscription, 0, len(slots))
+	var active []*activeSubscription
+	var closings []chan struct{}
 	for _, slot := range slots {
 		slot.mu.Lock()
 		if slot.sub != nil {
-			all = append(all, slot.sub)
+			active = append(active, slot.sub)
 			slot.sub = nil
+		}
+		if slot.closingSub != nil {
+			slot.closingSub.cancel()
+			slot.closingSub.closePubSub()
+		}
+		if slot.closing != nil {
+			closings = append(closings, slot.closing)
 		}
 		slot.mu.Unlock()
 	}
 
-	for _, sub := range all {
+	for _, sub := range active {
 		sub.cancel()
 		sub.closePubSub()
 		sub.wg.Wait()
@@ -554,6 +621,9 @@ func (b *Bus) Close() error {
 			_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
 			delCancel()
 		}
+	}
+	for _, ch := range closings {
+		<-ch
 	}
 	if owned != nil {
 		return owned.Close()
