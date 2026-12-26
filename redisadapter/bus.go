@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,12 +27,69 @@ var (
 )
 
 type activeSubscription struct {
+	uid           string
 	mu            sync.Mutex
 	cancel        context.CancelFunc
 	pubSub        *redis.PubSub
 	respStreamKey string
 	gen           uint64
 	wg            sync.WaitGroup
+
+	cbMu   sync.Mutex
+	cbGIDs []uint64
+}
+
+func (s *activeSubscription) invokeCallback(fn func()) {
+	gid := currentGoroutineID()
+	s.cbMu.Lock()
+	s.cbGIDs = append(s.cbGIDs, gid)
+	s.cbMu.Unlock()
+	defer func() {
+		s.cbMu.Lock()
+		for i, id := range s.cbGIDs {
+			if id == gid {
+				s.cbGIDs = append(s.cbGIDs[:i], s.cbGIDs[i+1:]...)
+				break
+			}
+		}
+		s.cbMu.Unlock()
+	}()
+	fn()
+}
+
+func (s *activeSubscription) isCurrentGoroutineInCallback() bool {
+	s.cbMu.Lock()
+	if len(s.cbGIDs) == 0 {
+		s.cbMu.Unlock()
+		return false
+	}
+	s.cbMu.Unlock()
+
+	cur := currentGoroutineID()
+	s.cbMu.Lock()
+	defer s.cbMu.Unlock()
+	for _, id := range s.cbGIDs {
+		if id == cur {
+			return true
+		}
+	}
+	return false
+}
+
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	s := string(buf[:n])
+	const prefix = "goroutine "
+	if !strings.HasPrefix(s, prefix) {
+		return 0
+	}
+	s = s[len(prefix):]
+	var id uint64
+	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		id = id*10 + uint64(s[i]-'0')
+	}
+	return id
 }
 
 func (s *activeSubscription) closePubSub() {
@@ -199,6 +258,9 @@ func (b *Bus) Subscribe(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	norm := socketio.NormalizeNamespace(nsp)
 	key := subKey(norm, uid)
@@ -214,6 +276,9 @@ func (b *Bus) Subscribe(
 		b.releaseSlot(key, slot)
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.isClosed() {
 		return ErrBusClosed
 	}
@@ -292,6 +357,7 @@ func (b *Bus) subscribePubSub(
 	}
 
 	sub := &activeSubscription{
+		uid:    uid,
 		cancel: subCancel,
 		pubSub: ps,
 	}
@@ -362,7 +428,7 @@ func (b *Bus) subscribePubSub(
 						continue
 					}
 					if onResponse != nil {
-						onResponse(resp)
+						sub.invokeCallback(func() { onResponse(resp) })
 					}
 				} else {
 					msg, err := socketio.DecodeClusterMessage(payload)
@@ -371,7 +437,7 @@ func (b *Bus) subscribePubSub(
 						continue
 					}
 					if onMessage != nil {
-						onMessage(msg)
+						sub.invokeCallback(func() { onMessage(msg) })
 					}
 				}
 			}
@@ -394,11 +460,16 @@ func (b *Bus) subscribeStreams(
 		respStreamKey = socketio.RedisStreamResponseKey(b.cfg.StreamName, uid, norm)
 	}
 
+	readerClient := b.subClient
+	if readerClient == nil {
+		readerClient = b.pubClient
+	}
+
 	// Pin the current tip of both broadcast and node-specific response streams synchronously
 	// so no messages or targeted responses published after Subscribe returns are ever missed,
 	// while skipping stale historical entries.
 	bcastCursor := "0-0"
-	entries, err := b.pubClient.XRevRangeN(ctx, streamKey, "+", "-", 1).Result()
+	entries, err := readerClient.XRevRangeN(ctx, streamKey, "+", "-", 1).Result()
 	if err == nil && len(entries) > 0 {
 		bcastCursor = entries[0].ID
 	} else if err != nil && !errors.Is(err, redis.Nil) {
@@ -407,7 +478,7 @@ func (b *Bus) subscribeStreams(
 
 	respCursor := "0-0"
 	if respStreamKey != "" {
-		rEntries, err := b.pubClient.XRevRangeN(ctx, respStreamKey, "+", "-", 1).Result()
+		rEntries, err := readerClient.XRevRangeN(ctx, respStreamKey, "+", "-", 1).Result()
 		if err == nil && len(rEntries) > 0 {
 			respCursor = rEntries[0].ID
 		} else if err != nil && !errors.Is(err, redis.Nil) {
@@ -417,13 +488,32 @@ func (b *Bus) subscribeStreams(
 
 	subCtx, subCancel := context.WithCancel(b.lifeCtx)
 	sub := &activeSubscription{
+		uid:           uid,
 		cancel:        subCancel,
 		respStreamKey: respStreamKey,
+	}
+
+	// On Redis Cluster, streamKey and respStreamKey may hash to different slots (CROSSSLOT).
+	// Read them independently with single-key XREAD calls when using *redis.ClusterClient.
+	_, isCluster := readerClient.(*redis.ClusterClient)
+	if respStreamKey != "" && isCluster {
+		sub.wg.Add(2)
+		go func() {
+			defer sub.wg.Done()
+			b.readSingleStreamLoop(subCtx, sub, readerClient, streamKey, false, bcastCursor, onMessage, onResponse)
+		}()
+		go func() {
+			defer sub.wg.Done()
+			b.readSingleStreamLoop(subCtx, sub, readerClient, respStreamKey, true, respCursor, onMessage, onResponse)
+		}()
+		return sub, nil
 	}
 
 	sub.wg.Add(1)
 	go func() {
 		defer sub.wg.Done()
+		curBcast := bcastCursor
+		curResp := respCursor
 		for {
 			select {
 			case <-subCtx.Done():
@@ -432,11 +522,11 @@ func (b *Bus) subscribeStreams(
 			}
 			var xreadStreams []string
 			if respStreamKey != "" {
-				xreadStreams = []string{streamKey, respStreamKey, bcastCursor, respCursor}
+				xreadStreams = []string{streamKey, respStreamKey, curBcast, curResp}
 			} else {
-				xreadStreams = []string{streamKey, bcastCursor}
+				xreadStreams = []string{streamKey, curBcast}
 			}
-			streams, err := b.pubClient.XRead(subCtx, &redis.XReadArgs{
+			streams, err := readerClient.XRead(subCtx, &redis.XReadArgs{
 				Streams: xreadStreams,
 				Block:   b.cfg.XReadBlock,
 				Count:   b.cfg.XReadCount,
@@ -448,6 +538,18 @@ func (b *Bus) subscribeStreams(
 				if errors.Is(err, redis.Nil) {
 					continue
 				}
+				if respStreamKey != "" && strings.Contains(err.Error(), "CROSSSLOT") {
+					slog.Default().Warn("redisadapter: combined XREAD hit CROSSSLOT; switching to separate stream readers",
+						"stream", streamKey, "respStream", respStreamKey, "err", err)
+					sub.wg.Add(1)
+					go func() {
+						defer sub.wg.Done()
+						b.readSingleStreamLoop(subCtx, sub, readerClient, respStreamKey, true, curResp, onMessage, onResponse)
+					}()
+					b.readSingleStreamLoop(subCtx, sub, readerClient, streamKey, false, curBcast, onMessage, onResponse)
+					return
+				}
+				slog.Default().Warn("redisadapter: XREAD error", "stream", streamKey, "err", err)
 				select {
 				case <-subCtx.Done():
 					return
@@ -459,44 +561,101 @@ func (b *Bus) subscribeStreams(
 				isRespStream := respStreamKey != "" && s.Stream == respStreamKey
 				for _, entry := range s.Messages {
 					if isRespStream {
-						respCursor = entry.ID
+						curResp = entry.ID
 					} else {
-						bcastCursor = entry.ID
+						curBcast = entry.ID
 					}
-					kind, _ := entry.Values["kind"].(string)
-					dataStr, _ := entry.Values["data"].(string)
-					if dataStr == "" {
-						continue
-					}
-					dataBytes := []byte(dataStr)
-					if isRespStream || kind == "resp" {
-						resp, err := socketio.DecodeClusterResponse(dataBytes)
-						if err != nil {
-							slog.Default().Debug("redisadapter: failed to decode stream cluster response", "stream", s.Stream, "err", err)
-							continue
-						}
-						if (resp.TargetUID == "" || resp.TargetUID == uid) && onResponse != nil {
-							onResponse(resp)
-						}
-					} else {
-						msg, err := socketio.DecodeClusterMessage(dataBytes)
-						if err != nil {
-							slog.Default().Debug("redisadapter: failed to decode stream cluster message", "stream", s.Stream, "err", err)
-							continue
-						}
-						if msg.Offset == "" {
-							msg.Offset = entry.ID
-						}
-						if onMessage != nil {
-							onMessage(msg)
-						}
-					}
+					b.dispatchStreamEntry(sub, uid, s.Stream, entry, isRespStream, onMessage, onResponse)
 				}
 			}
 		}
 	}()
 
 	return sub, nil
+}
+
+func (b *Bus) readSingleStreamLoop(
+	subCtx context.Context,
+	sub *activeSubscription,
+	readerClient redis.UniversalClient,
+	streamKey string,
+	isRespStream bool,
+	cursor string,
+	onMessage func(msg socketio.ClusterMessage),
+	onResponse func(resp socketio.ClusterResponse),
+) {
+	for {
+		select {
+		case <-subCtx.Done():
+			return
+		default:
+		}
+		streams, err := readerClient.XRead(subCtx, &redis.XReadArgs{
+			Streams: []string{streamKey, cursor},
+			Block:   b.cfg.XReadBlock,
+			Count:   b.cfg.XReadCount,
+		}).Result()
+		if err != nil {
+			if subCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			slog.Default().Warn("redisadapter: XREAD error", "stream", streamKey, "err", err)
+			select {
+			case <-subCtx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
+		for _, s := range streams {
+			for _, entry := range s.Messages {
+				cursor = entry.ID
+				b.dispatchStreamEntry(sub, sub.uid, s.Stream, entry, isRespStream, onMessage, onResponse)
+			}
+		}
+	}
+}
+
+func (b *Bus) dispatchStreamEntry(
+	sub *activeSubscription,
+	uid string,
+	streamName string,
+	entry redis.XMessage,
+	isRespStream bool,
+	onMessage func(msg socketio.ClusterMessage),
+	onResponse func(resp socketio.ClusterResponse),
+) {
+	kind, _ := entry.Values["kind"].(string)
+	dataStr, _ := entry.Values["data"].(string)
+	if dataStr == "" {
+		return
+	}
+	dataBytes := []byte(dataStr)
+	if isRespStream || kind == "resp" {
+		resp, err := socketio.DecodeClusterResponse(dataBytes)
+		if err != nil {
+			slog.Default().Debug("redisadapter: failed to decode stream cluster response", "stream", streamName, "err", err)
+			return
+		}
+		if (resp.TargetUID == "" || resp.TargetUID == uid) && onResponse != nil {
+			sub.invokeCallback(func() { onResponse(resp) })
+		}
+		return
+	}
+	msg, err := socketio.DecodeClusterMessage(dataBytes)
+	if err != nil {
+		slog.Default().Debug("redisadapter: failed to decode stream cluster message", "stream", streamName, "err", err)
+		return
+	}
+	if msg.Offset == "" {
+		msg.Offset = entry.ID
+	}
+	if onMessage != nil {
+		sub.invokeCallback(func() { onMessage(msg) })
+	}
 }
 
 // Unsubscribe stops listening for node uid on nsp and waits for the reader goroutine to exit,
@@ -545,6 +704,29 @@ func (b *Bus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
 
 	sub.cancel()
 	sub.closePubSub()
+
+	// If Unsubscribe is called synchronously from inside this subscription's own
+	// onMessage/onResponse callback, waiting on closingCh would self-deadlock on sub.wg.Wait().
+	if sub.isCurrentGoroutineInCallback() {
+		go func() {
+			defer close(closingCh)
+			sub.wg.Wait()
+			if sub.respStreamKey != "" && b.pubClient != nil && b.shouldCleanupRespStream(key, sub.gen) {
+				delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
+				delCancel()
+			}
+			b.clearSubGenIfMatch(key, sub.gen)
+			slot.mu.Lock()
+			if slot.closing == closingCh {
+				slot.closing = nil
+				slot.closingSub = nil
+			}
+			slot.mu.Unlock()
+			b.releaseSlot(key, slot)
+		}()
+		return nil
+	}
 
 	go func() {
 		defer close(closingCh)
@@ -596,15 +778,24 @@ func (b *Bus) Close() error {
 
 	var active []*activeSubscription
 	var closings []chan struct{}
+	var closingSubs []*activeSubscription
+	selfInCallback := false
 	for _, slot := range slots {
 		slot.mu.Lock()
 		if slot.sub != nil {
+			if slot.sub.isCurrentGoroutineInCallback() {
+				selfInCallback = true
+			}
 			active = append(active, slot.sub)
 			slot.sub = nil
 		}
 		if slot.closingSub != nil {
+			if slot.closingSub.isCurrentGoroutineInCallback() {
+				selfInCallback = true
+			}
 			slot.closingSub.cancel()
 			slot.closingSub.closePubSub()
+			closingSubs = append(closingSubs, slot.closingSub)
 		}
 		if slot.closing != nil {
 			closings = append(closings, slot.closing)
@@ -612,19 +803,35 @@ func (b *Bus) Close() error {
 		slot.mu.Unlock()
 	}
 
-	for _, sub := range active {
-		sub.cancel()
-		sub.closePubSub()
-		sub.wg.Wait()
-		if sub.respStreamKey != "" && b.pubClient != nil {
-			delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
-			delCancel()
+	drainAndDelete := func() {
+		for _, sub := range active {
+			sub.cancel()
+			sub.closePubSub()
+			sub.wg.Wait()
+			if sub.respStreamKey != "" && b.pubClient != nil {
+				delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = b.pubClient.Del(delCtx, sub.respStreamKey).Err()
+				delCancel()
+			}
+		}
+		for _, ch := range closings {
+			<-ch
+		}
+		for _, cs := range closingSubs {
+			if cs.respStreamKey != "" && b.pubClient != nil {
+				delCtx, delCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = b.pubClient.Del(delCtx, cs.respStreamKey).Err()
+				delCancel()
+			}
 		}
 	}
-	for _, ch := range closings {
-		<-ch
+
+	if selfInCallback {
+		go drainAndDelete()
+		return nil
 	}
+
+	drainAndDelete()
 	if owned != nil {
 		return owned.Close()
 	}

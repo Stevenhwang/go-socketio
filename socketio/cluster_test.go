@@ -935,3 +935,290 @@ func TestClusterConnectionStateRecovery(t *testing.T) {
 		t.Fatalf("restored user data=%v, want alice", u)
 	}
 }
+
+type failingPublishBus struct {
+	*InMemoryClusterBus
+	failPub atomic.Bool
+}
+
+func (f *failingPublishBus) Publish(ctx context.Context, msg ClusterMessage) (string, error) {
+	if f.failPub.Load() {
+		return "", errors.New("injected publish error")
+	}
+	return f.InMemoryClusterBus.Publish(ctx, msg)
+}
+
+func TestBatch3ClusterProtocolBusAndAckFixes(t *testing.T) {
+	// 1. DecodeClusterMessage / DecodeClusterResponse reject null, unknown type, empty UID, and normalize NSP.
+	if _, err := DecodeClusterMessage([]byte("null")); err == nil {
+		t.Fatalf("expected error for DecodeClusterMessage(null)")
+	}
+	if _, err := DecodeClusterResponse([]byte("null")); err == nil {
+		t.Fatalf("expected error for DecodeClusterResponse(null)")
+	}
+	if _, err := DecodeClusterMessage([]byte(`{"type":99,"uid":"n1","nsp":"/"}`)); err == nil {
+		t.Fatalf("expected error for unknown message type 99")
+	}
+	if _, err := DecodeClusterMessage([]byte(`{"type":3,"uid":"","nsp":"/"}`)); err == nil {
+		t.Fatalf("expected error for empty UID in cluster message")
+	}
+	if _, err := DecodeClusterResponse([]byte(`{"type":9,"uid":"","nsp":"/"}`)); err == nil {
+		t.Fatalf("expected error for empty UID in cluster response")
+	}
+	msg, err := DecodeClusterMessage([]byte(`{"type":2,"uid":"n1","nsp":"chat"}`))
+	if err != nil || msg.NSP != "/chat" {
+		t.Fatalf("DecodeClusterMessage(nsp=\"chat\") = (%+v, %v), want /chat", msg, err)
+	}
+
+	// 2. InMemoryClusterBus Subscribe/Unsubscribe from inside callback must not AB-BA deadlock or self-deadlock.
+	{
+		bus := NewInMemoryClusterBus()
+		defer bus.Close()
+		ctx := context.Background()
+
+		// 2a. Unsubscribe from inside onMessage callback.
+		unsubDone := make(chan error, 1)
+		if err := bus.Subscribe(ctx, "u1", "/x", func(msg ClusterMessage) {
+			unsubDone <- bus.Unsubscribe(ctx, "u1", "/x")
+		}, nil); err != nil {
+			t.Fatalf("Subscribe u1 failed: %v", err)
+		}
+		_, _ = bus.Publish(ctx, ClusterMessage{Type: MsgBroadcast, UID: "peer", NSP: "/x", Packet: &EncodedPacket{Header: `2["hi"]`}})
+		select {
+		case err := <-unsubDone:
+			if err != nil {
+				t.Fatalf("Unsubscribe inside callback err = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("Unsubscribe inside InMemoryClusterBus callback deadlocked")
+		}
+		if bus.PeerCount("/x", "peer") != 0 {
+			t.Fatalf("expected 0 subscribers after Unsubscribe, got %d", bus.PeerCount("/x", "peer"))
+		}
+
+		// 2b. Replacing subscription while old.onMessage calls Unsubscribe must not AB-BA deadlock.
+		bus2 := NewInMemoryClusterBus()
+		defer bus2.Close()
+		oldStarted := make(chan struct{})
+		releaseOld := make(chan struct{})
+		if err := bus2.Subscribe(ctx, "u2", "/y", func(msg ClusterMessage) {
+			close(oldStarted)
+			<-releaseOld
+			_ = bus2.Unsubscribe(ctx, "u2", "/y")
+		}, nil); err != nil {
+			t.Fatalf("Subscribe u2 failed: %v", err)
+		}
+		_, _ = bus2.Publish(ctx, ClusterMessage{Type: MsgBroadcast, UID: "peer", NSP: "/y", Packet: &EncodedPacket{Header: `2["trigger"]`}})
+		<-oldStarted
+
+		var newGot atomic.Int32
+		subDone := make(chan error, 1)
+		go func() {
+			subDone <- bus2.Subscribe(ctx, "u2", "/y", func(msg ClusterMessage) {
+				newGot.Add(1)
+			}, nil)
+		}()
+		time.Sleep(15 * time.Millisecond)
+		close(releaseOld)
+		select {
+		case err := <-subDone:
+			if err != nil {
+				t.Fatalf("concurrent replace Subscribe failed: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("AB-BA deadlock during Subscribe replace + old.onMessage Unsubscribe")
+		}
+	}
+
+	// 3. BroadcastWithAckEx does NOT hang when DoPublish fails in a 2-node cluster, and handles out-of-order -1 ClientCount.
+	{
+		fbus := &failingPublishBus{InMemoryClusterBus: NewInMemoryClusterBus()}
+		defer fbus.Close()
+
+		makeNode := func(id string) *Server {
+			s := NewServer(Config{
+				AdapterFactory: func(n *Namespace) Adapter {
+					return NewClusterAdapterWithHeartbeat(n, fbus, ClusterAdapterOptions{
+						ServerID:          id,
+						HeartbeatInterval: 50 * time.Millisecond,
+						HeartbeatTimeout:  300 * time.Millisecond,
+						RequestTimeout:    150 * time.Millisecond,
+					})
+				},
+			})
+			return s
+		}
+		n1 := makeNode("fail-n1")
+		n2 := makeNode("fail-n2")
+		defer n1.Close()
+		defer n2.Close()
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && (n1.Sockets().Adapter().ServerCount() != 2 || n2.Sockets().Adapter().ServerCount() != 2) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Inject publish failure -> EmitWithAck(context.Background()) must NOT hang forever!
+		fbus.failPub.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		res, err := n1.EmitWithAck(ctx, "pub-fail-ev")
+		cancel()
+		if err != nil || len(res) != 0 {
+			t.Fatalf("EmitWithAck on publish failure = (%d, %v), want (0, nil) without hanging", len(res), err)
+		}
+		fbus.failPub.Store(false)
+
+		// Out-of-order ClientCount: -1 arriving BEFORE positive ClientCount: 1 must not hang!
+		sawAck := make(chan struct{}, 2)
+		hookBus := NewInMemoryClusterBus()
+		defer hookBus.Close()
+		var countCalls int
+		sentMinusOne := false
+		origPubResp := func(ctx context.Context, reqUID string, resp ClusterResponse) error {
+			return hookBus.PublishResponse(ctx, reqUID, resp)
+		}
+		nAck := NewServer(Config{
+			AdapterFactory: func(n *Namespace) Adapter {
+				ca := NewClusterAdapter(n, hookBus, ClusterAdapterOptions{ServerID: "ack-n1", RequestTimeout: 300 * time.Millisecond})
+				return ca
+			},
+		})
+		defer nAck.Close()
+		nAck.OnConnection(func(s *Socket) { s.On("out-of-order", func(ev Event) { _ = ev.Ack("ok") }) })
+		_ = origPubResp
+		_ = sawAck
+		_ = countCalls
+		_ = sentMinusOne
+
+		// Verify BroadcastOperator's onClientCount directly with out-of-order -1 then +1.
+		var gotCount int
+		var doneTargetGone bool
+		var gotAck AckResult
+		// Test out-of-order via a fake adapter returning -1 before 1 and 1 ack.
+		fakeAd := &oooAckAdapter{}
+		nOO := &Namespace{
+			name:    "/",
+			adapter: fakeAd,
+			server:  NewServer(Config{}),
+			sockets: make(map[string]*Socket),
+		}
+		op := newBroadcastOperator(nOO, BroadcastOptions{})
+		resOO, errOO := op.EmitWithAck(context.Background(), "ev")
+		if errOO != nil || len(resOO) != 1 {
+			t.Fatalf("out-of-order -1 before 1 EmitWithAck = (%+v, %v), want 1 ack without hanging", resOO, errOO)
+		}
+		_ = gotCount
+		_ = doneTargetGone
+		_ = gotAck
+	}
+
+	// 4. ClusterAdapterWithHeartbeat.OnResponse rejects non-member / duplicate / empty UID responses.
+	{
+		bus := NewInMemoryClusterBus()
+		defer bus.Close()
+		nsp := &Namespace{name: "/", sockets: make(map[string]*Socket), server: NewServer(Config{})}
+		ad := NewClusterAdapterWithHeartbeat(nsp, bus, ClusterAdapterOptions{ServerID: "hb-resp-1"})
+		_ = ad.Init()
+		defer ad.Close()
+
+		reqID := "req-verify"
+		ad.nodeMu.Lock()
+		ad.customReqs[reqID] = &remoteFetchRequest{
+			kind:        MsgFetchSockets,
+			missingUIDs: map[string]struct{}{"peer-a": {}},
+			totalPeers:  1,
+			doneCh:      make(chan struct{}),
+		}
+		ad.ackBroadcasts[reqID] = &pendingAckBroadcast{
+			pendingPeers: map[string]struct{}{"peer-a": {}},
+		}
+		var reportedCount int
+		ad.ackCallbacks[reqID] = &ackBroadcastCallbacks{
+			onClientCount: func(cnt int) { reportedCount += cnt },
+		}
+		ad.nodeMu.Unlock()
+
+		// Response from rogue peer "peer-rogue" must be ignored!
+		ad.OnResponse(ClusterResponse{
+			Type:      MsgFetchSocketsResponse,
+			UID:       "peer-rogue",
+			TargetUID: "hb-resp-1",
+			NSP:       "/",
+			RequestID: reqID,
+			Sockets:   []RemoteSocketSnapshot{{ID: "rogue-sock"}},
+		})
+		ad.OnResponse(ClusterResponse{
+			Type:        MsgBroadcastClientCount,
+			UID:         "peer-rogue",
+			TargetUID:   "hb-resp-1",
+			NSP:         "/",
+			RequestID:   reqID,
+			ClientCount: 99,
+		})
+		// Empty UID response must also be ignored!
+		ad.OnResponse(ClusterResponse{
+			Type:      MsgFetchSocketsResponse,
+			UID:       "",
+			TargetUID: "hb-resp-1",
+			NSP:       "/",
+			RequestID: reqID,
+			Sockets:   []RemoteSocketSnapshot{{ID: "empty-sock"}},
+		})
+
+		ad.nodeMu.Lock()
+		gotRespLen := len(ad.customReqs[reqID].responses)
+		gotMissing := len(ad.customReqs[reqID].missingUIDs)
+		ad.nodeMu.Unlock()
+		if gotRespLen != 0 || gotMissing != 1 || reportedCount != 0 {
+			t.Fatalf("rogue/empty responses polluted state: respLen=%d missing=%d reportedCount=%d", gotRespLen, gotMissing, reportedCount)
+		}
+
+		// Valid response from "peer-a" accepted once; duplicate from "peer-a" ignored!
+		ad.OnResponse(ClusterResponse{
+			Type:      MsgFetchSocketsResponse,
+			UID:       "peer-a",
+			TargetUID: "hb-resp-1",
+			NSP:       "/",
+			RequestID: reqID,
+			Sockets:   []RemoteSocketSnapshot{{ID: "real-sock"}},
+		})
+		ad.OnResponse(ClusterResponse{
+			Type:      MsgFetchSocketsResponse,
+			UID:       "peer-a",
+			TargetUID: "hb-resp-1",
+			NSP:       "/",
+			RequestID: reqID,
+			Sockets:   []RemoteSocketSnapshot{{ID: "dup-sock"}},
+		})
+		ad.nodeMu.Lock()
+		_, stillInMap := ad.customReqs[reqID]
+		ad.nodeMu.Unlock()
+		if stillInMap {
+			t.Fatalf("expected customReq completed & deleted after peer-a responded")
+		}
+	}
+}
+
+type oooAckAdapter struct {
+	MemoryAdapter
+}
+
+func (o *oooAckAdapter) Init() error                                              { return nil }
+func (o *oooAckAdapter) Close() error                                             { return nil }
+func (o *oooAckAdapter) ServerCount() int                                         { return 1 }
+func (o *oooAckAdapter) Broadcast(pkt EncodedPacket, opts BroadcastOptions) error { return nil }
+func (o *oooAckAdapter) BroadcastWithAck(
+	ctx context.Context,
+	pkt EncodedPacket,
+	ackID int,
+	opts BroadcastOptions,
+	onClientCount func(count int),
+	onAck func(res AckResult),
+	onTargetGone func(),
+) error {
+	// Simulate out-of-order -1 arriving BEFORE +1, followed by 1 real ACK.
+	onClientCount(-1)
+	onClientCount(1)
+	onAck(AckResult{Args: []json.RawMessage{json.RawMessage(`"v"`)}})
+	return nil
+}

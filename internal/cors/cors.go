@@ -33,29 +33,33 @@ func Apply(w http.ResponseWriter, r *http.Request, cfg *Config) (isPreflight boo
 	allowed, allowAll := matchOrigin(origin, cfg)
 
 	h := w.Header()
-	if origin != "" && allowed {
+	if origin != "" {
 		switch {
-		case cfg.AllowCredentials:
+		case allowed && cfg.AllowCredentials:
 			h.Set("Access-Control-Allow-Origin", origin)
 			addVary(h, "Origin")
-		case cfg.AllowAnyOrigin || cfg.AllowOriginFunc != nil:
+		case allowed && (cfg.AllowAnyOrigin || cfg.AllowOriginFunc != nil):
 			h.Set("Access-Control-Allow-Origin", origin)
 			addVary(h, "Origin")
-		case allowAll:
+		case allowed && allowAll:
 			h.Set("Access-Control-Allow-Origin", "*")
-		default:
+		case allowed:
 			h.Set("Access-Control-Allow-Origin", origin)
 			addVary(h, "Origin")
+		default:
+			// Per Fetch/CORS & Express cors middleware, always emit Vary: Origin when
+			// Origin is present and not unconditionally "*" (including disallowed origins).
+			if !allowAll || cfg.AllowCredentials || cfg.AllowAnyOrigin || cfg.AllowOriginFunc != nil {
+				addVary(h, "Origin")
+			}
 		}
-
-		if cfg.AllowCredentials {
-			h.Set("Access-Control-Allow-Credentials", "true")
-		}
-		if cfg.AllowPrivateNetwork && strings.EqualFold(r.Header.Get("Access-Control-Request-Private-Network"), "true") {
-			h.Set("Access-Control-Allow-Private-Network", "true")
-		}
-		if len(cfg.ExposeHeaders) > 0 {
-			h.Set("Access-Control-Expose-Headers", strings.Join(cfg.ExposeHeaders, ", "))
+		if allowed {
+			if cfg.AllowCredentials {
+				h.Set("Access-Control-Allow-Credentials", "true")
+			}
+			if len(cfg.ExposeHeaders) > 0 {
+				h.Set("Access-Control-Expose-Headers", strings.Join(cfg.ExposeHeaders, ", "))
+			}
 		}
 	}
 
@@ -68,15 +72,26 @@ func Apply(w http.ResponseWriter, r *http.Request, cfg *Config) (isPreflight boo
 
 		if len(cfg.AllowHeaders) > 0 {
 			h.Set("Access-Control-Allow-Headers", strings.Join(cfg.AllowHeaders, ", "))
-		} else if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
-			h.Set("Access-Control-Allow-Headers", reqHeaders)
-			addVary(h, "Access-Control-Request-Headers")
 		} else {
-			h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
+				h.Set("Access-Control-Allow-Headers", reqHeaders)
+			} else {
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			}
+			addVary(h, "Access-Control-Request-Headers")
+		}
+
+		if allowed && cfg.AllowPrivateNetwork && strings.EqualFold(r.Header.Get("Access-Control-Request-Private-Network"), "true") {
+			h.Set("Access-Control-Allow-Private-Network", "true")
+			addVary(h, "Access-Control-Request-Private-Network")
 		}
 
 		if cfg.MaxAge > 0 {
-			h.Set("Access-Control-Max-Age", strconv.Itoa(int(cfg.MaxAge.Seconds())))
+			secs := int(cfg.MaxAge.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			h.Set("Access-Control-Max-Age", strconv.Itoa(secs))
 		}
 		return true
 	}
@@ -119,9 +134,16 @@ func matchOrigin(origin string, cfg *Config) (matched bool, allowAll bool) {
 }
 
 // IsOriginAllowed reports whether origin is permitted by cfg.
-// If cfg has no origin rules configured, any origin is allowed.
+// Syntactically invalid Origin header values are always rejected.
+// If cfg has no origin rules configured, any valid origin is allowed.
 func IsOriginAllowed(origin string, cfg *Config) bool {
-	if origin == "" || cfg == nil || (!cfg.AllowAnyOrigin && cfg.AllowOriginFunc == nil && len(cfg.AllowOrigins) == 0) {
+	if origin == "" {
+		return true
+	}
+	if hasInvalidOriginChars(origin) {
+		return false
+	}
+	if cfg == nil || (!cfg.AllowAnyOrigin && cfg.AllowOriginFunc == nil && len(cfg.AllowOrigins) == 0) {
 		return true
 	}
 	allowed, _ := matchOrigin(origin, cfg)

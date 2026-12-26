@@ -5,6 +5,7 @@ import (
 	"encoding"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -242,15 +243,27 @@ func extractBinaryReflect(rv reflect.Value, buffers *[][]byte, depth, maxDepth i
 		}
 		return out, nil
 	}
-	if rv.Kind() == reflect.Array && rv.Type().Elem().Kind() == reflect.Uint8 {
-		// Fixed-size byte arrays like [16]byte -> binary attachment.
-		cp := make([]byte, rv.Len())
-		for i := 0; i < rv.Len(); i++ {
-			cp[i] = byte(rv.Index(i).Uint())
+	if rv.Kind() == reflect.Array {
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			// Fixed-size byte arrays like [16]byte -> binary attachment.
+			cp := make([]byte, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				cp[i] = byte(rv.Index(i).Uint())
+			}
+			num := len(*buffers)
+			*buffers = append(*buffers, cp)
+			return binaryPlaceholder{Placeholder: true, Num: num}, nil
 		}
-		num := len(*buffers)
-		*buffers = append(*buffers, cp)
-		return binaryPlaceholder{Placeholder: true, Num: num}, nil
+		n := rv.Len()
+		out := make([]any, n)
+		for i := 0; i < n; i++ {
+			ev, err := extractBinaryReflect(rv.Index(i), buffers, depth+1, maxDepth)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = ev
+		}
+		return out, nil
 	}
 	if rv.Kind() == reflect.Struct {
 		visited := make(map[reflect.Type]bool)
@@ -430,10 +443,34 @@ func valueContainsBinary(rv reflect.Value, visited map[reflect.Type]bool, depth,
 }
 
 func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte, depth, maxDepth int) error {
+	return extractStructFieldsShadowed(rv, out, buffers, depth, maxDepth, nil)
+}
+
+func extractStructFieldsShadowed(rv reflect.Value, out map[string]any, buffers *[][]byte, depth, maxDepth int, shadowed map[string]struct{}) error {
 	if depth > maxDepth {
 		return ErrMaxDepthExceeded
 	}
 	t := rv.Type()
+
+	// Pre-collect direct (non-embedded) exported JSON field names at this struct level so
+	// outer fields shadow conflicting fields in anonymous embedded structs (matching encoding/json).
+	localNames := make(map[string]struct{}, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if sf.Anonymous && sf.Tag.Get("json") == "" {
+			continue
+		}
+		if sf.PkgPath != "" || sf.Tag.Get("json") == "-" {
+			continue
+		}
+		nameTag := splitComma(sf.Tag.Get("json"))[0]
+		name := nameTag
+		if name == "" {
+			name = sf.Name
+		}
+		localNames[name] = struct{}{}
+	}
+
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		tag := sf.Tag.Get("json")
@@ -468,7 +505,7 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 				ft = fval.Type()
 			}
 			if ft.Kind() == reflect.Struct {
-				if err := extractStructFields(fval, out, buffers, depth+1, maxDepth); err != nil {
+				if err := extractStructFieldsShadowed(fval, out, buffers, depth+1, maxDepth, localNames); err != nil {
 					return err
 				}
 				continue
@@ -483,10 +520,15 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 		if name == "" {
 			name = sf.Name
 		}
+		if shadowed != nil {
+			if _, isShadowed := shadowed[name]; isShadowed {
+				continue
+			}
+		}
 		if omitEmpty && isEmptyJSONValue(fv) {
 			continue
 		}
-		if stringOpt {
+		if stringOpt && supportsJSONStringOption(fv) {
 			if (fv.Kind() == reflect.Pointer || fv.Kind() == reflect.Interface) && fv.IsNil() {
 				out[name] = nil
 				continue
@@ -520,6 +562,32 @@ func extractStructFields(rv reflect.Value, out map[string]any, buffers *[][]byte
 		out[name] = ev
 	}
 	return nil
+}
+
+// supportsJSONStringOption matches Go's encoding/json rule: ",string" applies only to
+// strings, floats, integers, booleans, pointers to them, []byte, or custom marshalers.
+func supportsJSONStringOption(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	if isCustomJSONOrTextMarshaler(v) || isByteSliceValue(v) {
+		return true
+	}
+	for v.IsValid() && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.Bool,
+		reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	}
+	return false
 }
 
 func isEmptyJSONValue(v reflect.Value) bool {
@@ -623,13 +691,13 @@ func reconstructDecoded(v any, buffers [][]byte, depth, maxDepth int) (any, erro
 			var idx int
 			switch n := numVal.(type) {
 			case json.Number:
-				parsed, err := n.Int64()
-				if err != nil {
+				parsed, ok := parseExactNonNegInt(n)
+				if !ok {
 					return nil, ErrInvalidPacket
 				}
-				idx = int(parsed)
+				idx = parsed
 			case float64:
-				if n != float64(int(n)) {
+				if n != float64(int(n)) || int(n) < 0 {
 					return nil, ErrInvalidPacket
 				}
 				idx = int(n)
@@ -683,11 +751,33 @@ func unmarshalPreserveNumbers(raw []byte, dst *any) error {
 	return nil
 }
 
+// parseExactNonNegInt parses a json.Number (including forms like "1.0" accepted by
+// JavaScript's Number.isInteger) into an exact non-negative int.
+func parseExactNonNegInt(n json.Number) (int, bool) {
+	if iv, err := n.Int64(); err == nil {
+		if iv < 0 {
+			return 0, false
+		}
+		return int(iv), true
+	}
+	fv, err := n.Float64()
+	if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) || fv < 0 || fv != math.Trunc(fv) {
+		return 0, false
+	}
+	if fv > float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(fv), true
+}
+
 // BuildConnectErrorPayload marshals a ConnectError into Socket.IO v5 wire JSON.
 func BuildConnectErrorPayload(err error) (json.RawMessage, error) {
 	var ce *ConnectError
 	if errors.As(err, &ce) {
-		return json.Marshal(ce)
+		if ce != nil {
+			return json.Marshal(ce)
+		}
+		return json.Marshal(&ConnectError{Message: "connect error"})
 	}
 	var ceVal ConnectError
 	if errors.As(err, &ceVal) {

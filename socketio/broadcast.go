@@ -171,6 +171,7 @@ func (op *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args
 	expectedServerCount := -1
 	actualServerCount := 0
 	expectedClientCount := 0
+	pendingDecrements := 0
 	done := false
 	responses := make([]AckResult, 0)
 	doneCh := make(chan struct{})
@@ -190,11 +191,30 @@ func (op *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args
 		mu.Lock()
 		if !done {
 			if count < 0 {
+				dec := -count
 				if expectedClientCount > len(responses) {
-					expectedClientCount += count
+					avail := expectedClientCount - len(responses)
+					if dec > avail {
+						dec = avail
+					}
+					expectedClientCount -= dec
+					pendingDecrements += (-count) - dec
+				} else {
+					// Out-of-order -1 arriving before initial positive ClientCount from this server.
+					pendingDecrements += dec
 				}
 			} else {
-				expectedClientCount += count
+				netAdd := count
+				if pendingDecrements > 0 {
+					if pendingDecrements >= netAdd {
+						pendingDecrements -= netAdd
+						netAdd = 0
+					} else {
+						netAdd -= pendingDecrements
+						pendingDecrements = 0
+					}
+				}
+				expectedClientCount += netAdd
 				actualServerCount++
 			}
 			checkCompletenessLocked()

@@ -1,6 +1,7 @@
 package socketio
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -229,5 +230,36 @@ func TestNumericEventNameValidationAndJSNormalization(t *testing.T) {
 		if !ok || got != tc.want {
 			t.Fatalf("extractEventName(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
 		}
+	}
+}
+
+func TestBatch5P3ProtocolEdgeCases(t *testing.T) {
+	// 1. Trailing whitespace on empty-payload CONNECT / DISCONNECT accepted (matching socket.io-parser).
+	if pkt, err := DecodePacket("1 ", ParserConfig{}); err != nil || pkt.Type != PacketDisconnect || len(pkt.Data) != 0 {
+		t.Fatalf("DecodePacket(\"1 \") = (%+v, %v), want empty DISCONNECT", pkt, err)
+	}
+	if pkt, err := DecodePacket("0/admin,   ", ParserConfig{}); err != nil || pkt.Type != PacketConnect || pkt.Namespace != "/admin" || len(pkt.Data) != 0 {
+		t.Fatalf("DecodePacket(\"0/admin,   \") = (%+v, %v), want empty CONNECT /admin", pkt, err)
+	}
+	if _, err := DecodePacket("2   ", ParserConfig{}); err == nil {
+		t.Fatalf("DecodePacket(\"2   \") must fail")
+	}
+
+	// 2. Binary placeholder with float-form integer num: 1.0 accepted on decode & reconstruct.
+	encHdr := `51-["bin",{"_placeholder":true,"num":0.0}]`
+	pkt, err := DecodePacket(encHdr, ParserConfig{})
+	if err != nil || pkt.Type != PacketBinaryEvent {
+		t.Fatalf("DecodePacket(num: 0.0) = (%+v, %v), want valid PacketBinaryEvent", pkt, err)
+	}
+	args, err := ReconstructPacketArgs(pkt.Data, [][]byte{{7, 8}}, 10)
+	if err != nil || len(args) != 2 || !bytes.Equal(args[1].([]byte), []byte{7, 8}) {
+		t.Fatalf("ReconstructPacketArgs(num: 0.0) = (%#v, %v)", args, err)
+	}
+
+	// 3. BuildConnectErrorPayload handles typed-nil *ConnectError without emitting "null".
+	var nilCE *ConnectError
+	raw, err := BuildConnectErrorPayload(nilCE)
+	if err != nil || string(raw) == "null" || !bytes.Contains(raw, []byte(`"message"`)) {
+		t.Fatalf("BuildConnectErrorPayload(typed-nil) = (%q, %v), want JSON object with message", string(raw), err)
 	}
 }

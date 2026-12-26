@@ -1,6 +1,7 @@
 package socketio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -33,6 +34,7 @@ type client struct {
 	disconnectedNsps map[string]time.Time
 	connectedAny     bool
 	closed           bool
+	onCloseHook      func()
 
 	// Binary packet reconstruction state (accessed sequentially from Engine.IO OnMessage).
 	pendingBinaryPkt Packet
@@ -240,21 +242,36 @@ func (c *client) handleConnect(pkt Packet) {
 
 	hs := buildHandshake(c.conn, auth)
 
-	// Attempt Connection State Recovery if enabled and auth carries pid (with optional offset).
+	// Attempt Connection State Recovery if enabled and auth carries string pid (and optional string offset, rejecting null).
 	var sock *Socket
+	var claimedRecoveryPID string
 	if c.server.rc.recoveryEnabled && len(pkt.Data) > 0 {
-		var reconnectMeta struct {
-			PID    string `json:"pid"`
-			Offset string `json:"offset"`
-		}
-		if err := json.Unmarshal(pkt.Data, &reconnectMeta); err == nil && reconnectMeta.PID != "" {
-			restored, ok := nsp.tryRestoreSession(reconnectMeta.PID, reconnectMeta.Offset)
-			if ok {
-				sock = newRestoredSocket(nsp, c, hs, restored)
-				// Join restored rooms (including personal room) BEFORE middleware runs so
-				// middleware observes sock.Rooms() and sock.AllData() when SkipMiddlewares is false.
-				restoredRooms := ensurePersonalRoom(sock.ID(), sock.restoredRooms)
-				_ = nsp.getAdapter().AddAll(sock.ID(), restoredRooms...)
+		var rawAuth map[string]json.RawMessage
+		if err := json.Unmarshal(pkt.Data, &rawAuth); err == nil && rawAuth != nil {
+			var pidStr string
+			pidRaw, hasPID := rawAuth["pid"]
+			offRaw, hasOff := rawAuth["offset"]
+			pidValid := hasPID && len(bytes.TrimSpace(pidRaw)) > 0 && bytes.TrimSpace(pidRaw)[0] == '"' && json.Unmarshal(pidRaw, &pidStr) == nil && pidStr != ""
+			offValid := !hasOff || (len(bytes.TrimSpace(offRaw)) > 0 && bytes.TrimSpace(offRaw)[0] == '"' && json.Unmarshal(offRaw, new(string)) == nil)
+			if pidValid && offValid {
+				var offStr string
+				if hasOff {
+					_ = json.Unmarshal(offRaw, &offStr)
+				}
+				if nsp.claimRecoveryPID(pidStr) {
+					claimedRecoveryPID = pidStr
+					restored, ok := nsp.tryRestoreSession(pidStr, offStr)
+					if ok {
+						sock = newRestoredSocket(nsp, c, hs, restored)
+						// Join restored rooms (including personal room) BEFORE middleware runs so
+						// middleware observes sock.Rooms() and sock.AllData() when SkipMiddlewares is false.
+						restoredRooms := ensurePersonalRoom(sock.ID(), sock.restoredRooms)
+						_ = nsp.getAdapter().AddAll(sock.ID(), restoredRooms...)
+					} else {
+						nsp.releaseRecoveryPID(claimedRecoveryPID)
+						claimedRecoveryPID = ""
+					}
+				}
 			}
 		}
 	}
@@ -264,7 +281,7 @@ func (c *client) handleConnect(pkt Packet) {
 
 	mws := nsp.middlewaresSnapshot()
 	if len(mws) == 0 || (c.server.rc.recoverySkipMW && sock.recovered && c.conn.ReadyState() == engineio.StateOpen) {
-		c.finishConnect(nsp, sock, releasePending)
+		c.finishConnect(nsp, sock, releasePending, claimedRecoveryPID)
 		return
 	}
 
@@ -276,13 +293,16 @@ func (c *client) handleConnect(pkt Packet) {
 		cancelPending()
 		sock.cancel()
 		_ = nsp.getAdapter().DelAll(sock.ID())
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
 		releasePending()
 		return
 	}
 	c.pendingNsps[nspName] = &pendingConnect{socket: sock, cancel: cancelPending}
 	c.mu.Unlock()
 
-	go c.runMiddlewares(pendingCtx, nsp, sock, mws, cancelPending, releasePending)
+	go c.runMiddlewares(pendingCtx, nsp, sock, mws, cancelPending, releasePending, claimedRecoveryPID)
 }
 
 func (c *client) runMiddlewares(
@@ -292,6 +312,7 @@ func (c *client) runMiddlewares(
 	mws []MiddlewareFunc,
 	cancelPending context.CancelFunc,
 	releasePending func(),
+	claimedRecoveryPID string,
 ) {
 	defer func() {
 		sock.inMiddleware.Store(false)
@@ -301,6 +322,9 @@ func (c *client) runMiddlewares(
 	cleanupAbortedSocket := func() {
 		_ = nsp.getAdapter().DelAll(sock.ID())
 		sock.cancel()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
 	}
 
 	for _, mw := range mws {
@@ -346,7 +370,7 @@ func (c *client) runMiddlewares(
 		cleanupAbortedSocket()
 		return
 	}
-	c.finishConnect(nsp, sock, releasePending)
+	c.finishConnect(nsp, sock, releasePending, claimedRecoveryPID)
 }
 
 func (c *client) clearPending(nspName string) {
@@ -355,16 +379,16 @@ func (c *client) clearPending(nspName string) {
 	c.mu.Unlock()
 }
 
-func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func()) {
+func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func(), claimedRecoveryPID string) {
 	defer func() {
 		if releasePending != nil {
 			releasePending()
 		}
 	}()
 
-	// Atomically verify neither client, socket, nor server was closed before registering in
-	// client maps and namespace sockets, eliminating the zombie socket race against
-	// onEngineClose / disconnectAllWithReasonAndError / Server.Shutdown.
+	// Atomically verify open state, join personal/restored rooms BEFORE publishing into
+	// c.socketsByNsp so early pipelined events observe the personal room and Broadcast()
+	// excludes the sender (matching official socket.ts:508-511).
 	c.mu.Lock()
 	sock.mu.Lock()
 	if c.closed || sock.closed || !c.server.isOpen() {
@@ -373,40 +397,27 @@ func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func
 		c.mu.Unlock()
 		_ = nsp.getAdapter().DelAll(sock.ID())
 		sock.cancel()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
+		return
+	}
+	// Guard against overwriting an existing live socket sharing the same sid (e.g. duplicate recovery).
+	if sock.recovered && nsp.getSocket(sock.ID()) != nil {
+		sock.closed = true
+		sock.mu.Unlock()
+		c.mu.Unlock()
+		sock.cancel()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
 		return
 	}
 	sock.connected = true
 	sock.connectedAt = time.Now()
 	sock.recoverable = false
-	c.connectedAny = true
-	delete(c.disconnectedNsps, nsp.Name())
-	c.socketsByID[sock.ID()] = sock
-	c.socketsByNsp[nsp.Name()] = sock
-	nsp.addSocket(sock)
 	sock.mu.Unlock()
-	c.mu.Unlock()
 
-	c.stopConnectTimer()
-
-	abortIfClosed := func(delRooms bool) bool {
-		if sock.Connected() && !c.isClosed() && c.server.isOpen() {
-			return false
-		}
-		if delRooms {
-			_ = nsp.getAdapter().DelAll(sock.ID())
-		}
-		nsp.removeSocket(sock.ID())
-		c.removeSocket(sock.ID())
-		sock.markClosed()
-		return true
-	}
-
-	if abortIfClosed(false) {
-		return
-	}
-
-	// Join restored rooms (always including personal room sock.ID()) or default personal room.
-	// Use live sock.Rooms() for recovered sockets so any room left during middleware stays left.
 	if sock.recovered {
 		rooms := sock.Rooms()
 		if len(rooms) == 0 {
@@ -418,14 +429,28 @@ func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func
 	} else {
 		_ = nsp.getAdapter().AddAll(sock.ID(), sock.ID())
 	}
-	if abortIfClosed(true) {
+
+	sock.mu.Lock()
+	if c.closed || sock.closed || !c.server.isOpen() {
+		sock.closed = true
+		sock.mu.Unlock()
+		c.mu.Unlock()
+		_ = nsp.getAdapter().DelAll(sock.ID())
+		sock.cancel()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
 		return
 	}
+	c.connectedAny = true
+	delete(c.disconnectedNsps, nsp.Name())
+	c.socketsByID[sock.ID()] = sock
+	c.socketsByNsp[nsp.Name()] = sock
+	nsp.addSocket(sock)
+	sock.mu.Unlock()
+	c.mu.Unlock()
 
-	// Consume restored session pid once recovery succeeds (after middleware & room join).
-	if sock.recovered && sock.pid != "" {
-		nsp.tryConsumeSession(sock.pid)
-	}
+	c.stopConnectTimer()
 
 	// On state recovery, replay missed EVENT packets BEFORE sending the CONNECT ack
 	// (matches official Socket.IO v4.6+ wire protocol & socket.io-client receiveBuffer).
@@ -433,6 +458,9 @@ func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func
 		for _, mp := range sock.missedPackets {
 			_ = sock.sendEncoded(mp, BroadcastFlags{})
 		}
+		sock.mu.Lock()
+		sock.missedPackets = nil
+		sock.mu.Unlock()
 	}
 
 	// Write CONNECT ack packet FIRST before invoking OnConnection handlers,
@@ -453,11 +481,37 @@ func (c *client) finishConnect(nsp *Namespace, sock *Socket, releasePending func
 		Namespace: nsp.Name(),
 		Data:      ackPayloadBytes,
 	})
+	var sendErr error
 	if err == nil {
-		_ = c.conn.SendMessage(engineio.Message{Data: []byte(ackHeader), IsBinary: false})
+		sendErr = c.conn.SendMessage(engineio.Message{Data: []byte(ackHeader), IsBinary: false})
+	} else {
+		sendErr = err
 	}
-	if abortIfClosed(false) {
+	if sendErr != nil || c.conn.ReadyState() != engineio.StateOpen {
+		_ = nsp.getAdapter().DelAll(sock.ID())
+		nsp.removeSocket(sock.ID())
+		c.removeSocket(sock.ID())
+		sock.markClosed()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
 		return
+	}
+	closedNow := !sock.Connected() || c.isClosed() || !c.server.isOpen()
+	if closedNow {
+		_ = nsp.getAdapter().DelAll(sock.ID())
+		nsp.removeSocket(sock.ID())
+		c.removeSocket(sock.ID())
+		sock.markClosed()
+		if claimedRecoveryPID != "" {
+			nsp.releaseRecoveryPID(claimedRecoveryPID)
+		}
+		return
+	}
+
+	// Consume restored session pid once recovery succeeds (after CONNECT ack transmitted).
+	if sock.recovered && sock.pid != "" {
+		nsp.tryConsumeSession(sock.pid)
 	}
 
 	c.server.rc.logger.Debug("socketio: socket connected", "nsp", nsp.Name(), "id", sock.ID(), "engine_sid", c.conn.ID())
@@ -531,10 +585,18 @@ func (c *client) disconnectAllWithReasonAndError(reason DisconnectReason, closeE
 		pending = append(pending, p)
 	}
 	c.pendingNsps = make(map[string]*pendingConnect)
+	onClose := c.onCloseHook
 	c.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 
 	for _, p := range pending {
 		p.cancel()
+		if p.socket != nil {
+			_ = p.socket.nsp.getAdapter().DelAll(p.socket.ID())
+			p.socket.cancel()
+		}
 	}
 	if sendDisconnectPackets {
 		for _, sock := range socks {
@@ -595,7 +657,11 @@ func (c *client) onEngineClose(reason engineio.CloseReason, err error) {
 	c.socketsByID = make(map[string]*Socket)
 	c.socketsByNsp = make(map[string]*Socket)
 	c.pendingNsps = make(map[string]*pendingConnect)
+	onClose := c.onCloseHook
 	c.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 
 	for _, p := range pending {
 		p.cancel()

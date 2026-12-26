@@ -92,16 +92,22 @@ func main() {
 		})
 	})
 
+	errCh := make(chan error, 1)
 	go func() {
 		log.Println("chat example listening on http://localhost:3000/socket.io/")
-		if err := io.ListenAndServe(":3000"); err != nil {
-			log.Printf("server stopped: %v", err)
-		}
+		errCh <- io.ListenAndServe(":3000")
 	}()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("server failed: %v", err)
+		}
+		return
+	case <-sigCh:
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

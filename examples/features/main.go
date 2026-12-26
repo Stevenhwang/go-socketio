@@ -36,9 +36,8 @@ func main() {
 				AllowPrivateNetwork:  true,
 			},
 			Engine: engineio.Config{
-				InitialPacket: "welcome-from-engineio",
-				PingInterval:  25 * time.Second,
-				PingTimeout:   20 * time.Second,
+				PingInterval: 25 * time.Second,
+				PingTimeout:  20 * time.Second,
 			},
 			AdapterFactory: func(nsp *socketio.Namespace) socketio.Adapter {
 				return socketio.NewClusterAdapterWithHeartbeat(nsp, bus, socketio.ClusterAdapterOptions{

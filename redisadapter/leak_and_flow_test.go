@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/Stevenhwang/go-socketio/engineio"
 	"github.com/Stevenhwang/go-socketio/redisadapter"
@@ -611,5 +612,217 @@ func TestRedisBusRejectsSameKeyResubscribeWhileClosingAndProtectsNewRespStream(t
 				t.Fatalf("after final Unsubscribe, SlotCountForTest() = %d, want 0", n)
 			}
 		})
+	}
+}
+
+func TestRedisBusUnsubscribeAndCloseFromInsideCallbackNoSelfDeadlock(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: testRedisAddr})
+	defer rdb.Close()
+	ctx := context.Background()
+
+	for _, mode := range []redisadapter.TransportMode{redisadapter.ModePubSub, redisadapter.ModeStreams} {
+		t.Run(string(mode), func(t *testing.T) {
+			prefix := "self-unsub-" + string(mode)
+			_ = rdb.FlushDB(ctx).Err()
+			defer rdb.FlushDB(ctx).Err()
+
+			bus := redisadapter.NewBus(rdb, rdb, redisadapter.Config{
+				Mode:          mode,
+				ChannelPrefix: prefix,
+				StreamName:    prefix,
+				XReadBlock:    50 * time.Millisecond,
+			})
+			defer bus.Close()
+
+			// 1. Calling Unsubscribe synchronously from inside onMessage must return promptly without self-deadlock.
+			unsubDone := make(chan error, 1)
+			if err := bus.Subscribe(ctx, "u1", "/dyn", func(msg socketio.ClusterMessage) {
+				unsubCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer cancel()
+				unsubDone <- bus.Unsubscribe(unsubCtx, "u1", "/dyn")
+			}, nil); err != nil {
+				t.Fatalf("Subscribe failed: %v", err)
+			}
+			if _, err := bus.Publish(ctx, socketio.ClusterMessage{
+				Type: socketio.MsgBroadcast, UID: "peer", NSP: "/dyn", Packet: &socketio.EncodedPacket{Header: `2["ping"]`},
+			}); err != nil {
+				t.Fatalf("Publish failed: %v", err)
+			}
+			select {
+			case err := <-unsubDone:
+				if err != nil {
+					t.Fatalf("Unsubscribe inside callback failed/timed out: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("Unsubscribe inside callback deadlocked")
+			}
+
+			// Wait for background slot cleanup to reclaim slot.
+			deadline := time.Now().Add(time.Second)
+			for bus.SlotCountForTest() != 0 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := bus.SlotCountForTest(); n != 0 {
+				t.Fatalf("SlotCount after self-Unsubscribe = %d, want 0", n)
+			}
+
+			// 2. Calling Close synchronously from inside onMessage must return promptly without self-deadlock.
+			bus2 := redisadapter.NewBus(rdb, rdb, redisadapter.Config{
+				Mode:          mode,
+				ChannelPrefix: prefix + "-close",
+				StreamName:    prefix + "-close",
+				XReadBlock:    50 * time.Millisecond,
+			})
+			closeDone := make(chan error, 1)
+			if err := bus2.Subscribe(ctx, "u2", "/dyn2", func(msg socketio.ClusterMessage) {
+				closeDone <- bus2.Close()
+			}, nil); err != nil {
+				t.Fatalf("Subscribe 2 failed: %v", err)
+			}
+			if _, err := bus2.Publish(ctx, socketio.ClusterMessage{
+				Type: socketio.MsgBroadcast, UID: "peer", NSP: "/dyn2", Packet: &socketio.EncodedPacket{Header: `2["bye"]`},
+			}); err != nil {
+				t.Fatalf("Publish 2 failed: %v", err)
+			}
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close inside callback failed: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("Close inside callback deadlocked")
+			}
+		})
+	}
+}
+
+func TestRedisBusCanceledCtxSubscribeAndSubMillisecondXReadBlock(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: testRedisAddr})
+	defer rdb.Close()
+	ctx := context.Background()
+
+	bus := redisadapter.NewBus(rdb, rdb, redisadapter.Config{
+		Mode:       redisadapter.ModeStreams,
+		StreamName: "xread-clamp",
+		XReadBlock: 500 * time.Microsecond,
+	})
+	defer bus.Close()
+
+	if got := bus.XReadBlockForTest(); got != time.Millisecond {
+		t.Fatalf("XReadBlock(500µs) = %v, want 1ms", got)
+	}
+
+	if err := bus.Subscribe(ctx, "u1", "/", func(socketio.ClusterMessage) {}, nil); err != nil {
+		t.Fatalf("first Subscribe failed: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := bus.Subscribe(canceledCtx, "u1", "/", func(socketio.ClusterMessage) {}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("second Subscribe with canceled ctx = %v, want context.Canceled", err)
+	}
+}
+
+func TestRedisRecoveryStoreTypesEmptyPIDAndAtomicMaxBuf(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: testRedisAddr})
+	defer rdb.Close()
+	ctx := context.Background()
+	_ = rdb.FlushDB(ctx).Err()
+	defer rdb.FlushDB(ctx).Err()
+
+	srv := socketio.NewServer(socketio.Config{
+		ConnectionStateRecovery: &socketio.ConnectionStateRecoveryConfig{
+			Enabled:                  true,
+			MaxDisconnectionDuration: time.Minute,
+			MaxBufferedPackets:       3,
+		},
+	})
+	defer srv.Close()
+
+	store := redisadapter.NewRecoveryStore(rdb, srv.Sockets(), "sio:types")
+
+	// 1. Empty PID must be rejected without creating an unrestorable Redis key.
+	if err := store.PersistSession(socketio.PersistedSession{SID: "s1"}); err == nil {
+		t.Fatalf("expected error for empty PID in PersistSession, got nil")
+	}
+
+	// 2. Full Go type preservation including time.Time (nanosecond), int32, uint64, float32, Binary, nil []byte, nested map/slice.
+	now := time.Now().UTC().Truncate(time.Nanosecond)
+	origData := map[string]any{
+		"ts":     now,
+		"i32":    int32(42),
+		"u64":    uint64(99),
+		"f32":    float32(1.5),
+		"bin":    socketio.Binary{1, 2, 3},
+		"nilBin": []byte(nil),
+		"nested": map[string]any{"n": 7, "b": []byte{4, 5}, "ts": now},
+		"list":   []any{int32(3), "ok"},
+	}
+	if err := store.PersistSession(socketio.PersistedSession{
+		SID: "s1", PID: "pid-types", Rooms: []string{"r1"}, Data: origData, ConnectedAt: now, DisconnectedAt: now,
+	}); err != nil {
+		t.Fatalf("PersistSession failed: %v", err)
+	}
+	restored, ok := store.RestoreSession("pid-types", "")
+	if !ok || restored == nil {
+		t.Fatalf("RestoreSession failed")
+	}
+	if got, ok := restored.Data["ts"].(time.Time); !ok || !got.Equal(now) {
+		t.Fatalf("restored ts = (%T, %v), want (time.Time, %v)", restored.Data["ts"], restored.Data["ts"], now)
+	}
+	if got, ok := restored.Data["i32"].(int32); !ok || got != 42 {
+		t.Fatalf("restored i32 = (%T, %v), want int32(42)", restored.Data["i32"], restored.Data["i32"])
+	}
+	if got, ok := restored.Data["u64"].(uint64); !ok || got != 99 {
+		t.Fatalf("restored u64 = (%T, %v), want uint64(99)", restored.Data["u64"], restored.Data["u64"])
+	}
+	if got, ok := restored.Data["f32"].(float32); !ok || got != 1.5 {
+		t.Fatalf("restored f32 = (%T, %v), want float32(1.5)", restored.Data["f32"], restored.Data["f32"])
+	}
+	if got, ok := restored.Data["bin"].(socketio.Binary); !ok || !bytes.Equal(got, []byte{1, 2, 3}) {
+		t.Fatalf("restored bin = (%T, %#v), want socketio.Binary{1,2,3}", restored.Data["bin"], restored.Data["bin"])
+	}
+	if got, ok := restored.Data["nilBin"].([]byte); !ok || got != nil {
+		t.Fatalf("restored nilBin = (%T, %#v), want ([]byte)(nil)", restored.Data["nilBin"], restored.Data["nilBin"])
+	}
+	nested, ok := restored.Data["nested"].(map[string]any)
+	if !ok || nested["n"] != 7 || !bytes.Equal(nested["b"].([]byte), []byte{4, 5}) || !nested["ts"].(time.Time).Equal(now) {
+		t.Fatalf("restored nested = (%T, %#v)", restored.Data["nested"], restored.Data["nested"])
+	}
+
+	// 3. Concurrent RecordPacket with MaxBufferedPackets = 3 atomically keeps exactly 3 offsets & 3 packets in sync.
+	var wg sync.WaitGroup
+	for i := 1; i <= 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			off := fmt.Sprintf("off-%02d", idx)
+			_ = store.RecordPacket(off, socketio.EncodedPacket{Header: fmt.Sprintf(`2["ev",%d]`, idx)}, socketio.BroadcastOptions{})
+		}(i)
+	}
+	wg.Wait()
+
+	offsCard, err := rdb.ZCard(ctx, "sio:types:{/}:offs").Result()
+	if err != nil || offsCard != 3 {
+		t.Fatalf("offs ZCARD = (%d, %v), want 3", offsCard, err)
+	}
+	pktsCard, err := rdb.ZCard(ctx, "sio:types:{/}:pkts").Result()
+	if err != nil || pktsCard != 3 {
+		t.Fatalf("pkts ZCARD = (%d, %v), want 3", pktsCard, err)
+	}
+
+	// 4. Client reconnected with offset=="" after ConnectedAt when MaxBufferedPackets evicted offline packets -> must reject recovery!
+	time.Sleep(5 * time.Millisecond)
+	afterConnect := time.Now()
+	time.Sleep(15 * time.Millisecond)
+	for i := 1; i <= 6; i++ {
+		_ = store.RecordPacket(fmt.Sprintf("ov-%d", i), socketio.EncodedPacket{Header: `2["ov"]`}, socketio.BroadcastOptions{})
+	}
+	if err := store.PersistSession(socketio.PersistedSession{
+		SID: "s2", PID: "pid-ov", Rooms: []string{"s2"}, ConnectedAt: afterConnect, DisconnectedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("PersistSession(pid-ov) failed: %v", err)
+	}
+	if _, ok := store.RestoreSession("pid-ov", ""); ok {
+		t.Fatalf("expected Redis RecoveryStore RestoreSession(offset=\"\") to reject after post-connect MaxBufferedPackets eviction")
 	}
 }

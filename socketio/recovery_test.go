@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/Stevenhwang/go-socketio/engineio"
 )
 
@@ -435,4 +437,175 @@ func decodeYeastInt(s string) int64 {
 		v = v*64 + int64(idx)
 	}
 	return v
+}
+
+type fakeSessionStore struct {
+	MemoryAdapter
+}
+
+func (f *fakeSessionStore) RestoreSession(pid, offset string) (*RestoredSession, bool) {
+	return nil, false
+}
+
+func (f *fakeSessionStore) RecordPacket(offset string, pkt EncodedPacket, opts BroadcastOptions) error {
+	return nil
+}
+
+func (f *fakeSessionStore) PersistSession(session PersistedSession) error {
+	return nil
+}
+
+func (f *fakeSessionStore) DeleteSession(pid string) error {
+	return nil
+}
+
+func TestBatch2P1RecoveryFixes(t *testing.T) {
+	// 1. MemoryAdapter.RestoreSession with offset=="" rejects recovery when MaxBufferedPackets overflowed after ConnectedAt.
+	{
+		srv := NewServer(Config{
+			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
+				Enabled:                  true,
+				MaxDisconnectionDuration: time.Minute,
+				MaxBufferedPackets:       2,
+			},
+		})
+		defer srv.Close()
+
+		ad := NewMemoryAdapter(srv.Sockets())
+		_ = ad.Init()
+		defer ad.Close()
+
+		connectedAt := time.Now()
+		_ = ad.PersistSession(PersistedSession{
+			SID: "s1", PID: "p1", Rooms: []string{"s1"}, ConnectedAt: connectedAt, DisconnectedAt: time.Now(),
+		})
+		// Emit 4 packets -> overflows MaxBufferedPackets=2, evicting packets emitted after connectedAt.
+		time.Sleep(2 * time.Millisecond)
+		for i := 0; i < 4; i++ {
+			_ = ad.RecordPacket("off-"+string(rune('a'+i)), EncodedPacket{Header: `2["m"]`}, BroadcastOptions{})
+		}
+		if _, ok := ad.RestoreSession("p1", ""); ok {
+			t.Fatalf("expected RestoreSession(offset=\"\") to fail after MaxBufferedPackets overflow, got ok=true")
+		}
+	}
+
+	// 2. Concurrent duplicate reconnects with the same pid under async middleware must NOT create two live sockets sharing one sid.
+	{
+		skipMWFalse := false
+		srv, ts := newTestSocketIOServer(t, Config{
+			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
+				Enabled:                  true,
+				MaxDisconnectionDuration: 5 * time.Second,
+				SkipMiddlewares:          &skipMWFalse,
+			},
+		})
+		defer srv.Close()
+		defer ts.Close()
+
+		allowMW := make(chan struct{})
+		srv.Use(func(s *Socket) error {
+			if s.Handshake().Query.Get("slow") == "1" {
+				return nil
+			}
+			<-allowMW
+			return nil
+		})
+		connCh := make(chan *Socket, 4)
+		srv.OnConnection(func(s *Socket) { connCh <- s })
+
+		// First connection (unblock middleware immediately).
+		close(allowMW)
+		c1, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c1.conn.CloseNow()
+		c1.sendText("40")
+		_, ackRaw := c1.readNonPing()
+		var hsInit struct {
+			SID string `json:"sid"`
+			PID string `json:"pid"`
+		}
+		_ = json.Unmarshal([]byte(ackRaw[2:]), &hsInit)
+		s1 := <-connCh
+		_ = s1.Conn().DisconnectWithReason(engineio.CloseReasonTransportClose, true, nil)
+		time.Sleep(20 * time.Millisecond)
+
+		// Run two real WS clients concurrently sending the SAME pid into an async middleware:
+		// exactly one may recover the original sid; the other must receive a fresh distinct sid (no duplicate live sid!).
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		srv.Use(func(s *Socket) error {
+			if s.Handshake().Query.Get("slow") == "1" {
+				entered <- struct{}{}
+				<-release
+			}
+			return nil
+		})
+
+		var wg sync.WaitGroup
+		sids := make([]string, 2)
+		clients := make([]*testWSClient, 2)
+		for idx := 0; idx < 2; idx++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				ctx := context.Background()
+				u := "ws" + strings.TrimPrefix(ts.URL, "http") + "/socket.io/?EIO=4&transport=websocket&slow=1"
+				conn, _, err := websocket.Dial(ctx, u, nil)
+				if err != nil {
+					t.Errorf("dial %d failed: %v", i, err)
+					return
+				}
+				_, _, _ = conn.Read(ctx) // EIO open
+				cl := &testWSClient{t: t, conn: conn, ctx: ctx}
+				clients[i] = cl
+				clients[i].sendText(`40{"pid":"` + hsInit.PID + `"}`)
+			}(idx)
+		}
+		<-entered
+		<-entered
+		close(release)
+
+		// Wait for both CONNECT acks.
+		for i := 0; i < 2; i++ {
+			_, ack := clients[i].readNonPing()
+			var out struct {
+				SID string `json:"sid"`
+			}
+			_ = json.Unmarshal([]byte(ack[2:]), &out)
+			sids[i] = out.SID
+			defer clients[i].conn.CloseNow()
+		}
+		wg.Wait()
+		if sids[0] == "" || sids[1] == "" || sids[0] == sids[1] {
+			t.Fatalf("concurrent same-pid reconnects produced colliding sids: %q vs %q (orig=%q)", sids[0], sids[1], hsInit.SID)
+		}
+	}
+
+	// 3. ClusterAdapter with external SessionStore still enforces MaxBufferedPackets on Local().Emit().
+	{
+		srv := NewServer(Config{
+			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
+				Enabled:                  true,
+				MaxDisconnectionDuration: time.Minute,
+				MaxBufferedPackets:       3,
+			},
+			AdapterFactory: func(n *Namespace) Adapter {
+				ca := NewClusterAdapter(n, NewInMemoryClusterBus(), ClusterAdapterOptions{ServerID: "node-ext"})
+				ca.SetSessionStore(&fakeSessionStore{})
+				return ca
+			},
+		})
+		defer srv.Close()
+
+		ad := srv.Sockets().Adapter().(*ClusterAdapter)
+		for i := 0; i < 10; i++ {
+			_ = ad.RecordPacket(srv.nextOffset(), EncodedPacket{Header: `2["local-ev"]`}, BroadcastOptions{Flags: BroadcastFlags{Local: true}})
+		}
+		ad.MemoryAdapter.recoveryMu.Lock()
+		gotLen := len(ad.MemoryAdapter.packets)
+		gotMax := ad.MemoryAdapter.maxBufferedPackets
+		ad.MemoryAdapter.recoveryMu.Unlock()
+		if gotMax != 3 || gotLen != 3 {
+			t.Fatalf("MemoryAdapter under external SessionStore: maxBuf=%d len=%d, want (3, 3)", gotMax, gotLen)
+		}
+	}
 }

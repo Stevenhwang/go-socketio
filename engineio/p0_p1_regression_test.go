@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -500,5 +502,241 @@ func TestEngineIORepeatedQueryParamsLastValueWins(t *testing.T) {
 	mt, data, err = wsB64.Read(ctx)
 	if err != nil || mt != websocket.MessageText || string(data) != "bAQID" {
 		t.Fatalf("b64=&b64=1 echo = (%v, %q, %v), want text \"bAQID\"", mt, string(data), err)
+	}
+}
+
+func TestBatch4EngineIOP2Fixes(t *testing.T) {
+	// 1. Default HTTP long-polling compression actually compresses large compressible payloads (gzip.DefaultCompression, NOT NoCompression=0).
+	{
+		var srvSock atomic.Pointer[Socket]
+		srv := NewServer(Config{
+			PingInterval:         5 * time.Second,
+			PingTimeout:          2 * time.Second,
+			CompressionThreshold: 100,
+		})
+		srv.OnConnection(func(sock *Socket) {
+			srvSock.Store(sock)
+		})
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		// Initial polling GET
+		resp1, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling")
+		if err != nil {
+			t.Fatalf("polling handshake failed: %v", err)
+		}
+		b1, _ := io.ReadAll(resp1.Body)
+		resp1.Body.Close()
+		var open OpenPayload
+		if err := json.Unmarshal(b1[1:], &open); err != nil {
+			t.Fatalf("open decode failed: %v (%q)", err, string(b1))
+		}
+		big := strings.Repeat("compressible-payload-", 400)
+		_ = srvSock.Load().SendText(big)
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		tr := &http.Transport{DisableCompression: true}
+		resp2, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("compressed GET failed: %v", err)
+		}
+		compBody, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if resp2.Header.Get("Content-Encoding") != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", resp2.Header.Get("Content-Encoding"))
+		}
+		if len(compBody) >= len(big)/2 {
+			t.Fatalf("default gzip compression did not shrink payload: compressed=%d raw=%d", len(compBody), len(big))
+		}
+
+		// 2. Polling POST batch "4hello\x1e3" preserves order: OnMessage("hello") strictly before OnHeartbeat!
+		var orderMu sync.Mutex
+		var order []string
+		srvSock.Load().OnMessage(func(m Message) {
+			orderMu.Lock()
+			order = append(order, "msg:"+string(m.Data))
+			orderMu.Unlock()
+		})
+		srvSock.Load().OnHeartbeat(func() {
+			orderMu.Lock()
+			order = append(order, "hb")
+			orderMu.Unlock()
+		})
+		respPost, err := http.Post(ts.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID, "text/plain; charset=UTF-8", strings.NewReader("4hello\x1e3"))
+		if err != nil {
+			t.Fatalf("POST batch failed: %v", err)
+		}
+		respPost.Body.Close()
+		orderMu.Lock()
+		gotOrder := append([]string(nil), order...)
+		orderMu.Unlock()
+		if len(gotOrder) != 2 || gotOrder[0] != "msg:hello" || gotOrder[1] != "hb" {
+			t.Fatalf("POST batch order = %v, want [msg:hello hb]", gotOrder)
+		}
+
+		// 3. Shutdown rejects new WS handshake without HTTP 101 and reports SERVER_SHUTDOWN (not ID_GENERATION_ERROR) on polling.
+		_ = srv.Shutdown(context.Background())
+		respClosed, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling")
+		if err != nil {
+			t.Fatalf("GET after shutdown failed: %v", err)
+		}
+		bClosed, _ := io.ReadAll(respClosed.Body)
+		respClosed.Body.Close()
+		if respClosed.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(bClosed), "SERVER_SHUTDOWN") || strings.Contains(string(bClosed), "ID_GENERATION_ERROR") {
+			t.Fatalf("polling after shutdown = (%d, %q), want (503, SERVER_SHUTDOWN)", respClosed.StatusCode, string(bClosed))
+		}
+		wsConn, wsResp, wsErr := websocket.Dial(context.Background(), wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket", nil)
+		if wsConn != nil {
+			_ = wsConn.CloseNow()
+			t.Fatalf("expected WS handshake after shutdown to fail, but got 101")
+		}
+		if wsErr == nil || (wsResp != nil && wsResp.StatusCode == http.StatusSwitchingProtocols) {
+			t.Fatalf("unexpected WS handshake result after shutdown: err=%v resp=%v", wsErr, wsResp)
+		}
+	}
+
+	// 4. AllowRequest runs BEFORE EIO version check (matching official engine.io/lib/server.ts:368-377).
+	{
+		srv := NewServer(Config{
+			AllowRequest: func(r *http.Request) error { return errors.New("denied-first") },
+		})
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		defer srv.Close()
+
+		resp, err := http.Get(ts.URL + "/engine.io/?EIO=3&transport=polling")
+		if err != nil {
+			t.Fatalf("GET EIO=3 with AllowRequest failed: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var pe ProtocolError
+		if err := json.Unmarshal(b, &pe); err != nil || pe.Code != ErrCodeForbidden {
+			t.Fatalf("EIO=3 with denying AllowRequest = (%q), want code=4 (FORBIDDEN)", string(b))
+		}
+	}
+
+	// 5. Config.Path without leading "/" normalizes properly in NewServer (matching SetPath).
+	{
+		srv := NewServer(Config{Path: "custom-eio"})
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+		defer srv.Close()
+
+		resp, err := http.Get(ts.URL + "/custom-eio/?EIO=4&transport=polling")
+		if err != nil {
+			t.Fatalf("GET /custom-eio/ failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("NewServer(Config{Path:\"custom-eio\"}) GET status = %d, want 200", resp.StatusCode)
+		}
+	}
+}
+
+func TestWSTransportCloseFastWithoutDeadlockAndNonBlockingSend(t *testing.T) {
+	// 1. Silent peer that never reads or echoes close frame: server-initiated Close(false) must finish << 1s.
+	var serverSock atomic.Pointer[Socket]
+	srv := NewServer(Config{
+		PingInterval: 10 * time.Second,
+		PingTimeout:  5 * time.Second,
+	})
+	srv.OnConnection(func(sock *Socket) {
+		serverSock.Store(sock)
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Dial raw WS over hijacked TCP and never read or reply to close frames.
+	u, _ := url.Parse(ts.URL)
+	rawConn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatalf("raw dial failed: %v", err)
+	}
+	defer rawConn.Close()
+	// Perform WebSocket upgrade handshake manually without reading further.
+	_, _ = io.WriteString(rawConn, "GET /engine.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: "+u.Host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	// Wait for server socket registration.
+	deadline := time.Now().Add(2 * time.Second)
+	for serverSock.Load() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	sock := serverSock.Load()
+	if sock == nil {
+		t.Fatalf("server did not register WS socket")
+	}
+
+	// Flood >200 large packets to the non-reading peer, then Disconnect(true) must complete fast (not block 15s on writeCh!).
+	big := strings.Repeat("x", 4096)
+	for i := 0; i < 200; i++ {
+		_ = sock.SendText(big)
+	}
+	start := time.Now()
+	_ = sock.Disconnect(true)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Disconnect(true) on stalled WS took %v, want < 1s", elapsed)
+	}
+
+	// 2. Graceful Close(false) on silent peer must complete fast (~200ms, not 5s deadlock).
+	serverSock.Store(nil)
+	rawConn2, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatalf("raw dial 2 failed: %v", err)
+	}
+	defer rawConn2.Close()
+	_, _ = io.WriteString(rawConn2, "GET /engine.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: "+u.Host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	deadline = time.Now().Add(2 * time.Second)
+	for serverSock.Load() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	sock2 := serverSock.Load()
+	if sock2 == nil {
+		t.Fatalf("server did not register WS socket 2")
+	}
+	start = time.Now()
+	_ = sock2.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("graceful Close() on silent WS peer took %v, want < 1s", elapsed)
+	}
+	_ = srv.Close()
+}
+
+func TestEngineIOConcurrentShutdownAndHandshakesNoWaitGroupRace(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		srv := NewServer(Config{
+			PingInterval:   5 * time.Second,
+			PingTimeout:    2 * time.Second,
+			DestroyUpgrade: func() *bool { b := true; return &b }(),
+		})
+		ts := httptest.NewServer(srv)
+
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				if id%2 == 0 {
+					ws, _, err := websocket.Dial(context.Background(), wsURL(ts.URL)+"/engine.io/?EIO=4&transport=websocket", nil)
+					if err == nil {
+						_, _, _ = ws.Read(context.Background())
+						_ = ws.CloseNow()
+					}
+				} else {
+					resp, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling")
+					if err == nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+				}
+			}(i)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = srv.Shutdown(context.Background())
+		}()
+		wg.Wait()
+		ts.Close()
 	}
 }

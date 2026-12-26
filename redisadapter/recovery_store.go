@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"math"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -31,7 +33,18 @@ func (p redisRecoveryPacket) emittedTime() time.Time {
 
 type redisPersistedSession struct {
 	socketio.PersistedSession
-	DataTypes map[string]string `json:"dataTypes,omitempty"`
+	DataTypes map[string]string          `json:"dataTypes,omitempty"`
+	TypedData map[string]json.RawMessage `json:"typedData,omitempty"`
+}
+
+type taggedRecoveryVal struct {
+	T string          `json:"t"`
+	V json.RawMessage `json:"v,omitempty"`
+}
+
+type taggedMapEntry struct {
+	K string          `json:"k"`
+	V json.RawMessage `json:"v"`
 }
 
 type redisBroadcastOptionsWire struct {
@@ -39,9 +52,10 @@ type redisBroadcastOptionsWire struct {
 	Except []string `json:"except,omitempty"`
 }
 
-// Lua script atomically deduplicates by offset, increments seq, inserts into pkts/offsets, and refreshes TTLs.
-// KEYS[1]=offsKey, KEYS[2]=seqKey, KEYS[3]=pktsKey
-// ARGV[1]=offset, ARGV[2]=payload, ARGV[3]=keyTTLms
+// Lua script atomically deduplicates by offset, increments seq, inserts into pkts/offsets,
+// trims to maxBuf (when > 0) in lockstep, records eviction timestamp, and refreshes TTLs.
+// KEYS[1]=offsKey, KEYS[2]=seqKey, KEYS[3]=pktsKey, KEYS[4]=evictKey
+// ARGV[1]=offset, ARGV[2]=payload, ARGV[3]=keyTTLms, ARGV[4]=maxBuf, ARGV[5]=emittedAtMs
 var recordPacketLua = redis.NewScript(`
 if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
 	return 0
@@ -49,11 +63,28 @@ end
 local seq = redis.call('INCR', KEYS[2])
 redis.call('ZADD', KEYS[3], seq, ARGV[2])
 redis.call('ZADD', KEYS[1], seq, ARGV[1])
+local maxBuf = tonumber(ARGV[4])
+if maxBuf and maxBuf > 0 then
+	local card = redis.call('ZCARD', KEYS[1])
+	if card > maxBuf then
+		local excess = card - maxBuf
+		local expired = redis.call('ZRANGE', KEYS[1], 0, excess - 1, 'WITHSCORES')
+		if #expired >= 2 then
+			local maxScoreStr = expired[#expired]
+			redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', maxScoreStr)
+			redis.call('ZREMRANGEBYRANK', KEYS[1], 0, excess - 1)
+			redis.call('SET', KEYS[4], ARGV[5])
+		end
+	end
+end
 local ttl = tonumber(ARGV[3])
 if ttl and ttl > 0 then
 	redis.call('PEXPIRE', KEYS[1], ttl)
 	redis.call('PEXPIRE', KEYS[2], ttl)
 	redis.call('PEXPIRE', KEYS[3], ttl)
+	if redis.call('EXISTS', KEYS[4]) == 1 then
+		redis.call('PEXPIRE', KEYS[4], ttl)
+	end
 end
 return seq
 `)
@@ -124,45 +155,38 @@ func (r *RecoveryStore) seqKey() string {
 	return r.keyPrefix + ":" + r.hashTag + ":seq"
 }
 
+func (r *RecoveryStore) evictKey() string {
+	return r.keyPrefix + ":" + r.hashTag + ":evict"
+}
+
 // PersistSession stores a disconnected session in Redis with an atomic TTL matching MaxDisconnectionDuration.
 func (r *RecoveryStore) PersistSession(session socketio.PersistedSession) error {
 	if r.client == nil {
 		return ErrNilRedisClient
+	}
+	if session.PID == "" {
+		return errors.New("redisadapter: empty session pid")
 	}
 	if session.DisconnectedAt.IsZero() {
 		session.DisconnectedAt = time.Now()
 	}
 	maxDur := r.maxDuration()
 
-	// Preserve Go scalar/binary types across JSON round-trip and skip any non-JSON-serializable entries.
-	dataTypes := make(map[string]string, len(session.Data))
-	cleanData := make(map[string]any, len(session.Data))
-	for k, v := range session.Data {
-		switch tv := v.(type) {
-		case int:
-			dataTypes[k] = "int"
-			cleanData[k] = tv
-		case int64:
-			dataTypes[k] = "int64"
-			cleanData[k] = tv
-		case float64:
-			dataTypes[k] = "float64"
-			cleanData[k] = tv
-		case []byte:
-			dataTypes[k] = "bytes"
-			cleanData[k] = tv
-		case bool, string:
-			cleanData[k] = tv
-		default:
-			if _, err := json.Marshal(v); err == nil {
-				cleanData[k] = v
+	// Preserve Go scalar, time, binary, and nested collection types across JSON round-trip
+	// and skip any non-JSON-serializable entries.
+	var typedData map[string]json.RawMessage
+	if len(session.Data) > 0 {
+		typedData = make(map[string]json.RawMessage, len(session.Data))
+		for k, v := range session.Data {
+			if raw, ok := encodeRecoveryValue(v); ok {
+				typedData[k] = raw
 			}
 		}
 	}
-	session.Data = cleanData
+	session.Data = nil
 	wire := redisPersistedSession{
 		PersistedSession: session,
-		DataTypes:        dataTypes,
+		TypedData:        typedData,
 	}
 	payload, err := json.Marshal(wire)
 	if err != nil {
@@ -171,6 +195,229 @@ func (r *RecoveryStore) PersistSession(session socketio.PersistedSession) error 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return r.client.Set(ctx, r.sessionKey(session.PID), payload, maxDur).Err()
+}
+
+func encodeRecoveryValue(v any) (json.RawMessage, bool) {
+	marshalTagged := func(tag string, val any) (json.RawMessage, bool) {
+		var vb []byte
+		if val != nil {
+			var err error
+			vb, err = json.Marshal(val)
+			if err != nil {
+				return nil, false
+			}
+		}
+		raw, err := json.Marshal(taggedRecoveryVal{T: tag, V: vb})
+		if err != nil {
+			return nil, false
+		}
+		return raw, true
+	}
+
+	if v == nil {
+		return marshalTagged("nil", nil)
+	}
+	switch tv := v.(type) {
+	case bool:
+		return marshalTagged("bool", tv)
+	case string:
+		return marshalTagged("str", tv)
+	case int:
+		return marshalTagged("int", tv)
+	case int8:
+		return marshalTagged("int8", tv)
+	case int16:
+		return marshalTagged("int16", tv)
+	case int32:
+		return marshalTagged("int32", tv)
+	case int64:
+		return marshalTagged("int64", tv)
+	case uint:
+		return marshalTagged("uint", tv)
+	case uint8:
+		return marshalTagged("uint8", tv)
+	case uint16:
+		return marshalTagged("uint16", tv)
+	case uint32:
+		return marshalTagged("uint32", tv)
+	case uint64:
+		return marshalTagged("uint64", tv)
+	case float32:
+		if math.IsNaN(float64(tv)) || math.IsInf(float64(tv), 0) {
+			return nil, false
+		}
+		return marshalTagged("f32", tv)
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) {
+			return nil, false
+		}
+		return marshalTagged("f64", tv)
+	case []byte:
+		if tv == nil {
+			return marshalTagged("nilbytes", nil)
+		}
+		return marshalTagged("bytes", base64.StdEncoding.EncodeToString(tv))
+	case socketio.Binary:
+		if tv == nil {
+			return marshalTagged("nilbin", nil)
+		}
+		return marshalTagged("bin", base64.StdEncoding.EncodeToString(tv))
+	case time.Time:
+		return marshalTagged("time", tv.Format(time.RFC3339Nano))
+	case json.Number:
+		return marshalTagged("num", string(tv))
+	case map[string]any:
+		if tv == nil {
+			return marshalTagged("nilmap", nil)
+		}
+		entries := make([]taggedMapEntry, 0, len(tv))
+		for k, elem := range tv {
+			if raw, ok := encodeRecoveryValue(elem); ok {
+				entries = append(entries, taggedMapEntry{K: k, V: raw})
+			}
+		}
+		return marshalTagged("map", entries)
+	case []any:
+		if tv == nil {
+			return marshalTagged("nilslice", nil)
+		}
+		elems := make([]json.RawMessage, 0, len(tv))
+		for _, elem := range tv {
+			if raw, ok := encodeRecoveryValue(elem); ok {
+				elems = append(elems, raw)
+			}
+		}
+		return marshalTagged("slice", elems)
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, false
+		}
+		return marshalTagged("json", json.RawMessage(raw))
+	}
+}
+
+func decodeRecoveryValue(raw json.RawMessage) any {
+	var tv taggedRecoveryVal
+	if err := json.Unmarshal(raw, &tv); err != nil || tv.T == "" {
+		var plain any
+		if err := json.Unmarshal(raw, &plain); err == nil {
+			return plain
+		}
+		return nil
+	}
+	switch tv.T {
+	case "nil":
+		return nil
+	case "bool":
+		var v bool
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "str":
+		var v string
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "int":
+		var v int64
+		_ = json.Unmarshal(tv.V, &v)
+		return int(v)
+	case "int8":
+		var v int8
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "int16":
+		var v int16
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "int32":
+		var v int32
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "int64":
+		var v int64
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "uint":
+		var v uint64
+		_ = json.Unmarshal(tv.V, &v)
+		return uint(v)
+	case "uint8":
+		var v uint8
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "uint16":
+		var v uint16
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "uint32":
+		var v uint32
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "uint64":
+		var v uint64
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "f32":
+		var v float32
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "f64":
+		var v float64
+		_ = json.Unmarshal(tv.V, &v)
+		return v
+	case "bytes":
+		var s string
+		_ = json.Unmarshal(tv.V, &s)
+		b, _ := base64.StdEncoding.DecodeString(s)
+		return b
+	case "nilbytes":
+		return []byte(nil)
+	case "bin":
+		var s string
+		_ = json.Unmarshal(tv.V, &s)
+		b, _ := base64.StdEncoding.DecodeString(s)
+		return socketio.Binary(b)
+	case "nilbin":
+		return socketio.Binary(nil)
+	case "time":
+		var s string
+		_ = json.Unmarshal(tv.V, &s)
+		parsed, err := time.Parse(time.RFC3339Nano, s)
+		if err == nil {
+			return parsed
+		}
+		return s
+	case "num":
+		var s string
+		_ = json.Unmarshal(tv.V, &s)
+		return json.Number(s)
+	case "map":
+		var entries []taggedMapEntry
+		_ = json.Unmarshal(tv.V, &entries)
+		out := make(map[string]any, len(entries))
+		for _, e := range entries {
+			out[e.K] = decodeRecoveryValue(e.V)
+		}
+		return out
+	case "nilmap":
+		return map[string]any(nil)
+	case "slice":
+		var elems []json.RawMessage
+		_ = json.Unmarshal(tv.V, &elems)
+		out := make([]any, len(elems))
+		for i, e := range elems {
+			out[i] = decodeRecoveryValue(e)
+		}
+		return out
+	case "nilslice":
+		return []any(nil)
+	case "json":
+		var out any
+		_ = json.Unmarshal(tv.V, &out)
+		return out
+	default:
+		return nil
+	}
 }
 
 // RecordPacket stores an outgoing event packet in Redis sorted sets indexed by monotonic sequence.
@@ -207,36 +454,17 @@ func (r *RecoveryStore) RecordPacket(offset string, pkt socketio.EncodedPacket, 
 		keyTTL = time.Minute
 	}
 
-	// Atomically deduplicate by offset, increment seq, and insert into pkts/offsets (all share {hashTag}).
-	_, err = recordPacketLua.Run(ctx, r.client, []string{r.offsetsKey(), r.seqKey(), r.packetsKey()}, offset, string(payload), keyTTL.Milliseconds()).Int64()
+	// Atomically deduplicate by offset, increment seq, insert into pkts/offsets, and trim to maxBuf (all share {hashTag}).
+	maxBuf := r.maxBufferedPackets()
+	_, err = recordPacketLua.Run(ctx, r.client, []string{r.offsetsKey(), r.seqKey(), r.packetsKey(), r.evictKey()}, offset, string(payload), keyTTL.Milliseconds(), maxBuf, now.UnixMilli()).Int64()
 	if err != nil {
 		return err
 	}
 
-	if maxBuf := r.maxBufferedPackets(); maxBuf > 0 {
-		r.enforceMaxBuffer(ctx, maxBuf)
-	}
 	if r.pruneTick.Add(1)%32 == 0 {
 		r.pruneExpired(ctx, maxDur)
 	}
 	return nil
-}
-
-func (r *RecoveryStore) enforceMaxBuffer(ctx context.Context, maxBuf int) {
-	offCount, err := r.client.ZCard(ctx, r.offsetsKey()).Result()
-	if err != nil || offCount <= int64(maxBuf) {
-		return
-	}
-	excess := offCount - int64(maxBuf)
-	expiredOffs, err := r.client.ZRangeWithScores(ctx, r.offsetsKey(), 0, excess-1).Result()
-	if err != nil || len(expiredOffs) == 0 {
-		return
-	}
-	maxScore := expiredOffs[len(expiredOffs)-1].Score
-	pipe := r.client.Pipeline()
-	pipe.ZRemRangeByScore(ctx, r.packetsKey(), "-inf", strconv.FormatFloat(maxScore, 'f', -1, 64))
-	pipe.ZRemRangeByRank(ctx, r.offsetsKey(), 0, excess-1)
-	_, _ = pipe.Exec(ctx)
 }
 
 // DeleteSession removes a persisted recovery session key from Redis once recovery completes.
@@ -270,7 +498,13 @@ func (r *RecoveryStore) RestoreSession(pid string, offset string) (*socketio.Res
 		return nil, false
 	}
 	sess := wire.PersistedSession
-	if len(sess.Data) > 0 && len(wire.DataTypes) > 0 {
+	if len(wire.TypedData) > 0 {
+		restoredData := make(map[string]any, len(wire.TypedData))
+		for k, raw := range wire.TypedData {
+			restoredData[k] = decodeRecoveryValue(raw)
+		}
+		sess.Data = restoredData
+	} else if len(sess.Data) > 0 && len(wire.DataTypes) > 0 {
 		restoredData := make(map[string]any, len(sess.Data))
 		for k, v := range sess.Data {
 			switch wire.DataTypes[k] {
@@ -331,6 +565,15 @@ func (r *RecoveryStore) RestoreSession(pid string, offset string) (*socketio.Res
 			return nil, false
 		}
 	} else {
+		if evictStr, err := r.client.Get(ctx, r.evictKey()).Result(); err == nil {
+			if evictMs, convErr := strconv.ParseInt(evictStr, 10, 64); convErr == nil {
+				evictAt := time.UnixMilli(evictMs)
+				if sess.ConnectedAt.IsZero() || evictAt.After(sess.ConnectedAt) {
+					// Packets emitted after the client connected were evicted due to MaxBufferedPackets overflow.
+					return nil, false
+				}
+			}
+		}
 		rawPackets, err = r.client.ZRange(ctx, r.packetsKey(), 0, -1).Result()
 		if err != nil {
 			return nil, false

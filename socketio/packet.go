@@ -220,10 +220,17 @@ func DecodePacket(raw string, cfg ParserConfig) (Packet, error) {
 	var payloadBytes []byte
 	if i < len(raw) {
 		payloadBytes = bytes.TrimSpace([]byte(raw[i:]))
-		if len(payloadBytes) == 0 || !json.Valid(payloadBytes) {
+		if len(payloadBytes) == 0 {
+			// Trailing whitespace with no payload: official socket.io-parser's tryParse(" ")
+			// returns undefined, which is valid for CONNECT and DISCONNECT.
+			if pkt.Type != PacketConnect && pkt.Type != PacketDisconnect {
+				return Packet{}, ErrInvalidPayload
+			}
+		} else if !json.Valid(payloadBytes) {
 			return Packet{}, ErrInvalidPayload
+		} else {
+			pkt.Data = payloadBytes
 		}
-		pkt.Data = payloadBytes
 	}
 
 	if err := validatePacketPayload(pkt, cfg); err != nil {
@@ -357,8 +364,8 @@ func scanPlaceholders(v any, attachments, depth, maxDepth int, count *int) bool 
 			}
 			switch n := numVal.(type) {
 			case json.Number:
-				idx, err := n.Int64()
-				if err != nil || idx < 0 || int(idx) >= attachments {
+				idx, ok := parseExactNonNegInt(n)
+				if !ok || idx >= attachments {
 					return false
 				}
 			case float64:

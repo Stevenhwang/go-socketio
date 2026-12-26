@@ -188,11 +188,6 @@ func (r *RemoteSocket) WriteWithAck(ctx context.Context, args ...any) (AckResult
 func (r *RemoteSocket) EmitWithAck(ctx context.Context, event string, args ...any) (AckResult, error) {
 	if r.local != nil {
 		opts := r.localEmitOptions()
-		if opts.TimeoutSet || opts.Timeout > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-			defer cancel()
-		}
 		res, err := r.local.WithOptions(opts).EmitWithAck(ctx, event, args...)
 		if len(res) > 0 {
 			return res[0], err
@@ -282,6 +277,7 @@ type MemoryAdapter struct {
 	recoveryMu               sync.Mutex
 	sessions                 map[string]PersistedSession
 	packets                  []persistedPacket
+	evictedThrough           time.Time // latest emittedAt of packets evicted by maxBufferedPackets
 	maxDisconnectionDuration time.Duration
 	maxBufferedPackets       int
 	initialized              bool
@@ -386,10 +382,29 @@ func (m *MemoryAdapter) PersistSession(session PersistedSession) error {
 	return nil
 }
 
+func (m *MemoryAdapter) syncRecoveryLimitsLocked() {
+	if m.maxDisconnectionDuration == 0 && m.nsp != nil && m.nsp.server != nil && m.nsp.server.rc.recoveryEnabled {
+		m.maxDisconnectionDuration = m.nsp.server.rc.recoveryMaxDur
+		if m.maxBufferedPackets == 0 {
+			m.maxBufferedPackets = m.nsp.server.rc.recoveryMaxBuf
+		}
+	}
+}
+
 func (m *MemoryAdapter) RecordPacket(offset string, pkt EncodedPacket, opts BroadcastOptions) error {
+	if offset == "" {
+		return nil
+	}
 	m.recoveryMu.Lock()
 	defer m.recoveryMu.Unlock()
+	m.syncRecoveryLimitsLocked()
 	now := time.Now()
+	// Deduplicate by offset so identical offsets are never replayed twice.
+	for i := len(m.packets) - 1; i >= 0; i-- {
+		if m.packets[i].id == offset {
+			return nil
+		}
+	}
 	m.packets = append(m.packets, persistedPacket{
 		id:        offset,
 		pkt:       cloneEncodedPacket(pkt),
@@ -399,6 +414,9 @@ func (m *MemoryAdapter) RecordPacket(offset string, pkt EncodedPacket, opts Broa
 	// Enforce maxBufferedPackets cap when configured (> 0).
 	if m.maxBufferedPackets > 0 && len(m.packets) > m.maxBufferedPackets {
 		excess := len(m.packets) - m.maxBufferedPackets
+		if lastEvicted := m.packets[excess-1].emittedAt; lastEvicted.After(m.evictedThrough) {
+			m.evictedThrough = lastEvicted
+		}
 		m.packets = append([]persistedPacket(nil), m.packets[excess:]...)
 	}
 	// Opportunistically prune expired prefix when buffer grows.
@@ -409,7 +427,10 @@ func (m *MemoryAdapter) RecordPacket(offset string, pkt EncodedPacket, opts Broa
 			cut++
 		}
 		if cut > 0 {
-			m.packets = m.packets[cut:]
+			if lastCut := m.packets[cut-1].emittedAt; lastCut.After(m.evictedThrough) {
+				m.evictedThrough = lastCut
+			}
+			m.packets = append([]persistedPacket(nil), m.packets[cut:]...)
 		}
 	}
 	return nil
@@ -457,6 +478,10 @@ func (m *MemoryAdapter) RestoreSession(pid string, offset string) (*RestoredSess
 			return nil, false
 		}
 		startIdx = idx + 1
+	} else if !m.evictedThrough.IsZero() && (sess.ConnectedAt.IsZero() || m.evictedThrough.After(sess.ConnectedAt)) {
+		// Client reconnected without an offset, but packets emitted after it connected were evicted
+		// due to MaxBufferedPackets overflow -> reject recovery rather than silently dropping events.
+		return nil, false
 	}
 
 	missed := make([]EncodedPacket, 0)

@@ -3,6 +3,7 @@ package socketio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -183,6 +184,7 @@ type Socket struct {
 	cancel       context.CancelFunc
 	inMiddleware atomic.Bool
 
+	roomMu           sync.RWMutex // orders Join/Leave against disconnect DelAll so rooms never leak
 	mu               sync.RWMutex
 	connected        bool
 	disconnecting    bool
@@ -460,35 +462,81 @@ func (s *Socket) Once(event string, fn func(ev Event)) *Socket {
 
 func (s *Socket) registerReservedListener(event string, fn func(ev Event), once bool) *Socket {
 	called := &atomic.Bool{}
+	var wBound any
 	s.mu.Lock()
 	if s.reservedBindings == nil {
 		s.reservedBindings = make(map[string][]reservedBinding)
 	}
+	removeOnceBinding := func(bound any) {
+		s.mu.Lock()
+		switch event {
+		case "disconnect":
+			if bf, ok := bound.(func(DisconnectReason, error)); ok {
+				s.disconnectFn = removeFunc(s.disconnectFn, bf)
+			}
+		case "disconnecting":
+			if bf, ok := bound.(func(DisconnectReason, error)); ok {
+				s.disconnectingFn = removeFunc(s.disconnectingFn, bf)
+			}
+		case "error":
+			if bf, ok := bound.(func(error)); ok {
+				s.errorFns = removeFunc(s.errorFns, bf)
+			}
+		}
+		if bindings := s.reservedBindings[event]; len(bindings) > 0 {
+			kept := bindings[:0]
+			for _, rb := range bindings {
+				if !sameFuncPtr(rb.boundFn, bound) {
+					kept = append(kept, rb)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.reservedBindings, event)
+			} else {
+				s.reservedBindings[event] = kept
+			}
+		}
+		s.mu.Unlock()
+	}
 	switch event {
 	case "disconnect":
-		w := func(r DisconnectReason, _ error) {
+		var w func(DisconnectReason, error)
+		w = func(r DisconnectReason, _ error) {
 			if once && !called.CompareAndSwap(false, true) {
 				return
+			}
+			if once {
+				removeOnceBinding(w)
 			}
 			raw, _ := json.Marshal(r)
 			fn(Event{Name: "disconnect", Args: []json.RawMessage{raw}})
 		}
+		wBound = w
 		s.disconnectFn = append(s.disconnectFn, w)
 		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
 	case "disconnecting":
-		w := func(r DisconnectReason, _ error) {
+		var w func(DisconnectReason, error)
+		w = func(r DisconnectReason, _ error) {
 			if once && !called.CompareAndSwap(false, true) {
 				return
+			}
+			if once {
+				removeOnceBinding(w)
 			}
 			raw, _ := json.Marshal(r)
 			fn(Event{Name: "disconnecting", Args: []json.RawMessage{raw}})
 		}
+		wBound = w
 		s.disconnectingFn = append(s.disconnectingFn, w)
 		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
 	case "error":
-		w := func(err error) {
+		var w func(error)
+		w = func(err error) {
 			if once && !called.CompareAndSwap(false, true) {
 				return
+			}
+			if once {
+				removeOnceBinding(w)
 			}
 			msg := ""
 			if err != nil {
@@ -497,9 +545,11 @@ func (s *Socket) registerReservedListener(event string, fn func(ev Event), once 
 			raw, _ := json.Marshal(msg)
 			fn(Event{Name: "error", Args: []json.RawMessage{raw}})
 		}
+		wBound = w
 		s.errorFns = append(s.errorFns, w)
 		s.reservedBindings[event] = append(s.reservedBindings[event], reservedBinding{userFn: fn, boundFn: w})
 	}
+	_ = wBound
 	s.mu.Unlock()
 	return s
 }
@@ -615,21 +665,30 @@ func removeFunc[T any](slice []T, target T) []T {
 // Listeners returns a snapshot slice of callbacks registered for the given event name.
 func (s *Socket) Listeners(event string) []func(ev Event) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if bindings := s.reservedBindings[event]; len(bindings) > 0 {
+		out := make([]func(Event), len(bindings))
+		for i, b := range bindings {
+			out[i] = b.userFn
+		}
+		return out
+	}
 	list := s.listeners[event]
 	out := make([]func(Event), len(list))
 	for i, l := range list {
 		out[i] = l.fn
 	}
-	s.mu.RUnlock()
 	return out
 }
 
 // ListenerCount returns the number of callbacks currently registered for event.
 func (s *Socket) ListenerCount(event string) int {
 	s.mu.RLock()
-	n := len(s.listeners[event])
-	s.mu.RUnlock()
-	return n
+	defer s.mu.RUnlock()
+	if bindings := s.reservedBindings[event]; len(bindings) > 0 {
+		return len(bindings)
+	}
+	return len(s.listeners[event])
 }
 
 // OnAny registers a catch-all handler invoked for every incoming event on this socket.
@@ -900,8 +959,8 @@ func (s *Socket) emitWithOptions(opts EmitOptions, event string, args ...any) er
 		if !connected {
 			// Disconnected locally while recoverable: broadcast to cluster so if the client recovered
 			// on another node it receives the event (matching official socket.ts:261-267).
+			s.fireAnyOutgoing(event, args)
 			if !opts.Local {
-				s.fireAnyOutgoing(event, args)
 				return s.nsp.getAdapter().Broadcast(enc, BroadcastOptions{
 					Rooms:                 []string{s.id},
 					SessionOffset:         offset,
@@ -1008,6 +1067,9 @@ func (s *Socket) sendEncoded(pkt EncodedPacket, flags BroadcastFlags) error {
 
 // Join adds this socket to one or more rooms in its namespace.
 func (s *Socket) Join(rooms ...string) error {
+	s.roomMu.RLock()
+	defer s.roomMu.RUnlock()
+
 	s.mu.RLock()
 	disc := s.disconnecting
 	connected := s.connected
@@ -1020,6 +1082,9 @@ func (s *Socket) Join(rooms ...string) error {
 
 // Leave removes this socket from one or more rooms in its namespace.
 func (s *Socket) Leave(rooms ...string) error {
+	s.roomMu.RLock()
+	defer s.roomMu.RUnlock()
+
 	s.mu.Lock()
 	disc := s.disconnecting
 	connected := s.connected
@@ -1309,17 +1374,35 @@ func (s *Socket) dispatchEvent(ev Event) {
 			s.listeners[ev.Name] = remaining
 		}
 	}
+	var reservedErrFns []func(error)
+	if ev.Name == "error" && len(s.reservedBindings["error"]) > 0 {
+		reservedErrFns = make([]func(error), 0, len(s.reservedBindings["error"]))
+		for _, b := range s.reservedBindings["error"] {
+			if bf, ok := b.boundFn.(func(error)); ok {
+				reservedErrFns = append(reservedErrFns, bf)
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	for _, l := range matched {
 		l.fn(ev)
+	}
+	for _, fn := range reservedErrFns {
+		var msg string
+		if len(ev.Args) > 0 {
+			if err := ev.Decode(&msg); err != nil {
+				msg = string(ev.Args[0])
+			}
+		}
+		fn(errors.New(msg))
 	}
 }
 
 func (s *Socket) dispatchAck(ackID int, res AckResult) {
 	s.mu.Lock()
 	entry, ok := s.pendingAcks[ackID]
-	if ok && !entry.multi {
+	if ok {
 		delete(s.pendingAcks, ackID)
 	}
 	s.mu.Unlock()
@@ -1373,6 +1456,9 @@ func (s *Socket) closeWithReasonClaimed(reason DisconnectReason) {
 	s.cancel()
 	for _, entry := range acks {
 		if entry.onGone != nil {
+			if entry.multi && entry.triggered.Load() {
+				continue
+			}
 			entry.onGone()
 		}
 	}
@@ -1396,8 +1482,9 @@ func (s *Socket) closeWithReasonClaimed(reason DisconnectReason) {
 		}
 	}
 
-	// 4. Mark disconnected BEFORE DelAll so concurrent Join calls cannot leak rooms,
-	// then remove from all rooms and registries.
+	// 4. Mark disconnected and run DelAll under roomMu.Lock() so concurrent Join calls
+	// can neither observe connected=true after DelAll nor leak rooms into the adapter.
+	s.roomMu.Lock()
 	s.mu.Lock()
 	s.connected = false
 	s.disconnecting = false
@@ -1406,6 +1493,7 @@ func (s *Socket) closeWithReasonClaimed(reason DisconnectReason) {
 	s.mu.Unlock()
 
 	_ = s.nsp.getAdapter().DelAll(s.id)
+	s.roomMu.Unlock()
 	s.nsp.removeSocket(s.id)
 	s.client.removeSocket(s.id)
 

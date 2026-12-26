@@ -1,6 +1,7 @@
 package engineio
 
 import (
+	"compress/gzip"
 	"context"
 	"log/slog"
 	"math"
@@ -179,6 +180,8 @@ func resolveConfig(in Config) resolvedConfig {
 	trimmed := strings.TrimRight(cfg.Path, "/")
 	if trimmed == "" {
 		trimmed = "/"
+	} else if trimmed[0] != '/' {
+		trimmed = "/" + trimmed
 	}
 	var normalized string
 	if addSlash {
@@ -256,14 +259,16 @@ func resolveConfig(in Config) resolvedConfig {
 	// HTTP compression resolution
 	httpCompEnabled := !cfg.DisableHTTPCompression
 	httpCompThreshold := DefaultCompressionThreshold
-	httpCompLevel := 0
+	httpCompLevel := gzip.DefaultCompression
 	if cfg.HTTPCompression != nil {
 		httpCompEnabled = !cfg.DisableHTTPCompression
 		httpCompThreshold = cfg.HTTPCompression.Threshold
 		if httpCompThreshold < 0 {
 			httpCompEnabled = false
 		}
-		httpCompLevel = cfg.HTTPCompression.Level
+		if cfg.HTTPCompression.Level > 0 {
+			httpCompLevel = cfg.HTTPCompression.Level
+		}
 	} else if cfg.CompressionThreshold < 0 {
 		httpCompEnabled = false
 	} else if cfg.CompressionThreshold > 0 {

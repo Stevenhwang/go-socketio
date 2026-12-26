@@ -2,6 +2,7 @@ package socketio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -21,7 +22,7 @@ type ClusterAdapterOptions struct {
 }
 
 func (o ClusterAdapterOptions) withDefaults() ClusterAdapterOptions {
-	if o.ServerID == "" {
+	if o.ServerID == "" || o.ServerID == EmitterUID {
 		o.ServerID = idgen.NewID()
 	}
 	if o.HeartbeatInterval <= 0 {
@@ -175,6 +176,13 @@ func (c *ClusterAdapter) nspName() string {
 	return ""
 }
 
+func (c *ClusterAdapter) isInitialized() bool {
+	c.initMu.Lock()
+	init := c.initialized
+	c.initMu.Unlock()
+	return init
+}
+
 func (c *ClusterAdapter) isClosed() bool {
 	c.initMu.Lock()
 	closed := c.closed
@@ -199,7 +207,7 @@ func (c *ClusterAdapter) Init() error {
 		c.initMu.Unlock()
 		return ErrSocketClosed
 	}
-	if c.initialized {
+	if c.initialized || c.ctx != nil {
 		c.initMu.Unlock()
 		return nil
 	}
@@ -211,9 +219,11 @@ func (c *ClusterAdapter) Init() error {
 	nspName := c.nspName()
 	c.initMu.Unlock()
 
-	// Only initialize in-memory recovery cleanup loop if no external SessionStore is configured.
+	// Always initialize MemoryAdapter when Connection State Recovery is enabled so
+	// node-local Local().Emit() buffers enforce MaxBufferedPackets, TTL, and periodic cleanup
+	// even when a shared external SessionStore (e.g. Redis) is configured.
 	initMem := false
-	if c.getSessionStore() == nil {
+	if c.getSessionStore() == nil || c.isRecoveryEnabled() {
 		initMem = true
 		if err := c.MemoryAdapter.Init(); err != nil {
 			cancel()
@@ -437,6 +447,7 @@ func (c *ClusterAdapter) broadcastRemoteOnly(pkt EncodedPacket, opts BroadcastOp
 // Broadcast sends a packet to matching sockets across all cluster nodes (unless Local is set)
 // as well as locally. If publishing to the bus fails, local delivery still proceeds.
 func (c *ClusterAdapter) Broadcast(pkt EncodedPacket, opts BroadcastOptions) error {
+	recoveryActive := c.isRecoveryEnabled() && !opts.Flags.Volatile
 	if !opts.Flags.Local && c.bus != nil {
 		pktCopy := cloneEncodedPacket(pkt)
 		wireOpts := ToWireBroadcastOptions(opts)
@@ -459,11 +470,20 @@ func (c *ClusterAdapter) Broadcast(pkt EncodedPacket, opts BroadcastOptions) err
 				nsp.server.rc.logger.Debug("socketio: cluster broadcast publish failed", "uid", c.uid, "err", err)
 			}
 		} else if offset == "" && pubOffset != "" {
-			// Transport returned an offset (e.g. Redis Stream ID) not already encoded in header.
-			if c.isRecoveryEnabled() && !opts.Flags.Volatile {
-				opts.SessionOffset = pubOffset
-				opts.SessionOffsetAppended = false
-			}
+			opts.SessionOffset = pubOffset
+		}
+	}
+
+	if recoveryActive && opts.SessionOffset == "" {
+		opts.SessionOffset = c.nextOffset()
+	}
+	if recoveryActive && opts.SessionOffset != "" && !opts.SessionOffsetAppended {
+		if appendedPkt, err := AppendOffsetToEncodedEvent(pkt, opts.SessionOffset, c.parserConfig()); err == nil && appendedPkt.Header != pkt.Header {
+			pkt = appendedPkt
+			opts.SessionOffsetAppended = true
+		}
+		if !opts.Flags.Local || opts.SessionOffsetAppended {
+			_ = c.RecordPacket(opts.SessionOffset, pkt, opts)
 		}
 	}
 
@@ -540,12 +560,76 @@ func (c *ClusterAdapter) BroadcastWithAckEx(
 
 	ar := &pendingAckBroadcast{
 		pendingPeers: make(map[string]struct{}),
-		onDone:       cancelAck,
+		onTargetsGone: func(count int) {
+			if onTargetGone != nil {
+				for i := 0; i < count; i++ {
+					onTargetGone()
+				}
+			}
+		},
+		onDone: cancelAck,
 	}
+	var (
+		reportMu        sync.Mutex
+		reportingUIDs   = make(map[string]struct{})
+		countReportedBy = make(map[string]struct{})
+	)
+	ar.onServerGone = func(goneUID string, evicted bool) {
+		reportMu.Lock()
+		_, reported := countReportedBy[goneUID]
+		delete(reportingUIDs, goneUID)
+		delete(countReportedBy, goneUID)
+		reportMu.Unlock()
+		if !reported && onServerGone != nil {
+			onServerGone()
+		}
+	}
+
 	cb := &ackBroadcastCallbacks{
-		onClientCount: onClientCount,
-		onAck:         onAck,
+		onClientCount: func(count int) {
+			if onClientCount != nil {
+				onClientCount(count)
+			}
+		},
+		onAck: onAck,
+		onPeerReported: func(uid string, clientCount int) {
+			reportMu.Lock()
+			_, alreadyReported := countReportedBy[uid]
+			if clientCount >= 0 {
+				countReportedBy[uid] = struct{}{}
+			}
+			reportMu.Unlock()
+			if !alreadyReported && clientCount >= 0 {
+				if onExpectedServers != nil {
+					// Plain ClusterAdapter receives unsolicited clientCount from peer servers.
+				}
+			}
+		},
 	}
+
+	// Capture expected peer count before publish if the bus knows peers (e.g. InMemoryClusterBus),
+	// and track any peer that responds so timeout cleans up unreported servers instead of hanging.
+	var expectedPeerUIDs []string
+	if pcb, ok := c.bus.(interface {
+		PeerUIDs(nsp, excludeUID string) []string
+	}); ok {
+		expectedPeerUIDs = pcb.PeerUIDs(c.nspName(), c.uid)
+	} else if cbus, ok := c.bus.(*InMemoryClusterBus); ok && cbus != nil {
+		norm := NormalizeNamespace(c.nspName())
+		cbus.mu.RLock()
+		for uid := range cbus.subs[norm] {
+			if uid != c.uid {
+				expectedPeerUIDs = append(expectedPeerUIDs, uid)
+			}
+		}
+		cbus.mu.RUnlock()
+		sort.Strings(expectedPeerUIDs)
+	}
+	for _, p := range expectedPeerUIDs {
+		ar.pendingPeers[p] = struct{}{}
+		reportingUIDs[p] = struct{}{}
+	}
+
 	c.ackMu.Lock()
 	c.ackRequests[requestID] = ar
 	c.ackMu.Unlock()
@@ -587,17 +671,31 @@ func (c *ClusterAdapter) BroadcastWithAckEx(
 		if onExpectedServers != nil {
 			onExpectedServers(1)
 		}
+		for range expectedPeerUIDs {
+			if onServerGone != nil {
+				onServerGone()
+			}
+		}
 		localOpts := opts
 		localOpts.Flags.Local = true
 		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
 	}
 
 	if onExpectedServers != nil {
-		onExpectedServers(c.ServerCount())
+		onExpectedServers(1 + len(expectedPeerUIDs))
 	}
 
 	var timer *time.Timer
 	timer = time.AfterFunc(ttl, func() {
+		reportMu.Lock()
+		missing := len(reportingUIDs)
+		reportingUIDs = make(map[string]struct{})
+		reportMu.Unlock()
+		if missing > 0 && onServerGone != nil {
+			for i := 0; i < missing; i++ {
+				onServerGone()
+			}
+		}
 		cleanupOnce()
 		cancelAck()
 	})
@@ -969,15 +1067,30 @@ func (c *ClusterAdapter) OnMessage(msg ClusterMessage) {
 		opts.Flags.Local = true
 		pkt := cloneEncodedPacket(*msg.Packet)
 
+		// Validate packet header and binary attachment bounds before local delivery.
+		pCfg := c.parserConfig()
+		decodedHdr, decErr := DecodePacket(pkt.Header, pCfg)
+		if decErr != nil {
+			return
+		}
+		if pCfg.MaxAttachments > 0 && len(pkt.Binaries) > pCfg.MaxAttachments {
+			return
+		}
+
 		if msg.RequestID != "" {
+			// Reject empty or standalone-emitter UID on response-producing requests
+			// (prevents wildcard response broadcasts across the namespace).
+			if msg.UID == "" || msg.UID == EmitterUID {
+				return
+			}
 			reqID := msg.RequestID
 			requesterUID := msg.UID
 			// Allocate a fresh local ackID to avoid colliding with concurrent local EmitWithAck
 			// calls on this node (matching official in-memory-adapter.ts:212).
 			localAckID := nsp.nextAckID()
-			if decoded, decErr := DecodePacket(pkt.Header, c.parserConfig()); decErr == nil && decoded.HasAckID {
-				decoded.AckID = localAckID
-				if newHeader, encErr := EncodePacket(decoded); encErr == nil {
+			if decodedHdr.HasAckID {
+				decodedHdr.AckID = localAckID
+				if newHeader, encErr := EncodePacket(decodedHdr); encErr == nil {
 					pkt.Header = newHeader
 				}
 			}
@@ -1121,7 +1234,7 @@ func (c *ClusterAdapter) OnMessage(msg ClusterMessage) {
 					}
 				}
 				withOff, err := AppendOffsetToEncodedEvent(pkt, offset, c.parserConfig())
-				if err == nil {
+				if err == nil && withOff.Header != pkt.Header {
 					pkt = withOff
 					opts.SessionOffset = offset
 					opts.SessionOffsetAppended = true
@@ -1153,6 +1266,9 @@ func (c *ClusterAdapter) OnMessage(msg ClusterMessage) {
 		_ = c.MemoryAdapter.DisconnectSockets(opts, msg.CloseTransport)
 
 	case MsgFetchSockets:
+		if msg.UID == "" || msg.UID == EmitterUID {
+			return
+		}
 		opts := FromWireBroadcastOptions(msg.Opts)
 		opts.Flags.Local = true
 		opCtx, cancel := c.opContext()
@@ -1194,6 +1310,9 @@ func (c *ClusterAdapter) OnMessage(msg ClusterMessage) {
 			maxDepth:  maxDepth,
 		}
 		if msg.RequestID != "" {
+			if msg.UID == "" || msg.UID == EmitterUID {
+				return
+			}
 			reqID := msg.RequestID
 			requesterUID := msg.UID
 			ev.HasAck = true
@@ -1276,9 +1395,6 @@ func (c *ClusterAdapter) OnResponse(resp ClusterResponse) {
 				hs.Auth = []byte("{}")
 			}
 			rooms := append([]string(nil), snap.Rooms...)
-			if len(rooms) == 0 {
-				rooms = []string{snap.ID}
-			}
 			targetOp := newBroadcastOperator(nsp, BroadcastOptions{Rooms: []string{snap.ID}})
 			if req.flags.Volatile {
 				targetOp = targetOp.Volatile()
@@ -1524,14 +1640,11 @@ func (c *ClusterAdapterWithHeartbeat) Init() error {
 	}
 	lifeCtx, lifeCancel := context.WithCancel(c.baseContext())
 	c.lifeCancel = lifeCancel
+	// Increment hbWG under lifeMu so concurrent Close() cannot enter hbWG.Wait() first.
+	c.hbWG.Add(2)
 	c.lifeMu.Unlock()
 
-	// Start heartbeat ticker loop.
-	c.hbWG.Add(1)
 	go c.heartbeatLoop(lifeCtx)
-
-	// Start peer eviction loop.
-	c.hbWG.Add(1)
 	go c.evictionLoop(lifeCtx)
 
 	// Announce presence immediately so existing peers reply with HEARTBEAT.
@@ -1615,7 +1728,7 @@ func (c *ClusterAdapterWithHeartbeat) evictionLoop(ctx context.Context) {
 			}
 			c.nodeMu.RUnlock()
 			for _, uid := range expired {
-				c.removeNode(uid, true)
+				c.evictNodeIfStillExpired(uid, now, timeout)
 			}
 		}
 	}
@@ -1633,8 +1746,8 @@ func (c *ClusterAdapterWithHeartbeat) Close() error {
 	}
 	c.hbWG.Wait()
 
-	// Announce ADAPTER_CLOSE after all heartbeat tasks have exited and before unsubscribing.
-	if !c.ClusterAdapter.isClosed() && c.bus != nil && c.namespace() != nil {
+	// Announce ADAPTER_CLOSE only if this adapter was actually initialized and open.
+	if c.ClusterAdapter.isInitialized() && !c.ClusterAdapter.isClosed() && c.bus != nil && c.namespace() != nil {
 		pubCtx, pubCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		_, _ = c.ClusterAdapter.doPublishRaw(pubCtx, ClusterMessage{
 			Type: MsgAdapterClose,
@@ -1688,28 +1801,8 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, opts, onClientCount, onAck, onTargetGone)
 	}
 
-	peers := c.peerUIDs()
-	if onExpectedServers != nil {
-		onExpectedServers(1 + len(peers))
-	}
-	if len(peers) == 0 {
-		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, opts, onClientCount, onAck, onTargetGone)
-	}
-
 	requestID := idgen.NewID()
 	ackCtx, cancelAck := context.WithCancel(ctx)
-
-	pendingPeers := make(map[string]struct{}, len(peers))
-	for _, p := range peers {
-		pendingPeers[p] = struct{}{}
-	}
-
-	var reportMu sync.Mutex
-	unreportedPeers := make(map[string]struct{}, len(peers))
-	peerUnacked := make(map[string]int, len(peers))
-	for _, p := range peers {
-		unreportedPeers[p] = struct{}{}
-	}
 
 	cleanup := func() {
 		c.nodeMu.Lock()
@@ -1718,36 +1811,17 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 		c.nodeMu.Unlock()
 	}
 
-	ar := &pendingAckBroadcast{
-		pendingPeers: pendingPeers,
-		onTargetsGone: func(count int) {
-			if onTargetGone != nil {
-				for i := 0; i < count; i++ {
-					onTargetGone()
-				}
-			}
-		},
+	// Capture live peers and register ackBroadcasts/ackCallbacks atomically under c.nodeMu.Lock()
+	// so a peer departing in this window cannot miss ar.onServerGone.
+	peerUIDs, ar, _, reportState := c.registerHeartbeatAckBroadcast(requestID, onClientCount, onAck, onTargetGone, onServerGone)
+	peers := len(peerUIDs)
+	if onExpectedServers != nil {
+		onExpectedServers(1 + peers)
 	}
-	ar.onServerGone = func(goneUID string, evicted bool) {
-		reportMu.Lock()
-		_, wasUnreported := unreportedPeers[goneUID]
-		delete(unreportedPeers, goneUID)
-		unacked := peerUnacked[goneUID]
-		delete(peerUnacked, goneUID)
-		reportMu.Unlock()
-
-		if wasUnreported {
-			// Peer departed before ever sending clientCount -> decrement expectedServerCount once.
-			if onServerGone != nil {
-				onServerGone()
-			}
-			return
-		}
-		// Peer already reported clientCount before departing -> only decrement expectedClientCount
-		// for any unacked clients that were still waiting on that departed peer.
-		if unacked > 0 && ar.onTargetsGone != nil {
-			ar.onTargetsGone(unacked)
-		}
+	if peers == 0 {
+		cleanup()
+		cancelAck()
+		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, opts, onClientCount, onAck, onTargetGone)
 	}
 
 	var ttl time.Duration
@@ -1772,44 +1846,14 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 	}
 
 	timer := time.AfterFunc(ttl, func() {
-		reportMu.Lock()
-		missing := len(unreportedPeers)
-		reportMu.Unlock()
-		// Only force-cancel if peer servers never reported clientCount (avoid hanging on dropped broadcast).
-		if missing > 0 {
-			cancelAck()
-		}
+		reportState.timeoutUnreported(onServerGone)
+		cancelAck()
 	})
 
 	ar.onDone = func() {
 		timer.Stop()
 		cancelAck()
 	}
-
-	cb := &ackBroadcastCallbacks{
-		onClientCount: onClientCount,
-		onAck:         onAck,
-		onPeerReported: func(uid string, clientCount int) {
-			reportMu.Lock()
-			delete(unreportedPeers, uid)
-			if clientCount >= 0 {
-				peerUnacked[uid] = clientCount
-			}
-			reportMu.Unlock()
-		},
-		onPeerAck: func(uid string) {
-			reportMu.Lock()
-			if peerUnacked[uid] > 0 {
-				peerUnacked[uid]--
-			}
-			reportMu.Unlock()
-		},
-	}
-
-	c.nodeMu.Lock()
-	c.ackBroadcasts[requestID] = ar
-	c.ackCallbacks[requestID] = cb
-	c.nodeMu.Unlock()
 
 	pktCopy := cloneEncodedPacket(pkt)
 	wireOpts := ToWireBroadcastOptions(opts)
@@ -1831,12 +1875,10 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 		timer.Stop()
 		cleanup()
 		cancelAck()
-		if onExpectedServers != nil {
-			onExpectedServers(1)
-		}
+		reportState.failAllUnreported(onServerGone)
 		localOpts := opts
 		localOpts.Flags.Local = true
-		return c.MemoryAdapter.BroadcastWithAck(ctx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
+		return c.MemoryAdapter.BroadcastWithAck(ackCtx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
 	}
 
 	go func() {
@@ -1856,6 +1898,146 @@ func (c *ClusterAdapterWithHeartbeat) BroadcastWithAckEx(
 	return c.MemoryAdapter.BroadcastWithAck(ackCtx, pkt, ackID, localOpts, onClientCount, onAck, onTargetGone)
 }
 
+type peerAckReportState struct {
+	mu         sync.Mutex
+	peers      map[string]*peerAckCounts
+	unreported map[string]struct{}
+}
+
+type peerAckCounts struct {
+	reported     bool
+	baseCount    int // initial positive ClientCount reported by peer
+	acksReceived int // number of MsgBroadcastAck received from this peer (supports arrival before ClientCount)
+	goneCount    int // number of ClientCount:-1 received from this peer
+}
+
+func (ps *peerAckReportState) onPeerClientCount(uid string, clientCount int) {
+	ps.mu.Lock()
+	st, ok := ps.peers[uid]
+	if !ok {
+		ps.mu.Unlock()
+		return
+	}
+	delete(ps.unreported, uid)
+	if clientCount >= 0 {
+		st.reported = true
+		st.baseCount = clientCount
+	} else {
+		st.goneCount += -clientCount
+	}
+	ps.mu.Unlock()
+}
+
+func (ps *peerAckReportState) onPeerAck(uid string) {
+	ps.mu.Lock()
+	if st, ok := ps.peers[uid]; ok {
+		st.acksReceived++
+	}
+	ps.mu.Unlock()
+}
+
+func (ps *peerAckReportState) remainingUnacked(uid string) (wasUnreported bool, unacked int) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	_, wasUnreported = ps.unreported[uid]
+	delete(ps.unreported, uid)
+	st, ok := ps.peers[uid]
+	if !ok {
+		return wasUnreported, 0
+	}
+	delete(ps.peers, uid)
+	if !st.reported {
+		return true, 0
+	}
+	rem := st.baseCount - st.acksReceived - st.goneCount
+	if rem < 0 {
+		rem = 0
+	}
+	return false, rem
+}
+
+func (ps *peerAckReportState) timeoutUnreported(onServerGone func()) {
+	ps.mu.Lock()
+	missing := len(ps.unreported)
+	ps.unreported = make(map[string]struct{})
+	ps.mu.Unlock()
+	if missing > 0 && onServerGone != nil {
+		for i := 0; i < missing; i++ {
+			onServerGone()
+		}
+	}
+}
+
+func (ps *peerAckReportState) failAllUnreported(onServerGone func()) {
+	ps.timeoutUnreported(onServerGone)
+}
+
+func (c *ClusterAdapterWithHeartbeat) registerHeartbeatAckBroadcast(
+	requestID string,
+	onClientCount func(count int),
+	onAck func(res AckResult),
+	onTargetGone func(),
+	onServerGone func(),
+) ([]string, *pendingAckBroadcast, *ackBroadcastCallbacks, *peerAckReportState) {
+	c.nodeMu.Lock()
+	peerUIDs := make([]string, 0, len(c.nodes))
+	for uid := range c.nodes {
+		peerUIDs = append(peerUIDs, uid)
+	}
+	sort.Strings(peerUIDs)
+
+	pendingPeers := make(map[string]struct{}, len(peerUIDs))
+	reportState := &peerAckReportState{
+		peers:      make(map[string]*peerAckCounts, len(peerUIDs)),
+		unreported: make(map[string]struct{}, len(peerUIDs)),
+	}
+	for _, p := range peerUIDs {
+		pendingPeers[p] = struct{}{}
+		reportState.peers[p] = &peerAckCounts{}
+		reportState.unreported[p] = struct{}{}
+	}
+
+	ar := &pendingAckBroadcast{
+		pendingPeers: pendingPeers,
+		onTargetsGone: func(count int) {
+			if onTargetGone != nil {
+				for i := 0; i < count; i++ {
+					onTargetGone()
+				}
+			}
+		},
+	}
+	ar.onServerGone = func(goneUID string, evicted bool) {
+		wasUnreported, unacked := reportState.remainingUnacked(goneUID)
+		if wasUnreported {
+			if onServerGone != nil {
+				onServerGone()
+			}
+			return
+		}
+		if unacked > 0 && ar.onTargetsGone != nil {
+			ar.onTargetsGone(unacked)
+		}
+	}
+
+	cb := &ackBroadcastCallbacks{
+		onClientCount: onClientCount,
+		onAck:         onAck,
+		onPeerReported: func(uid string, clientCount int) {
+			reportState.onPeerClientCount(uid, clientCount)
+		},
+		onPeerAck: func(uid string) {
+			reportState.onPeerAck(uid)
+		},
+	}
+
+	c.ackBroadcasts[requestID] = ar
+	c.ackCallbacks[requestID] = cb
+	c.nodeMu.Unlock()
+
+	return peerUIDs, ar, cb, reportState
+}
+
 // FetchSockets collects matching RemoteSocket snapshots from this node and all live peer nodes.
 func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts BroadcastOptions) ([]*RemoteSocket, error) {
 	localOpts := opts
@@ -1869,25 +2051,6 @@ func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts Bro
 	}
 	if err := ctx.Err(); err != nil {
 		return localSockets, err
-	}
-
-	peers := c.peerUIDs()
-	if len(peers) == 0 {
-		return localSockets, nil
-	}
-
-	missing := make(map[string]struct{}, len(peers))
-	for _, p := range peers {
-		missing[p] = struct{}{}
-	}
-	requestID := idgen.NewID()
-	req := &remoteFetchRequest{
-		kind:        MsgFetchSockets,
-		missingUIDs: missing,
-		totalPeers:  len(peers),
-		responses:   append([]*RemoteSocket(nil), localSockets...),
-		flags:       opts.Flags,
-		doneCh:      make(chan struct{}),
 	}
 
 	var timeout time.Duration
@@ -1909,7 +2072,25 @@ func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts Bro
 		return nil, fmt.Errorf("%w: %w", ErrClusterTimeout, context.DeadlineExceeded)
 	}
 
+	requestID := idgen.NewID()
 	c.nodeMu.Lock()
+	missing := make(map[string]struct{}, len(c.nodes))
+	for uid := range c.nodes {
+		missing[uid] = struct{}{}
+	}
+	peers := len(missing)
+	if peers == 0 {
+		c.nodeMu.Unlock()
+		return localSockets, nil
+	}
+	req := &remoteFetchRequest{
+		kind:        MsgFetchSockets,
+		missingUIDs: missing,
+		totalPeers:  peers,
+		responses:   append([]*RemoteSocket(nil), localSockets...),
+		flags:       opts.Flags,
+		doneCh:      make(chan struct{}),
+	}
 	c.customReqs[requestID] = req
 	c.nodeMu.Unlock()
 
@@ -1923,7 +2104,7 @@ func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts Bro
 	})
 	pubCancel()
 	if pubErr != nil {
-		c.deleteCustomReq(requestID)
+		c.snapshotFetchSockets(req, requestID)
 		return localSockets, pubErr
 	}
 
@@ -1932,16 +2113,20 @@ func (c *ClusterAdapterWithHeartbeat) FetchSockets(ctx context.Context, opts Bro
 
 	select {
 	case <-req.doneCh:
-		return req.responses, nil
+		res, _ := c.snapshotFetchSockets(req, requestID)
+		return res, nil
 	case <-ctx.Done():
-		c.deleteCustomReq(requestID)
-		return req.responses, ctx.Err()
+		res, _ := c.snapshotFetchSockets(req, requestID)
+		return res, ctx.Err()
 	case <-c.baseContext().Done():
-		c.deleteCustomReq(requestID)
-		return req.responses, ErrSocketClosed
+		res, _ := c.snapshotFetchSockets(req, requestID)
+		return res, ErrSocketClosed
 	case <-timer.C:
-		remaining := c.deleteCustomReq(requestID)
-		return nil, fmt.Errorf("%w: missing %d of %d responses", ErrClusterTimeout, remaining, len(peers))
+		res, remaining := c.snapshotFetchSockets(req, requestID)
+		if remaining == 0 && len(res) > 0 {
+			return res, nil
+		}
+		return nil, fmt.Errorf("%w: missing %d of %d responses", ErrClusterTimeout, remaining, peers)
 	}
 }
 
@@ -1955,20 +2140,10 @@ func (c *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 		return nil, ErrUnsupported
 	}
 	if err := ctx.Err(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return []AckResult{}, fmt.Errorf("%w: %w", ErrAckTimeout, context.DeadlineExceeded)
 		}
 		return []AckResult{}, err
-	}
-
-	peers := c.peerUIDs()
-	if len(peers) == 0 {
-		return []AckResult{}, nil
-	}
-
-	rawArgs, bins, err := encodeServerSideArgs(event, args, c.parserConfig())
-	if err != nil {
-		return nil, err
 	}
 
 	timeout := c.hbOpts.RequestTimeout
@@ -1979,19 +2154,29 @@ func (c *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 		}
 	}
 
-	missing := make(map[string]struct{}, len(peers))
-	for _, p := range peers {
-		missing[p] = struct{}{}
+	rawArgs, bins, err := encodeServerSideArgs(event, args, c.parserConfig())
+	if err != nil {
+		return nil, err
 	}
+
 	requestID := idgen.NewID()
+	c.nodeMu.Lock()
+	missing := make(map[string]struct{}, len(c.nodes))
+	for uid := range c.nodes {
+		missing[uid] = struct{}{}
+	}
+	peers := len(missing)
+	if peers == 0 {
+		c.nodeMu.Unlock()
+		return []AckResult{}, nil
+	}
 	req := &remoteFetchRequest{
 		kind:        MsgServerSideEmit,
 		missingUIDs: missing,
-		totalPeers:  len(peers),
-		ackResults:  make([]AckResult, 0, len(peers)),
+		totalPeers:  peers,
+		ackResults:  make([]AckResult, 0, peers),
 		doneCh:      make(chan struct{}),
 	}
-	c.nodeMu.Lock()
 	c.customReqs[requestID] = req
 	c.nodeMu.Unlock()
 
@@ -2007,7 +2192,7 @@ func (c *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 	})
 	pubCancel()
 	if pubErr != nil {
-		c.deleteCustomReq(requestID)
+		c.snapshotServerSideAcks(req, requestID)
 		return nil, pubErr
 	}
 
@@ -2016,19 +2201,23 @@ func (c *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 
 	select {
 	case <-req.doneCh:
-		return req.ackResults, nil
+		acks, _ := c.snapshotServerSideAcks(req, requestID)
+		return acks, nil
 	case <-ctx.Done():
-		c.deleteCustomReq(requestID)
-		if ctx.Err() == context.DeadlineExceeded {
-			return req.ackResults, fmt.Errorf("%w: %w", ErrAckTimeout, context.DeadlineExceeded)
+		acks, _ := c.snapshotServerSideAcks(req, requestID)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return acks, fmt.Errorf("%w: %w", ErrAckTimeout, context.DeadlineExceeded)
 		}
-		return req.ackResults, ctx.Err()
+		return acks, ctx.Err()
 	case <-c.baseContext().Done():
-		c.deleteCustomReq(requestID)
-		return req.ackResults, ErrSocketClosed
+		acks, _ := c.snapshotServerSideAcks(req, requestID)
+		return acks, ErrSocketClosed
 	case <-timer.C:
-		remaining := c.deleteCustomReq(requestID)
-		return req.ackResults, fmt.Errorf("%w: missing %d responses", ErrAckTimeout, remaining)
+		acks, remaining := c.snapshotServerSideAcks(req, requestID)
+		if remaining == 0 {
+			return acks, nil
+		}
+		return acks, fmt.Errorf("%w: missing %d responses", ErrAckTimeout, remaining)
 	}
 }
 
@@ -2105,9 +2294,16 @@ func (c *ClusterAdapterWithHeartbeat) OnResponse(resp ClusterResponse) {
 		return
 
 	case MsgFetchSocketsResponse:
+		if resp.UID == "" || resp.UID == c.uid {
+			return
+		}
 		c.nodeMu.Lock()
 		req, ok := c.customReqs[resp.RequestID]
 		if !ok || req.done {
+			c.nodeMu.Unlock()
+			return
+		}
+		if _, expected := req.missingUIDs[resp.UID]; !expected {
 			c.nodeMu.Unlock()
 			return
 		}
@@ -2124,9 +2320,6 @@ func (c *ClusterAdapterWithHeartbeat) OnResponse(resp ClusterResponse) {
 				hs.Auth = []byte("{}")
 			}
 			rooms := append([]string(nil), snap.Rooms...)
-			if len(rooms) == 0 {
-				rooms = []string{snap.ID}
-			}
 			targetOp := newBroadcastOperator(nsp, BroadcastOptions{Rooms: []string{snap.ID}})
 			if req.flags.Volatile {
 				targetOp = targetOp.Volatile()
@@ -2159,9 +2352,16 @@ func (c *ClusterAdapterWithHeartbeat) OnResponse(resp ClusterResponse) {
 		c.nodeMu.Unlock()
 
 	case MsgServerSideEmitReply:
+		if resp.UID == "" || resp.UID == c.uid {
+			return
+		}
 		c.nodeMu.Lock()
 		req, ok := c.customReqs[resp.RequestID]
 		if !ok || req.done {
+			c.nodeMu.Unlock()
+			return
+		}
+		if _, expected := req.missingUIDs[resp.UID]; !expected {
 			c.nodeMu.Unlock()
 			return
 		}
@@ -2190,22 +2390,26 @@ func (c *ClusterAdapterWithHeartbeat) dispatchAckResponse(
 	if ar == nil {
 		return
 	}
+	if resp.UID == "" || resp.UID == c.uid {
+		return
+	}
 	c.nodeMu.RLock()
 	cb, exists := c.ackCallbacks[resp.RequestID]
+	_, isMember := ar.pendingPeers[resp.UID]
 	c.nodeMu.RUnlock()
-	if !exists || cb == nil {
+	if !exists || cb == nil || !isMember {
 		return
 	}
 	switch resp.Type {
 	case MsgBroadcastClientCount:
-		if cb.onPeerReported != nil && resp.UID != "" && resp.ClientCount >= 0 {
+		if cb.onPeerReported != nil {
 			cb.onPeerReported(resp.UID, resp.ClientCount)
 		}
 		if cb.onClientCount != nil {
 			cb.onClientCount(resp.ClientCount)
 		}
 	case MsgBroadcastAck:
-		if cb.onPeerAck != nil && resp.UID != "" {
+		if cb.onPeerAck != nil {
 			cb.onPeerAck(resp.UID)
 		}
 		if cb.onAck != nil && resp.Ack != nil {
@@ -2223,6 +2427,24 @@ type ackBroadcastCallbacks struct {
 	onPeerAck      func(uid string)
 }
 
+func (c *ClusterAdapterWithHeartbeat) snapshotFetchSockets(req *remoteFetchRequest, requestID string) ([]*RemoteSocket, int) {
+	c.nodeMu.Lock()
+	defer c.nodeMu.Unlock()
+	delete(c.customReqs, requestID)
+	out := append([]*RemoteSocket(nil), req.responses...)
+	rem := len(req.missingUIDs)
+	return out, rem
+}
+
+func (c *ClusterAdapterWithHeartbeat) snapshotServerSideAcks(req *remoteFetchRequest, requestID string) ([]AckResult, int) {
+	c.nodeMu.Lock()
+	defer c.nodeMu.Unlock()
+	delete(c.customReqs, requestID)
+	out := append([]AckResult(nil), req.ackResults...)
+	rem := len(req.missingUIDs)
+	return out, rem
+}
+
 func (c *ClusterAdapterWithHeartbeat) deleteCustomReq(requestID string) int {
 	c.nodeMu.Lock()
 	defer c.nodeMu.Unlock()
@@ -2233,6 +2455,55 @@ func (c *ClusterAdapterWithHeartbeat) deleteCustomReq(requestID string) int {
 	rem := len(req.missingUIDs)
 	delete(c.customReqs, requestID)
 	return rem
+}
+
+func (c *ClusterAdapterWithHeartbeat) evictNodeIfStillExpired(uid string, now time.Time, timeout time.Duration) {
+	if uid == "" || uid == c.uid {
+		return
+	}
+	var triggerServerGone []func(goneUID string, evicted bool)
+
+	c.nodeMu.Lock()
+	lastSeen, exists := c.nodes[uid]
+	if !exists || now.Sub(lastSeen) <= timeout {
+		c.nodeMu.Unlock()
+		return
+	}
+	delete(c.nodes, uid)
+
+	for reqID, req := range c.customReqs {
+		if req.done {
+			continue
+		}
+		if _, exists := req.missingUIDs[uid]; exists {
+			delete(req.missingUIDs, uid)
+			if len(req.missingUIDs) == 0 {
+				req.done = true
+				close(req.doneCh)
+				delete(c.customReqs, reqID)
+			}
+		}
+	}
+
+	for _, ar := range c.ackBroadcasts {
+		if ar.completed {
+			continue
+		}
+		if _, wasPending := ar.pendingPeers[uid]; wasPending {
+			delete(ar.pendingPeers, uid)
+			if ar.onServerGone != nil {
+				triggerServerGone = append(triggerServerGone, ar.onServerGone)
+			}
+			if len(ar.pendingPeers) == 0 {
+				ar.completed = true
+			}
+		}
+	}
+	c.nodeMu.Unlock()
+
+	for _, fn := range triggerServerGone {
+		fn(uid, true)
+	}
 }
 
 func (c *ClusterAdapterWithHeartbeat) removeNode(uid string, evicted bool) {

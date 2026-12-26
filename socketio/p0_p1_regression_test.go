@@ -521,4 +521,283 @@ func TestConcurrentSetPathKeepsSocketIOAndEngineIOConsistent(t *testing.T) {
 	}
 }
 
+func TestBatch2P1SocketIOCoreFixes(t *testing.T) {
+	// 1. Already-acked client disconnecting must NOT prematurely complete EmitWithAck before second client replies.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		srv.OnConnection(func(s *Socket) {
+			_ = s.Join("ack-room")
+		})
+
+		c1, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c1.conn.CloseNow()
+		_ = c1.connectMain("")
+
+		c2, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c2.conn.CloseNow()
+		_ = c2.connectMain("")
+
+		deadline := time.Now().Add(time.Second)
+		for srv.Sockets().Count() < 2 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		type resOut struct {
+			res []AckResult
+			err error
+		}
+		outCh := make(chan resOut, 1)
+		go func() {
+			res, err := srv.To("ack-room").EmitWithAck(context.Background(), "ask", "q")
+			outCh <- resOut{res: res, err: err}
+		}()
+
+		// Both clients receive `42<ackID>["ask","q"]` -> extract ackID.
+		_, msg1 := c1.readNonPing()
+		_, msg2 := c2.readNonPing()
+		ack1 := strings.TrimSuffix(strings.TrimPrefix(msg1, "42"), `["ask","q"]`)
+		ack2 := strings.TrimSuffix(strings.TrimPrefix(msg2, "42"), `["ask","q"]`)
+		if ack1 == "" || ack2 == "" || ack1 != ack2 {
+			t.Fatalf("unexpected ask packets: msg1=%q msg2=%q", msg1, msg2)
+		}
+
+		// Client 1 replies immediately (Engine.IO '4' + Socket.IO '3<ackID>[...]') and then disconnects BEFORE client 2 replies!
+		c1.sendText(`43` + ack1 + `["from-c1"]`)
+		time.Sleep(20 * time.Millisecond)
+		_ = c1.conn.CloseNow()
+
+		// EmitWithAck must STILL be waiting for client 2!
+		select {
+		case r := <-outCh:
+			t.Fatalf("EmitWithAck returned early before c2 acked: %+v", r)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Now client 2 replies -> EmitWithAck completes with both replies!
+		c2.sendText(`43` + ack2 + `["from-c2"]`)
+		r := <-outCh
+		if r.err != nil || len(r.res) != 2 {
+			t.Fatalf("EmitWithAck = (len=%d, err=%v), want (2, nil)", len(r.res), r.err)
+		}
+	}
+
+	// 2. Local RemoteSocket.Timeout(30ms).EmitWithAck returns ErrAckTimeout (not context.DeadlineExceeded).
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		srv.OnConnection(func(s *Socket) {})
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+
+		remotes, err := srv.FetchSockets(context.Background())
+		if err != nil || len(remotes) != 1 {
+			t.Fatalf("FetchSockets = (%d, %v), want (1, nil)", len(remotes), err)
+		}
+		_, err = remotes[0].Timeout(30*time.Millisecond).EmitWithAck(context.Background(), "no-reply")
+		if !errors.Is(err, ErrAckTimeout) {
+			t.Fatalf("local RemoteSocket.Timeout.EmitWithAck err = %v, want ErrAckTimeout", err)
+		}
+	}
+
+	// 3. Pending middleware socket.Context() is canceled and pre-joined rooms cleaned on protocolViolation.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		ctxCanceled := make(chan struct{}, 1)
+		mwEntered := make(chan struct{}, 1)
+		admin := srv.Of("/admin")
+		var pendingSID atomic.Value
+		admin.Use(func(s *Socket) error {
+			pendingSID.Store(s.ID())
+			_ = s.Join("admin-pre-room")
+			mwEntered <- struct{}{}
+			<-s.Context().Done()
+			ctxCanceled <- struct{}{}
+			return errors.New("aborted")
+		})
+
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+		// Start async middleware on /admin, wait until middleware is actually running, then trigger protocol violation on "/".
+		c.sendText("40/admin,")
+		select {
+		case <-mwEntered:
+		case <-time.After(time.Second):
+			t.Fatalf("middleware did not start")
+		}
+		c.sendText("4not-valid")
+
+		select {
+		case <-ctxCanceled:
+		case <-time.After(time.Second):
+			t.Fatalf("pending middleware socket.Context() was not canceled on protocolViolation")
+		}
+		sid, _ := pendingSID.Load().(string)
+		if sid == "" {
+			t.Fatalf("expected pending sid")
+		}
+		deadline := time.Now().Add(time.Second)
+		for len(admin.Adapter().Rooms(sid)) != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if rooms := admin.Adapter().Rooms(sid); len(rooms) != 0 {
+			t.Fatalf("expected restored rooms cleaned for aborted pending socket, got %v", rooms)
+		}
+	}
+
+	// 4. Concurrent Join and Disconnect must never leak rooms in MemoryAdapter.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		sockCh := make(chan *Socket, 1)
+		srv.OnConnection(func(s *Socket) { sockCh <- s })
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+		sock := <-sockCh
+		sid := sock.ID()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				_ = sock.Join("leak-room")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			_ = sock.Disconnect(false)
+		}()
+		wg.Wait()
+		time.Sleep(20 * time.Millisecond)
+		if rooms := srv.Sockets().Adapter().Rooms(sid); len(rooms) != 0 {
+			t.Fatalf("leaked rooms after concurrent Join/Disconnect: %v", rooms)
+		}
+	}
+
+	// 5. Client-emitted "error" event invokes sock.On("error", fn), and Listeners/ListenerCount include reserved events.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{})
+		defer srv.Close()
+		defer ts.Close()
+
+		errCh := make(chan string, 1)
+		srv.OnConnection(func(s *Socket) {
+			s.On("error", func(ev Event) {
+				var msg string
+				_ = ev.Decode(&msg)
+				errCh <- msg
+			})
+			s.On("disconnect", func(ev Event) {})
+			if s.ListenerCount("disconnect") != 1 || len(s.Listeners("disconnect")) != 1 {
+				t.Errorf("ListenerCount/Listeners(disconnect) = (%d, %d), want (1, 1)", s.ListenerCount("disconnect"), len(s.Listeners("disconnect")))
+			}
+			if s.ListenerCount("error") != 1 || len(s.Listeners("error")) != 1 {
+				t.Errorf("ListenerCount/Listeners(error) = (%d, %d), want (1, 1)", s.ListenerCount("error"), len(s.Listeners("error")))
+			}
+		})
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+		c.sendText(`42["error","from-client-err"]`)
+		select {
+		case got := <-errCh:
+			if got != "from-client-err" {
+				t.Fatalf("error event arg = %q, want from-client-err", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("sock.On(\"error\", fn) did not fire on client-emitted \"error\" event")
+		}
+	}
+
+	// 6. Nil AdapterFactory does not panic in Of() or SetAdapter(), and Server.Of does not call auth-dependent OfMatch with nil auth.
+	{
+		srv := NewServer(Config{
+			AdapterFactory: func(n *Namespace) Adapter { return nil },
+		})
+		defer srv.Close()
+
+		n := srv.Of("/nil-ad")
+		if n == nil || n.Adapter() == nil {
+			t.Fatalf("Of(/nil-ad) with nil AdapterFactory returned nil namespace or adapter")
+		}
+		srv.SetAdapter(func(n *Namespace) Adapter { return nil })
+		if srv.Sockets().Adapter() == nil {
+			t.Fatalf("SetAdapter(nil-returning factory) left nil adapter")
+		}
+
+		// OfMatch requiring auth must NOT be invoked with auth==nil by Server.Of("/vip").
+		var matchCalls atomic.Int32
+		srv.OfMatch(func(name string, auth json.RawMessage) bool {
+			matchCalls.Add(1)
+			var a struct {
+				VIP bool `json:"vip"`
+			}
+			return name == "/vip" && json.Unmarshal(auth, &a) == nil && a.VIP
+		})
+		_ = srv.Of("/vip")
+		if matchCalls.Load() != 0 {
+			t.Fatalf("Server.Of(/vip) invoked auth-dependent OfMatch %d times, want 0", matchCalls.Load())
+		}
+	}
+
+	// 7. Once("error", fn) removes itself from reservedBindings after firing once, and recovery rejects offset: null.
+	{
+		srv, ts := newTestSocketIOServer(t, Config{
+			ConnectionStateRecovery: &ConnectionStateRecoveryConfig{
+				Enabled:                  true,
+				MaxDisconnectionDuration: 5 * time.Second,
+			},
+		})
+		defer srv.Close()
+		defer ts.Close()
+
+		var errOnceCalls atomic.Int32
+		srv.OnConnection(func(s *Socket) {
+			s.Once("error", func(ev Event) { errOnceCalls.Add(1) })
+			if s.ListenerCount("error") != 1 {
+				t.Errorf("before firing, ListenerCount(error) = %d, want 1", s.ListenerCount("error"))
+			}
+		})
+		c, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c.conn.CloseNow()
+		_ = c.connectMain("")
+		c.sendText(`42["error","e1"]`)
+		c.sendText(`42["error","e2"]`)
+		time.Sleep(30 * time.Millisecond)
+		if errOnceCalls.Load() != 1 {
+			t.Fatalf("Once(error) fired %d times, want 1", errOnceCalls.Load())
+		}
+		s := srv.Sockets().Sockets()[0]
+		if s.ListenerCount("error") != 0 {
+			t.Fatalf("after Once(error) fired, ListenerCount(error) = %d, want 0", s.ListenerCount("error"))
+		}
+
+		// offset: null in CONNECT auth must NOT trigger recovery (matching official namespace.ts:391-392).
+		c2, _ := dialSocketIOWS(t, ts.URL, "")
+		defer c2.conn.CloseNow()
+		ack := c2.connectMain(`{"pid":"` + s.pid + `","offset":null}`)
+		var out struct {
+			SID string `json:"sid"`
+		}
+		_ = json.Unmarshal([]byte(ack[2:]), &out)
+		if out.SID == s.ID() {
+			t.Fatalf("CONNECT with offset:null unexpectedly recovered original sid %s", out.SID)
+		}
+	}
+}
+
 var _ = json.Marshal

@@ -1,7 +1,9 @@
 package socketio
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -192,16 +194,54 @@ func EncodeClusterMessage(msg ClusterMessage) ([]byte, error) {
 	return json.Marshal(msg)
 }
 
+func (t MessageType) valid() bool {
+	switch t {
+	case MsgInitialHeartbeat,
+		MsgHeartbeat,
+		MsgBroadcast,
+		MsgSocketsJoin,
+		MsgSocketsLeave,
+		MsgDisconnectSockets,
+		MsgFetchSockets,
+		MsgServerSideEmit,
+		MsgAdapterClose,
+		MsgFetchSocketsResponse,
+		MsgServerSideEmitReply,
+		MsgBroadcastClientCount,
+		MsgBroadcastAck:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t MessageType) validResponse() bool {
+	switch t {
+	case MsgFetchSocketsResponse,
+		MsgServerSideEmitReply,
+		MsgBroadcastClientCount,
+		MsgBroadcastAck:
+		return true
+	default:
+		return false
+	}
+}
+
 // DecodeClusterMessage unmarshals a ClusterMessage from JSON bytes.
 func DecodeClusterMessage(data []byte) (ClusterMessage, error) {
-	var msg ClusterMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ClusterMessage{}, errors.New("socketio: invalid cluster message")
+	}
+	var msg *ClusterMessage
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return ClusterMessage{}, err
 	}
-	if msg.NSP == "" {
-		msg.NSP = "/"
+	if msg == nil || !msg.Type.valid() || msg.UID == "" {
+		return ClusterMessage{}, errors.New("socketio: invalid cluster message fields")
 	}
-	return msg, nil
+	msg.NSP = NormalizeNamespace(msg.NSP)
+	return *msg, nil
 }
 
 // EncodeClusterResponse marshals a ClusterResponse to JSON bytes.
@@ -214,14 +254,19 @@ func EncodeClusterResponse(resp ClusterResponse) ([]byte, error) {
 
 // DecodeClusterResponse unmarshals a ClusterResponse from JSON bytes.
 func DecodeClusterResponse(data []byte) (ClusterResponse, error) {
-	var resp ClusterResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ClusterResponse{}, errors.New("socketio: invalid cluster response")
+	}
+	var resp *ClusterResponse
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
 		return ClusterResponse{}, err
 	}
-	if resp.NSP == "" {
-		resp.NSP = "/"
+	if resp == nil || !resp.Type.validResponse() || resp.UID == "" {
+		return ClusterResponse{}, errors.New("socketio: invalid cluster response fields")
 	}
-	return resp, nil
+	resp.NSP = NormalizeNamespace(resp.NSP)
+	return *resp, nil
 }
 
 // PubSubBroadcastChannel returns the Redis Pub/Sub broadcast channel for prefix and namespace.

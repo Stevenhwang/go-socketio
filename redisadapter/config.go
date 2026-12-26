@@ -68,6 +68,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.XReadBlock <= 0 {
 		c.XReadBlock = DefaultXReadBlock
+	} else if c.XReadBlock < time.Millisecond {
+		// go-redis truncates sub-millisecond Block to BLOCK 0 (infinite block); clamp to 1ms.
+		c.XReadBlock = time.Millisecond
 	}
 	if c.XReadCount <= 0 {
 		c.XReadCount = DefaultXReadCount

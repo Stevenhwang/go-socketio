@@ -17,6 +17,7 @@ import (
 const (
 	wsWriteTimeout     = 15 * time.Second
 	wsGracefulDrainMax = 200 * time.Millisecond
+	wsHighWaterMark    = 64
 )
 
 type wsFrame struct {
@@ -30,17 +31,22 @@ type wsTransport struct {
 	supportsBinary      bool
 	maxPayload          int64
 	maxPayloadUnlimited bool
-	writeCh             chan wsFrame
-	drainReqCh          chan chan struct{}
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	done                chan struct{}
-	readerOnce          sync.Once
-	closeOnce           sync.Once
-	writable            atomic.Bool
-	pending             atomic.Int32
-	closed              atomic.Bool
-	state               atomic.Int32
+
+	writeMu      sync.Mutex
+	writeQueue   []wsFrame
+	drainWaiters []chan struct{}
+	writeSignal  chan struct{}
+
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	readerOnce    sync.Once
+	readerStarted atomic.Bool
+	closeOnce     sync.Once
+	writable      atomic.Bool
+	pending       atomic.Int32
+	closed        atomic.Bool
+	state         atomic.Int32
 
 	onPacket   func(t *wsTransport, pkt Packet)
 	onError    func(t *wsTransport, err error)
@@ -62,8 +68,7 @@ func newWSTransport(
 		supportsBinary:      supportsBinary,
 		maxPayload:          maxPayload,
 		maxPayloadUnlimited: maxPayloadUnlimited,
-		writeCh:             make(chan wsFrame, 128),
-		drainReqCh:          make(chan chan struct{}, 4),
+		writeSignal:         make(chan struct{}, 1),
 		ctx:                 ctx,
 		cancel:              cancel,
 		done:                make(chan struct{}),
@@ -82,6 +87,7 @@ func newWSTransport(
 // (such as an immediate 2probe) cannot be dropped.
 func (t *wsTransport) startReader() {
 	t.readerOnce.Do(func() {
+		t.readerStarted.Store(true)
 		go t.readerLoop()
 	})
 }
@@ -92,6 +98,22 @@ func (t *wsTransport) ReadyState() TransportState { return TransportState(t.stat
 func (t *wsTransport) IsWritable() bool           { return !t.closed.Load() && t.writable.Load() }
 func (t *wsTransport) isWritable() bool           { return t.IsWritable() }
 
+func (t *wsTransport) signalWriter() {
+	select {
+	case t.writeSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (t *wsTransport) notifyDrainedLocked() {
+	if len(t.writeQueue) == 0 && t.pending.Load() == 0 && len(t.drainWaiters) > 0 {
+		for _, ch := range t.drainWaiters {
+			close(ch)
+		}
+		t.drainWaiters = nil
+	}
+}
+
 func (t *wsTransport) Send(packets []Packet) error {
 	return t.SendWithCallback(packets, nil)
 }
@@ -101,6 +123,10 @@ func (t *wsTransport) SendWithCallback(packets []Packet, onLastSent func(Transpo
 		return ErrTransportClosed
 	}
 	n := len(packets)
+	if n == 0 {
+		return nil
+	}
+	frames := make([]wsFrame, 0, n)
 	for i, pkt := range packets {
 		text, bin, isBin, err := EncodePacket(pkt, t.supportsBinary)
 		if err != nil {
@@ -115,17 +141,21 @@ func (t *wsTransport) SendWithCallback(packets []Packet, onLastSent func(Transpo
 		if i == n-1 && onLastSent != nil {
 			frame.onSent = onLastSent
 		}
-		t.pending.Add(1)
-		if int(t.pending.Load()) >= cap(t.writeCh)/2 {
-			t.writable.Store(false)
-		}
-		select {
-		case t.writeCh <- frame:
-		case <-t.ctx.Done():
-			t.pending.Add(-1)
-			return ErrTransportClosed
-		}
+		frames = append(frames, frame)
 	}
+
+	t.writeMu.Lock()
+	if t.closed.Load() {
+		t.writeMu.Unlock()
+		return ErrTransportClosed
+	}
+	t.writeQueue = append(t.writeQueue, frames...)
+	newPending := t.pending.Add(int32(len(frames)))
+	if int(newPending) >= wsHighWaterMark {
+		t.writable.Store(false)
+	}
+	t.writeMu.Unlock()
+	t.signalWriter()
 	return nil
 }
 
@@ -133,18 +163,21 @@ func (t *wsTransport) waitForDrain(timeout time.Duration) {
 	if t.closed.Load() {
 		return
 	}
-	drained := make(chan struct{}, 1)
-	select {
-	case t.drainReqCh <- drained:
-	case <-t.ctx.Done():
-		return
-	case <-time.After(timeout):
+	drained := make(chan struct{})
+	t.writeMu.Lock()
+	if t.closed.Load() || (len(t.writeQueue) == 0 && t.pending.Load() == 0) {
+		t.writeMu.Unlock()
 		return
 	}
+	t.drainWaiters = append(t.drainWaiters, drained)
+	t.writeMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-drained:
 	case <-t.ctx.Done():
-	case <-time.After(timeout):
+	case <-timer.C:
 	}
 }
 
@@ -157,76 +190,119 @@ func (t *wsTransport) Close(discard bool) error {
 		t.closed.Store(true)
 		t.state.Store(int32(TransportClosed))
 		t.writable.Store(false)
+
+		// Discard queued frames and wake any drain waiters immediately.
+		t.writeMu.Lock()
+		t.writeQueue = nil
+		for _, ch := range t.drainWaiters {
+			close(ch)
+		}
+		t.drainWaiters = nil
+		t.writeMu.Unlock()
+
 		status := websocket.StatusNormalClosure
 		if discard {
 			status = websocket.StatusGoingAway
 		}
+
+		// When discarding or when no readerLoop is running (e.g. rejected upgrade),
+		// cancel immediately and close the underlying connection without blocking on
+		// coder/websocket's 5s waitCloseHandshake/waitGoroutines deadlock.
+		if discard || !t.readerStarted.Load() {
+			t.cancel()
+			_ = t.conn.CloseNow()
+			close(t.done)
+			return
+		}
+
 		done := make(chan struct{})
 		go func() {
 			_ = t.conn.Close(status, "")
 			close(done)
 		}()
+		timer := time.NewTimer(200 * time.Millisecond)
 		select {
 		case <-done:
-		case <-time.After(200 * time.Millisecond):
-			_ = t.conn.CloseNow()
+			timer.Stop()
+		case <-timer.C:
 		}
+		// Cancel BEFORE CloseNow so readerLoop's Read(t.ctx) releases coder/websocket's readMu
+		// and CloseNow cannot block in waitGoroutines waiting on Close's waitCloseHandshake.
 		t.cancel()
+		_ = t.conn.CloseNow()
 		close(t.done)
 	})
 	return nil
 }
 
-func (t *wsTransport) writerLoop() {
-	inFlight := false
-	var drainPending []chan struct{}
-	notifyDrainedIfIdle := func() {
-		if !inFlight && len(t.writeCh) == 0 && len(drainPending) > 0 {
-			for _, ch := range drainPending {
-				close(ch)
-			}
-			drainPending = drainPending[:0]
-		}
+func (t *wsTransport) popFrame() (wsFrame, bool) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if len(t.writeQueue) == 0 {
+		return wsFrame{}, false
 	}
+	f := t.writeQueue[0]
+	// Clear reference to allow GC and avoid unbounded backing array retention.
+	t.writeQueue[0] = wsFrame{}
+	t.writeQueue = t.writeQueue[1:]
+	if len(t.writeQueue) == 0 {
+		t.writeQueue = nil
+	}
+	return f, true
+}
 
+func (t *wsTransport) writerLoop() {
 	for {
-		notifyDrainedIfIdle()
-		select {
-		case <-t.ctx.Done():
-			for _, ch := range drainPending {
-				close(ch)
-			}
-			return
-		case ch := <-t.drainReqCh:
-			if !inFlight && len(t.writeCh) == 0 {
-				close(ch)
-			} else {
-				drainPending = append(drainPending, ch)
-			}
-		case frame := <-t.writeCh:
-			inFlight = true
-			writeCtx, cancel := context.WithTimeout(t.ctx, wsWriteTimeout)
-			err := t.conn.Write(writeCtx, frame.msgType, frame.payload)
-			cancel()
-			if err != nil {
-				inFlight = false
-				t.pending.Add(-1)
-				if !t.closed.Load() && t.onError != nil {
-					t.onError(t, err)
-				}
-				_ = t.Close(true)
+		t.writeMu.Lock()
+		t.notifyDrainedLocked()
+		hasNext := len(t.writeQueue) > 0
+		t.writeMu.Unlock()
+
+		if !hasNext {
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-t.writeSignal:
 				continue
 			}
-			if frame.onSent != nil {
-				frame.onSent(t)
+		}
+
+		frame, ok := t.popFrame()
+		if !ok {
+			continue
+		}
+		if t.ctx.Err() != nil {
+			t.pending.Add(-1)
+			return
+		}
+
+		writeCtx, cancel := context.WithTimeout(t.ctx, wsWriteTimeout)
+		err := t.conn.Write(writeCtx, frame.msgType, frame.payload)
+		cancel()
+
+		if err != nil {
+			t.pending.Add(-1)
+			if !t.closed.Load() && t.onError != nil {
+				t.onError(t, err)
 			}
-			inFlight = false
-			if int(t.pending.Add(-1)) < cap(t.writeCh)/2 && !t.closed.Load() {
-				if !t.writable.Load() {
-					t.writable.Store(true)
-					if t.onWritable != nil {
-						t.onWritable(t)
-					}
+			_ = t.Close(true)
+			return
+		}
+		if frame.onSent != nil {
+			frame.onSent(t)
+		}
+		rem := t.pending.Add(-1)
+
+		t.writeMu.Lock()
+		t.notifyDrainedLocked()
+		idle := len(t.writeQueue) == 0
+		t.writeMu.Unlock()
+
+		if !t.closed.Load() && (idle || int(rem) < wsHighWaterMark) {
+			if !t.writable.Load() {
+				t.writable.Store(true)
+				if t.onWritable != nil {
+					t.onWritable(t)
 				}
 			}
 		}

@@ -542,3 +542,50 @@ func TestBinaryExtractionNonStringMapKeys(t *testing.T) {
 		t.Fatalf("cyclic map[int]any err = %v, want ErrMaxDepthExceeded", err)
 	}
 }
+
+func TestBatch4BinaryArrayShadowingAndStringOption(t *testing.T) {
+	// 1. Fixed-size array [2][]byte extracts binary attachments.
+	encArr, err := EncodeEventPacket("/", false, 0, "ev", []any{[2][]byte{{1, 2}, {3, 4}}}, ParserConfig{})
+	if err != nil || len(encArr.Binaries) != 2 {
+		t.Fatalf("[2][]byte = (%q, bins=%#v, err=%v), want 2 binaries", encArr.Header, encArr.Binaries, err)
+	}
+	wantArr := `52-["ev",[{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]]`
+	if encArr.Header != wantArr {
+		t.Fatalf("[2][]byte header = %q, want %q", encArr.Header, wantArr)
+	}
+
+	// 2. Embedded struct field shadowing: outer Derived.Data []byte shadows Base.Data string.
+	type baseShadow struct {
+		Data string `json:"data"`
+	}
+	type derivedShadow struct {
+		Data []byte `json:"data"`
+		baseShadow
+	}
+	encShadow, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		derivedShadow{Data: []byte{9, 8, 7}, baseShadow: baseShadow{Data: "base"}},
+	}, ParserConfig{})
+	if err != nil || len(encShadow.Binaries) != 1 || !bytes.Equal(encShadow.Binaries[0], []byte{9, 8, 7}) {
+		t.Fatalf("shadowed struct = (%q, bins=%#v, err=%v), want Derived.Data extracted", encShadow.Header, encShadow.Binaries, err)
+	}
+	wantShadow := `51-["ev",{"data":{"_placeholder":true,"num":0}}]`
+	if encShadow.Header != wantShadow {
+		t.Fatalf("shadowed struct header = %q, want %q", encShadow.Header, wantShadow)
+	}
+
+	// 3. json:",string" on non-scalar map field is ignored (matching Go encoding/json).
+	type strOptStruct struct {
+		Bin []byte         `json:"bin"`
+		M   map[string]int `json:"m,string"`
+	}
+	encStrOpt, err := EncodeEventPacket("/", false, 0, "ev", []any{
+		strOptStruct{Bin: []byte{1}, M: map[string]int{"a": 1}},
+	}, ParserConfig{})
+	if err != nil || len(encStrOpt.Binaries) != 1 {
+		t.Fatalf("strOptStruct = (%q, bins=%#v, err=%v)", encStrOpt.Header, encStrOpt.Binaries, err)
+	}
+	wantStrOpt := `51-["ev",{"bin":{"_placeholder":true,"num":0},"m":{"a":1}}]`
+	if encStrOpt.Header != wantStrOpt {
+		t.Fatalf("strOptStruct header = %q, want %q", encStrOpt.Header, wantStrOpt)
+	}
+}

@@ -23,6 +23,7 @@ type Namespace struct {
 	connHandlers        []func(*Socket)
 	serverSideListeners map[string][]serverSideListener
 	sockets             map[string]*Socket
+	pendingRecoveryPIDs map[string]struct{}
 	cleanupEmpty        *bool
 
 	adapter Adapter
@@ -43,7 +44,8 @@ func newNamespace(name string, srv *Server) *Namespace {
 	adapterFac := srv.Adapter()
 	if adapterFac != nil {
 		nsp.adapter = adapterFac(nsp)
-	} else {
+	}
+	if nsp.adapter == nil {
 		nsp.adapter = NewMemoryAdapter(nsp)
 	}
 	if srv == nil || srv.isOpen() {
@@ -305,7 +307,35 @@ func (n *Namespace) tryRestoreSession(pid, offset string) (*RestoredSession, boo
 	return store.RestoreSession(pid, offset)
 }
 
+// claimRecoveryPID atomically reserves pid for an in-flight recovery handshake so two
+// concurrent reconnects with the same pid cannot both restore into duplicate sockets sharing one sid.
+func (n *Namespace) claimRecoveryPID(pid string) bool {
+	if pid == "" {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.pendingRecoveryPIDs == nil {
+		n.pendingRecoveryPIDs = make(map[string]struct{})
+	}
+	if _, exists := n.pendingRecoveryPIDs[pid]; exists {
+		return false
+	}
+	n.pendingRecoveryPIDs[pid] = struct{}{}
+	return true
+}
+
+func (n *Namespace) releaseRecoveryPID(pid string) {
+	if pid == "" {
+		return
+	}
+	n.mu.Lock()
+	delete(n.pendingRecoveryPIDs, pid)
+	n.mu.Unlock()
+}
+
 func (n *Namespace) tryConsumeSession(pid string) {
+	defer n.releaseRecoveryPID(pid)
 	if consumer, ok := n.getAdapter().(SessionConsumer); ok {
 		_ = consumer.DeleteSession(pid)
 	}

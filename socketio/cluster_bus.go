@@ -3,8 +3,26 @@ package socketio
 import (
 	"context"
 	"encoding/json"
+	"runtime"
+	"strings"
 	"sync"
 )
+
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	s := string(buf[:n])
+	const prefix = "goroutine "
+	if !strings.HasPrefix(s, prefix) {
+		return 0
+	}
+	s = s[len(prefix):]
+	var id uint64
+	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		id = id*10 + uint64(s[i]-'0')
+	}
+	return id
+}
 
 // ClusterSubscriber receives incoming cluster messages and responses from other nodes
 // or standalone emitters.
@@ -54,6 +72,46 @@ type busSubscription struct {
 	stopCh chan struct{}
 	once   sync.Once
 	wg     sync.WaitGroup
+
+	cbMu   sync.Mutex
+	cbGIDs []uint64
+}
+
+func (s *busSubscription) invokeCallback(fn func()) {
+	gid := currentGoroutineID()
+	s.cbMu.Lock()
+	s.cbGIDs = append(s.cbGIDs, gid)
+	s.cbMu.Unlock()
+	defer func() {
+		s.cbMu.Lock()
+		for i, id := range s.cbGIDs {
+			if id == gid {
+				s.cbGIDs = append(s.cbGIDs[:i], s.cbGIDs[i+1:]...)
+				break
+			}
+		}
+		s.cbMu.Unlock()
+	}()
+	fn()
+}
+
+func (s *busSubscription) isCurrentGoroutineInCallback() bool {
+	s.cbMu.Lock()
+	if len(s.cbGIDs) == 0 {
+		s.cbMu.Unlock()
+		return false
+	}
+	s.cbMu.Unlock()
+
+	cur := currentGoroutineID()
+	s.cbMu.Lock()
+	defer s.cbMu.Unlock()
+	for _, id := range s.cbGIDs {
+		if id == cur {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *busSubscription) close() {
@@ -71,12 +129,12 @@ func (s *busSubscription) run() {
 			if env.isResponse {
 				if env.targetUID == "" || env.targetUID == s.uid {
 					if s.onResponse != nil {
-						s.onResponse(env.resp)
+						s.invokeCallback(func() { s.onResponse(env.resp) })
 					}
 				}
 			} else {
 				if s.onMessage != nil {
-					s.onMessage(env.msg)
+					s.invokeCallback(func() { s.onMessage(env.msg) })
 				}
 			}
 		}
@@ -94,6 +152,7 @@ type PeerCounter interface {
 type InMemoryClusterBus struct {
 	mu           sync.RWMutex
 	subs         map[string]map[string]*busSubscription // nsp -> uid -> sub
+	subEpochs    map[string]uint64                      // nsp + "\x00" + uid -> unsubscribe generation
 	closed       bool
 	publishErr   error
 	offsetMu     sync.Mutex
@@ -104,7 +163,8 @@ type InMemoryClusterBus struct {
 // NewInMemoryClusterBus creates an empty in-memory cluster message bus.
 func NewInMemoryClusterBus() *InMemoryClusterBus {
 	return &InMemoryClusterBus{
-		subs: make(map[string]map[string]*busSubscription),
+		subs:      make(map[string]map[string]*busSubscription),
+		subEpochs: make(map[string]uint64),
 	}
 }
 
@@ -148,29 +208,44 @@ func (b *InMemoryClusterBus) Subscribe(
 	onMessage func(msg ClusterMessage),
 	onResponse func(resp ClusterResponse),
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	norm := NormalizeNamespace(nsp)
+	key := norm + "\x00" + uid
 
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return ErrSocketClosed
 	}
+	epoch := b.subEpochs[key]
 	var old *busSubscription
-	if b.subs[norm] == nil {
-		b.subs[norm] = make(map[string]*busSubscription)
-	}
-	if existing, exists := b.subs[norm][uid]; exists {
-		old = existing
-		delete(b.subs[norm], uid)
+	var selfReplaced bool
+	if byUID := b.subs[norm]; byUID != nil {
+		if existing, exists := byUID[uid]; exists {
+			old = existing
+			delete(byUID, uid)
+			if len(byUID) == 0 {
+				delete(b.subs, norm)
+			}
+			if existing.isCurrentGoroutineInCallback() {
+				// Replacing the active subscription synchronously from inside its own callback:
+				// close it without waiting on its wg to avoid self-deadlock.
+				selfReplaced = true
+			}
+		}
 	}
 	b.mu.Unlock()
 
 	if old != nil {
 		old.close()
-		old.wg.Wait()
+		if !selfReplaced {
+			old.wg.Wait()
+		}
 	}
 
 	sub := &busSubscription{
@@ -187,20 +262,33 @@ func (b *InMemoryClusterBus) Subscribe(
 		b.mu.Unlock()
 		return ErrSocketClosed
 	}
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	// If a concurrent Unsubscribe ran while we waited for old.wg.Wait(), honor it
+	// instead of installing a zombie subscription after Unsubscribe returned.
+	if b.subEpochs[key] != epoch {
+		b.mu.Unlock()
+		return nil
+	}
 	if b.subs[norm] == nil {
 		b.subs[norm] = make(map[string]*busSubscription)
 	}
+	var extraOld *busSubscription
 	if existing, exists := b.subs[norm][uid]; exists {
-		existing.close()
-		old = existing
+		extraOld = existing
 	}
 	b.subs[norm][uid] = sub
 	sub.wg.Add(1)
 	b.subWaitGroup.Add(1)
 	b.mu.Unlock()
 
-	if old != nil {
-		old.wg.Wait()
+	if extraOld != nil {
+		extraOld.close()
+		if !extraOld.isCurrentGoroutineInCallback() {
+			extraOld.wg.Wait()
+		}
 	}
 
 	go func() {
@@ -213,8 +301,16 @@ func (b *InMemoryClusterBus) Subscribe(
 
 // Unsubscribe removes a node subscriber from the given namespace and waits for its delivery goroutine to stop.
 func (b *InMemoryClusterBus) Unsubscribe(ctx context.Context, uid string, nsp string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	norm := NormalizeNamespace(nsp)
+	key := norm + "\x00" + uid
 	b.mu.Lock()
+	if b.subEpochs == nil {
+		b.subEpochs = make(map[string]uint64)
+	}
+	b.subEpochs[key]++
 	var target *busSubscription
 	if byUID, ok := b.subs[norm]; ok {
 		if sub, exists := byUID[uid]; exists {
@@ -229,6 +325,9 @@ func (b *InMemoryClusterBus) Unsubscribe(ctx context.Context, uid string, nsp st
 
 	if target != nil {
 		target.close()
+		if target.isCurrentGoroutineInCallback() {
+			return nil
+		}
 		done := make(chan struct{})
 		go func() {
 			target.wg.Wait()
@@ -237,6 +336,7 @@ func (b *InMemoryClusterBus) Unsubscribe(ctx context.Context, uid string, nsp st
 		select {
 		case <-done:
 		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	return nil
@@ -343,8 +443,12 @@ func (b *InMemoryClusterBus) Close() error {
 	}
 	b.closed = true
 	all := make([]*busSubscription, 0)
+	selfInCallback := false
 	for _, byUID := range b.subs {
 		for _, sub := range byUID {
+			if sub.isCurrentGoroutineInCallback() {
+				selfInCallback = true
+			}
 			all = append(all, sub)
 		}
 	}
@@ -354,7 +458,9 @@ func (b *InMemoryClusterBus) Close() error {
 	for _, sub := range all {
 		sub.close()
 	}
-	b.subWaitGroup.Wait()
+	if !selfInCallback {
+		b.subWaitGroup.Wait()
+	}
 	return nil
 }
 

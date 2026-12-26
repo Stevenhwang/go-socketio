@@ -21,6 +21,7 @@ type NamespaceMatcher func(name string, auth json.RawMessage) bool
 type ParentNamespace struct {
 	server          *Server
 	matchFn         NamespaceMatcher
+	isRegExp        bool
 	cleanupEmpty    bool
 	cleanupEmptySet bool
 
@@ -176,6 +177,11 @@ func (s *Server) isOpen() bool {
 func (s *Server) bindEngine(eio *engineio.Server) {
 	eio.OnConnection(func(eioSock *engineio.Socket) {
 		c := newClient(s, eioSock)
+		c.onCloseHook = func() {
+			s.mu.Lock()
+			delete(s.clients, c)
+			s.mu.Unlock()
+		}
 		s.mu.Lock()
 		s.clients[c] = struct{}{}
 		s.mu.Unlock()
@@ -184,6 +190,11 @@ func (s *Server) bindEngine(eio *engineio.Server) {
 			delete(s.clients, c)
 			s.mu.Unlock()
 		})
+		if eioSock.ReadyState() == engineio.StateClosed {
+			s.mu.Lock()
+			delete(s.clients, c)
+			s.mu.Unlock()
+		}
 	})
 }
 
@@ -303,16 +314,22 @@ func (s *Server) SetAdapter(fac AdapterFactory) {
 
 	for _, n := range nsps {
 		next := fac(n)
-		if !s.isOpen() {
-			if next != nil {
-				_ = next.Close()
-			}
+		if next == nil {
+			next = NewMemoryAdapter(n)
+		}
+		_ = next.Init()
+		var old Adapter
+		var installed bool
+		s.mu.Lock()
+		if s.isOpen() {
+			old = n.swapAdapter(next)
+			installed = true
+		}
+		s.mu.Unlock()
+		if !installed {
+			_ = next.Close()
 			continue
 		}
-		if next != nil {
-			_ = next.Init()
-		}
-		old := n.swapAdapter(next)
 		if old != nil {
 			_ = old.Close()
 		}
@@ -422,11 +439,13 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 	}
 	s.mu.RUnlock()
 
-	// Match official index.ts:813-818 outside Server.mu so matchFn and adapter.Init() never run under lock.
+	// Match official index.ts:813-818 outside Server.mu: Server.Of(name) only matches
+	// regex-based parent namespaces (OfRegExp), never function-based OfMatch whose matcher
+	// may depend on a real client auth payload.
 	var matchedParent *ParentNamespace
 	if norm != "/" {
 		for _, p := range parents {
-			if p.matchFn != nil && p.matchFn(norm, nil) {
+			if p.isRegExp && p.matchFn != nil && p.matchFn(norm, nil) {
 				matchedParent = p
 				break
 			}
@@ -462,13 +481,13 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 		return existing
 	}
 	s.namespaces[norm] = nsp
-	s.mu.Unlock()
-
 	if matchedParent != nil {
 		matchedParent.mu.Lock()
 		matchedParent.children[norm] = nsp
 		matchedParent.mu.Unlock()
 	}
+	s.mu.Unlock()
+
 	for _, fn := range onConn {
 		nsp.OnConnection(fn)
 	}
@@ -482,9 +501,13 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 // OfRegExp registers a dynamic parent namespace matching any namespace name against re.
 // Optional onConn callbacks are registered immediately on the parent namespace.
 func (s *Server) OfRegExp(re *regexp.Regexp, onConn ...func(*Socket)) *ParentNamespace {
-	return s.OfMatch(func(name string, _ json.RawMessage) bool {
+	p := s.OfMatch(func(name string, _ json.RawMessage) bool {
 		return re != nil && re.MatchString(name)
 	}, onConn...)
+	s.mu.Lock()
+	p.isRegExp = true
+	s.mu.Unlock()
+	return p
 }
 
 // OfMatch registers a dynamic parent namespace whose match function authorizes child namespace creation.
@@ -548,11 +571,10 @@ func (s *Server) getOrCreateNamespace(norm string, auth json.RawMessage) *Namesp
 				return existing
 			}
 			s.namespaces[norm] = child
-			s.mu.Unlock()
-
 			p.mu.Lock()
 			p.children[norm] = child
 			p.mu.Unlock()
+			s.mu.Unlock()
 
 			s.rc.logger.Debug("socketio: dynamic namespace created", "nsp", norm)
 			s.fireNewNamespace(child)

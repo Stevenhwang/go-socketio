@@ -145,6 +145,26 @@ func (s *Server) RunHTTPMiddlewares(w http.ResponseWriter, r *http.Request) bool
 	return false
 }
 
+func (s *Server) isClosed() bool {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	return closed
+}
+
+// addWG increments s.wg under s.mu only while the server is open, preventing
+// WaitGroup Add/Wait races against concurrent Shutdown calls.
+func (s *Server) addWG() bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	return true
+}
+
 // Reset clears the closed flag after a prior Shutdown/Close so the Server handler can be reused.
 func (s *Server) Reset() {
 	s.mu.Lock()
@@ -500,7 +520,10 @@ func (s *Server) destroyUpgradeConnection(w http.ResponseWriter, r *http.Request
 	if len(cfg) > 0 {
 		serverRC = cfg[0]
 	}
-	s.wg.Add(1)
+	if !s.addWG() {
+		_ = conn.Close()
+		return
+	}
 	var closeOnce sync.Once
 	closeConn := func() {
 		closeOnce.Do(func() {
@@ -590,10 +613,6 @@ func (s *Server) handlePollingRequest(w http.ResponseWriter, r *http.Request, si
 		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadHandshakeMethod, "", map[string]any{"method": r.Method}))
 		return
 	}
-	if eioParam != "4" {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam}))
-		return
-	}
 	if rc.cfg.AllowRequestWithContext != nil {
 		reqCtx, cancel := s.requestContext(r)
 		err := rc.cfg.AllowRequestWithContext(reqCtx, r)
@@ -621,10 +640,20 @@ func (s *Server) handlePollingRequest(w http.ResponseWriter, r *http.Request, si
 			return
 		}
 	}
+	if eioParam != "4" {
+		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam}))
+		return
+	}
 
 	sock, err := s.createPollingSocket(r, rc)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil && s.Context().Err() == nil {
+			return
+		}
+		if errors.Is(err, ErrClosed) {
+			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
+			pe.Status = http.StatusServiceUnavailable
+			s.writeProtocolError(w, r, pe)
 			return
 		}
 		code := ErrCodeBadRequest
@@ -635,8 +664,11 @@ func (s *Server) handlePollingRequest(w http.ResponseWriter, r *http.Request, si
 		s.writeProtocolError(w, r, NewProtocolErrorWithContext(code, "Bad request", map[string]any{"name": errName, "error": err.Error()}))
 		return
 	}
-	s.servePollGet(w, r, sock, sock.id, true, rc)
+	// Match official engine.io/lib/socket.ts:148-155: arm pingIntervalTimer on open
+	// before writing the initial open response so client sleep(PING_INTERVAL+PING_TIMEOUT)
+	// never races ahead of the server's ping timeout timer.
 	sock.startHeartbeat()
+	s.servePollGet(w, r, sock, sock.id, true, rc)
 }
 
 func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Socket, cookieSID string, isInitial bool, cfg ...resolvedConfig) {
@@ -698,6 +730,9 @@ func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Sock
 			_ = sock.Disconnect(true)
 			return
 		}
+		if writeErr == nil {
+			sock.firePollPostWriteHooks(res.sentFns, true)
+		}
 		select {
 		case sock.pollDoneCh <- struct{}{}:
 		default:
@@ -710,7 +745,9 @@ func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Sock
 				if isInitial {
 					s.fireConnectionOnce(sock)
 				}
-				_ = s.writePollResponse(w, r, res.data, res.compressAllowed, cookieSID, isInitial || res.wasInitial)
+				if s.writePollResponse(w, r, res.data, res.compressAllowed, cookieSID, isInitial || res.wasInitial) == nil {
+					sock.firePollPostWriteHooks(res.sentFns, true)
+				}
 				select {
 				case sock.pollDoneCh <- struct{}{}:
 				default:
@@ -732,6 +769,9 @@ func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Sock
 				if isInitial && writeErr != nil {
 					_ = sock.Disconnect(true)
 					return
+				}
+				if writeErr == nil {
+					sock.firePollPostWriteHooks(res.sentFns, true)
 				}
 				select {
 				case sock.pollDoneCh <- struct{}{}:
@@ -809,15 +849,26 @@ func (s *Server) servePollPost(w http.ResponseWriter, r *http.Request, sock *Soc
 	rc := http.NewResponseController(w)
 	bodyTimeout := rcCfg.cfg.HTTPRequestBodyTimeout
 	if bodyTimeout > 0 {
+		var bodyTimerMu sync.Mutex
+		var bodyTimerDone bool
 		_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
 		timer := time.AfterFunc(bodyTimeout, func() {
+			bodyTimerMu.Lock()
+			if bodyTimerDone {
+				bodyTimerMu.Unlock()
+				return
+			}
 			bodyTimedOut.Store(true)
 			_ = rc.SetReadDeadline(time.Now())
 			_ = r.Body.Close()
+			bodyTimerMu.Unlock()
 		})
 		defer func() {
+			bodyTimerMu.Lock()
+			bodyTimerDone = true
 			timer.Stop()
 			_ = rc.SetReadDeadline(time.Time{})
+			bodyTimerMu.Unlock()
 		}()
 	}
 
@@ -946,8 +997,9 @@ func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, tr
 	validWSReq := r.Header.Get("Sec-WebSocket-Key") != ""
 
 	if sid == "" {
-		if eioParam != "4" {
-			pe := NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam})
+		if s.isClosed() {
+			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
+			pe.Status = http.StatusServiceUnavailable
 			s.fireConnError(r, pe)
 			abortUpgrade(w, pe)
 			return
@@ -982,6 +1034,12 @@ func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, tr
 				abortUpgrade(w, pe)
 				return
 			}
+		}
+		if eioParam != "4" {
+			pe := NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam})
+			s.fireConnError(r, pe)
+			abortUpgrade(w, pe)
+			return
 		}
 
 		reqCtx, reqCancel := s.requestContext(r)
@@ -1025,6 +1083,14 @@ func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, tr
 			}
 			s.fireInitialHeaders(h, r)
 			s.fireHeaders(h, r)
+		}
+
+		if s.isClosed() {
+			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
+			pe.Status = http.StatusServiceUnavailable
+			s.fireConnError(r, pe)
+			abortUpgrade(w, pe)
+			return
 		}
 
 		conn, err := acceptWebSocket(w, r, rc)

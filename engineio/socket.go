@@ -62,6 +62,7 @@ type pollGetResp struct {
 	compressAllowed bool
 	err             error
 	wasInitial      bool
+	sentFns         []func(Transport)
 }
 
 type sentCallbackEntry struct {
@@ -205,6 +206,7 @@ type Socket struct {
 	closeTimeoutTimer       *time.Timer
 	awaitingPong            bool
 	hasRefreshedPingTimeout bool
+	pingDeadline            time.Time
 	pollInitialDone         bool
 
 	// Owned exclusively by dispatchLoop()
@@ -278,9 +280,19 @@ func newSocket(id string, srv *Server, initReq *http.Request, tr Transport, supp
 		s.writable.Store(false)
 	}
 	go s.dispatchLoop()
-	// Add to server WaitGroup BEFORE launching s.run() to avoid WaitGroup/Wait race.
+	// Add to server WaitGroup under s.mu before launching s.run() to avoid WaitGroup/Wait race.
 	if s.server != nil {
-		s.server.wg.Add(1)
+		if !s.server.addWG() {
+			s.readyState.Store(int32(StateClosed))
+			s.writable.Store(false)
+			cancel()
+			if tr != nil {
+				_ = tr.Close(true)
+			}
+			s.closeDispatchQueue()
+			<-s.loopExited
+			return s
+		}
 	}
 	go s.run()
 	return s
@@ -774,19 +786,24 @@ func (s *Socket) dispatchLoop() {
 			s.cbMu.RLock()
 			msgFns := append([]func(Message){}, s.onMessageFns...)
 			pktFns := append([]func(Packet){}, s.onPacketFns...)
+			hbFns := append([]func(){}, s.onHeartbeatFns...)
 			s.cbMu.RUnlock()
 			for _, pkt := range ev.packets {
 				for _, pf := range pktFns {
 					pf(pkt)
 				}
-				if pkt.Type != PacketMessage {
-					continue
-				}
-				data := make([]byte, len(pkt.Data))
-				copy(data, pkt.Data)
-				msg := Message{Data: data, IsBinary: pkt.IsBinary}
-				for _, fn := range msgFns {
-					fn(msg)
+				switch pkt.Type {
+				case PacketMessage:
+					data := make([]byte, len(pkt.Data))
+					copy(data, pkt.Data)
+					msg := Message{Data: data, IsBinary: pkt.IsBinary}
+					for _, fn := range msgFns {
+						fn(msg)
+					}
+				case PacketPong:
+					for _, fn := range hbFns {
+						fn()
+					}
 				}
 			}
 			if ev.done != nil {
@@ -966,6 +983,9 @@ func (s *Socket) run() {
 				// Match official Engine.IO v4 (socket.ts:155): arm ONLY pingIntervalTimer on open;
 				// pingTimeoutTimer is started once the first ping ("2") packet is actually sent.
 				if s.rc.cfg.PingInterval > 0 {
+					if s.pingIntervalTimer != nil {
+						stopTimer(s.pingIntervalTimer)
+					}
 					s.pingIntervalTimer = time.NewTimer(s.rc.cfg.PingInterval)
 				}
 			}
@@ -995,10 +1015,12 @@ func (s *Socket) run() {
 					stopTimer(s.pingTimeoutTimer)
 				}
 				s.pingTimeoutTimer = time.NewTimer(s.rc.cfg.PingTimeout)
+				s.pingDeadline = time.Now().Add(s.rc.cfg.PingTimeout)
 			}
 
 		case <-pingTimeoutC:
 			s.pingTimeoutTimer = nil
+			s.pingDeadline = time.Time{}
 			if s.ReadyState() != StateOpen {
 				continue
 			}
@@ -1148,6 +1170,7 @@ func (s *Socket) handleCloseLocked(discard bool, reason CloseReason, errVal erro
 	s.closeDiscard = discard
 
 	if s.upgraded {
+		wasInitWS := s.initialWSPending
 		s.initialWSPending = false
 		if len(s.writeBuffer) > 0 {
 			entries := s.writeBuffer
@@ -1156,6 +1179,9 @@ func (s *Socket) handleCloseLocked(discard bool, reason CloseReason, errVal erro
 			var sentFns []func(Transport)
 			for i, e := range entries {
 				pkts[i] = e.pkt
+				if wasInitWS {
+					s.enqueueDispatch(dispatchEvent{kind: dispatchPacketCreate, pkt: e.pkt})
+				}
 				if e.onSent != nil {
 					sentFns = append(sentFns, e.onSent)
 				}
@@ -1228,14 +1254,21 @@ func classifyWSCloseErr(err error) (CloseReason, error) {
 }
 
 func (s *Socket) handlePollGetLocked(req pollGetWaiter) {
+	if s.awaitingPong && !s.pingDeadline.IsZero() && !time.Now().Before(s.pingDeadline) {
+		req.respCh <- pollGetResp{err: NewProtocolError(ErrCodeUnknownSID, "")}
+		s.finishCloseLocked(CloseReasonPingTimeout, nil)
+		return
+	}
 	if s.ReadyState() == StateClosed || s.pollingDiscarded || s.upgraded || s.Transport().Name() != TransportPolling {
 		req.respCh <- pollGetResp{err: ErrTransportClosed}
 		return
 	}
-	if s.activePoll != nil {
-		first := s.activePoll
-		s.activePoll = nil
-		s.deliverPollBatchLocked(first, []Packet{TextPacket(PacketClose, "")}, false, false, nil)
+	if s.activePoll != nil || s.pollFlushing {
+		if s.activePoll != nil {
+			first := s.activePoll
+			s.activePoll = nil
+			s.deliverPollBatchLocked(first, []Packet{TextPacket(PacketClose, "")}, false, false, nil)
+		}
 		req.respCh <- pollGetResp{err: NewProtocolError(ErrCodeBadRequest, "overlap from client")}
 		s.finishCloseLocked(CloseReasonTransportError, errors.New("overlap from client"))
 		return
@@ -1311,13 +1344,25 @@ func (s *Socket) deliverPollBatchLocked(waiter *pollGetWaiter, batch []Packet, c
 		data:            encoded,
 		compressAllowed: compressAllowed && waiter.compressCapable,
 		wasInitial:      wasInitial,
+		sentFns:         sentFns,
 	}
-	tr := s.Transport()
-	for _, fn := range sentFns {
-		fn(tr)
-	}
-	s.enqueueDispatch(dispatchEvent{kind: dispatchDrain})
 	return true
+}
+
+// firePollPostWriteHooks runs OnSent callbacks and queues dispatchDrain after the HTTP
+// long-polling response bytes have been written, matching official engine.io polling.ts:269-272.
+func (s *Socket) firePollPostWriteHooks(sentFns []func(Transport), emitDrain bool) {
+	tr := s.Transport()
+	if len(sentFns) > 0 {
+		go func() {
+			for _, fn := range sentFns {
+				fn(tr)
+			}
+		}()
+	}
+	if emitDrain {
+		s.enqueueDispatch(dispatchEvent{kind: dispatchDrain})
+	}
 }
 
 func (s *Socket) writePacketLocked(pkt Packet, compress bool, onSent func(Transport)) {
@@ -1392,14 +1437,55 @@ func (s *Socket) processIncomingPacketsLocked(packets []Packet, postResp chan er
 		}
 		return
 	}
-	var msgs []Packet
+	var orderedPkts []Packet // PacketMessage and PacketPong in exact wire order
 	var closeReceived bool
+	var invalidErr error
+	var invalidReason CloseReason
+
+	flushPrecedingMessages := func(notifyPostResp bool) bool {
+		if len(orderedPkts) == 0 {
+			if notifyPostResp && postResp != nil {
+				postResp <- nil
+			}
+			return s.ReadyState() != StateClosed
+		}
+		if postResp != nil {
+			doneCh := make(chan struct{})
+			s.enqueueDispatch(dispatchEvent{
+				kind:    dispatchPostBatch,
+				packets: orderedPkts,
+				done:    doneCh,
+			})
+			if notifyPostResp {
+				s.waitForDispatchBatchLocked(doneCh, postResp)
+				return false // postResp already answered
+			}
+			// Wait for preceding valid messages to dispatch before closing on invalid packet.
+			s.waitForDispatchDoneNoReply(doneCh)
+			return s.ReadyState() != StateClosed
+		}
+		for _, pkt := range orderedPkts {
+			if pkt.Type == PacketPong {
+				s.enqueueDispatch(dispatchEvent{kind: dispatchHeartbeat})
+			} else {
+				data := make([]byte, len(pkt.Data))
+				copy(data, pkt.Data)
+				s.enqueueDispatch(dispatchEvent{
+					kind: dispatchMessage,
+					msg:  Message{Data: data, IsBinary: pkt.IsBinary},
+				})
+			}
+		}
+		return s.ReadyState() != StateClosed
+	}
+
 	for _, pkt := range packets {
 		s.enqueueDispatch(dispatchEvent{kind: dispatchPacket, pkt: pkt})
 
 		if s.awaitingPong && !s.hasRefreshedPingTimeout && s.pingTimeoutTimer != nil {
 			s.hasRefreshedPingTimeout = true
 			s.pingTimeoutTimer.Reset(s.rc.cfg.PingTimeout)
+			s.pingDeadline = time.Now().Add(s.rc.cfg.PingTimeout)
 		}
 
 		switch pkt.Type {
@@ -1412,6 +1498,8 @@ func (s *Socket) processIncomingPacketsLocked(packets []Packet, postResp chan er
 			}
 			s.awaitingPong = false
 			s.hasRefreshedPingTimeout = false
+			s.pingDeadline = time.Time{}
+			s.pingDeadline = time.Time{}
 			if s.rc.cfg.PingInterval > 0 {
 				if s.pingIntervalTimer == nil {
 					s.pingIntervalTimer = time.NewTimer(s.rc.cfg.PingInterval)
@@ -1419,58 +1507,44 @@ func (s *Socket) processIncomingPacketsLocked(packets []Packet, postResp chan er
 					s.pingIntervalTimer.Reset(s.rc.cfg.PingInterval)
 				}
 			}
-			s.enqueueDispatch(dispatchEvent{kind: dispatchHeartbeat})
+			orderedPkts = append(orderedPkts, pkt)
 		case PacketPing:
-			if postResp != nil {
-				postResp <- ErrInvalidPacket
-			}
+			invalidReason = CloseReasonTransportError
+			invalidErr = errors.New("invalid heartbeat direction")
+		case PacketMessage:
+			orderedPkts = append(orderedPkts, pkt)
+		case PacketOpen, PacketNoop, PacketUpgrade:
+			// Official Engine.IO silently ignores client-sent open/noop/upgrade packets.
+			continue
+		default:
+			invalidReason = CloseReasonParseError
+			invalidErr = ErrInvalidPacket
+		}
+
+		if invalidErr != nil || closeReceived {
+			break
+		}
+	}
+
+	if invalidErr != nil {
+		flushPrecedingMessages(false)
+		if postResp != nil {
+			postResp <- ErrInvalidPacket
+		}
+		if invalidReason == CloseReasonTransportError && invalidErr.Error() == "invalid heartbeat direction" {
 			if s.activePoll != nil {
 				w := s.activePoll
 				s.activePoll = nil
 				s.deliverPollBatchLocked(w, []Packet{TextPacket(PacketClose, "")}, false, false, nil)
 			}
-			s.finishCloseLocked(CloseReasonTransportError, errors.New("invalid heartbeat direction"))
-			return
-		case PacketMessage:
-			msgs = append(msgs, pkt)
-		case PacketOpen, PacketNoop, PacketUpgrade:
-			// Official Engine.IO silently ignores client-sent open/noop/upgrade packets.
-			continue
-		default:
-			if postResp != nil {
-				postResp <- ErrInvalidPacket
-			}
-			s.finishCloseLocked(CloseReasonParseError, ErrInvalidPacket)
-			return
 		}
-
-		// Stop processing further packets after a close packet in the same polling POST.
-		if closeReceived {
-			break
-		}
+		s.finishCloseLocked(invalidReason, invalidErr)
+		return
 	}
 
-	if len(msgs) > 0 {
-		if postResp != nil {
-			doneCh := make(chan struct{})
-			s.enqueueDispatch(dispatchEvent{
-				kind:    dispatchPostBatch,
-				packets: msgs,
-				done:    doneCh,
-			})
-			s.waitForDispatchBatchLocked(doneCh, postResp)
-			if s.ReadyState() == StateClosed {
-				return
-			}
-		} else {
-			for _, pkt := range msgs {
-				data := make([]byte, len(pkt.Data))
-				copy(data, pkt.Data)
-				s.enqueueDispatch(dispatchEvent{
-					kind: dispatchMessage,
-					msg:  Message{Data: data, IsBinary: pkt.IsBinary},
-				})
-			}
+	if len(orderedPkts) > 0 {
+		if !flushPrecedingMessages(postResp != nil) {
+			return
 		}
 	} else if postResp != nil {
 		postResp <- nil
@@ -1483,6 +1557,94 @@ func (s *Socket) processIncomingPacketsLocked(packets []Packet, postResp chan er
 			s.deliverPollBatchLocked(w, []Packet{TextPacket(PacketNoop, "")}, false, false, nil)
 		}
 		s.finishCloseLocked(CloseReasonTransportClose, nil)
+	}
+}
+
+func (s *Socket) waitForDispatchDoneNoReply(doneCh <-chan struct{}) {
+	for {
+		var pingIntervalC <-chan time.Time
+		var pingTimeoutC <-chan time.Time
+		var upgradeTimeoutC <-chan time.Time
+		var closeTimeoutC <-chan time.Time
+		if s.pingIntervalTimer != nil {
+			pingIntervalC = s.pingIntervalTimer.C
+		}
+		if s.pingTimeoutTimer != nil {
+			pingTimeoutC = s.pingTimeoutTimer.C
+		}
+		if s.upgradeTimeoutTimer != nil {
+			upgradeTimeoutC = s.upgradeTimeoutTimer.C
+		}
+		if s.closeTimeoutTimer != nil {
+			closeTimeoutC = s.closeTimeoutTimer.C
+		}
+		select {
+		case <-doneCh:
+			return
+		case req := <-s.sendCh:
+			req.err <- s.handleSendLocked(req)
+		case req := <-s.closeCh:
+			req.err <- s.handleCloseLocked(req.discard, req.reason, req.errVal)
+			if s.ReadyState() == StateClosed {
+				return
+			}
+		case waiter := <-s.pollAbortCh:
+			if s.activePoll == waiter {
+				s.activePoll = nil
+			}
+		case <-s.pollDoneCh:
+			wasInitial := s.pollFlushing && !s.pollInitialDone
+			s.pollFlushing = false
+			if wasInitial {
+				s.pollInitialDone = true
+			}
+			s.updateWritableLocked()
+			if s.closeAfterFlush && s.ReadyState() == StateOpen {
+				s.pendingClose = false
+				s.closingPending = false
+				s.closeAfterFlush = false
+				s.finishCloseLocked(s.closeReason, s.closeErr)
+			}
+		case in := <-s.pollPacketCh:
+			s.handleWSPacketLocked(in)
+			if s.ReadyState() == StateClosed {
+				return
+			}
+		case wc := <-s.wsClosedCh:
+			if wc.fromUpgrade {
+				if s.upgradeWS == wc.ws {
+					s.cleanupUpgradeLocked()
+				}
+			} else if s.upgraded && s.Transport() == wc.ws {
+				reason, closeErr := classifyWSCloseErr(wc.err)
+				s.finishCloseLocked(reason, closeErr)
+				return
+			}
+		case ws := <-s.wsWritableCh:
+			if s.upgraded && s.Transport() == ws && s.ReadyState() == StateOpen {
+				s.writable.Store(ws.isWritable())
+			}
+		case <-pingIntervalC:
+			s.pingIntervalTimer = nil
+			if s.ReadyState() == StateOpen {
+				s.awaitingPong = true
+				s.hasRefreshedPingTimeout = false
+				s.writePacketLocked(TextPacket(PacketPing, ""), true, nil)
+			}
+		case <-pingTimeoutC:
+			s.pingTimeoutTimer = nil
+			if s.ReadyState() == StateOpen {
+				s.finishCloseLocked(CloseReasonPingTimeout, nil)
+				return
+			}
+		case <-upgradeTimeoutC:
+			s.upgradeTimeoutTimer = nil
+			s.cleanupUpgradeLocked()
+		case <-closeTimeoutC:
+			s.closeTimeoutTimer = nil
+			s.finishCloseLocked(s.closeReason, s.closeErr)
+			return
+		}
 	}
 }
 
@@ -1634,10 +1796,12 @@ func (s *Socket) waitForDispatchBatchLocked(doneCh <-chan struct{}, postResp cha
 						stopTimer(s.pingTimeoutTimer)
 					}
 					s.pingTimeoutTimer = time.NewTimer(s.rc.cfg.PingTimeout)
+					s.pingDeadline = time.Now().Add(s.rc.cfg.PingTimeout)
 				}
 			}
 		case <-pingTimeoutC:
 			s.pingTimeoutTimer = nil
+			s.pingDeadline = time.Time{}
 			if s.ReadyState() == StateOpen {
 				if s.activePoll != nil {
 					w := s.activePoll
@@ -1713,6 +1877,7 @@ func (s *Socket) handleWSPacketLocked(in wsInboundPacket) {
 			}
 			s.awaitingPong = false
 			s.hasRefreshedPingTimeout = false
+			s.pingDeadline = time.Time{}
 
 			s.transMu.Lock()
 			s.activeTr = oldWS
