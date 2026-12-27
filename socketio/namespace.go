@@ -167,6 +167,14 @@ func (n *Namespace) OnConnection(fn func(*Socket)) *Namespace {
 	return n
 }
 
+// OffConnection removes all connection callbacks registered on this namespace.
+func (n *Namespace) OffConnection() *Namespace {
+	n.mu.Lock()
+	n.onConnectionFns = nil
+	n.mu.Unlock()
+	return n
+}
+
 // OnServerSideEvent registers a listener for incoming serverSideEmit events from cluster peers
 // (matching namespace.ts:516-531, 596-598).
 func (n *Namespace) OnServerSideEvent(event string, fn EventHandler) *Namespace {
@@ -184,6 +192,12 @@ func (n *Namespace) OnServerSideEvent(event string, fn EventHandler) *Namespace 
 		}
 		fn(evArgs, ack)
 	})
+	return n
+}
+
+// OffServerSideEvent removes all serverSideEmit listeners registered for event on this namespace.
+func (n *Namespace) OffServerSideEvent(event string) *Namespace {
+	n.serverSideEmitter.offEvent(event)
 	return n
 }
 
@@ -227,6 +241,11 @@ func (n *Namespace) Emit(event string, args ...any) error {
 	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Emit(event, args...)
 }
 
+// EmitWithAck broadcasts an event to all connected clients in this namespace and waits for acknowledgements.
+func (n *Namespace) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).EmitWithAck(ctx, event, args...)
+}
+
 // Send emits a "message" event to all connected clients in this namespace (matching namespace.ts:489-494).
 func (n *Namespace) Send(args ...any) error {
 	return n.Emit("message", args...)
@@ -239,7 +258,7 @@ func (n *Namespace) Write(args ...any) error {
 
 // ServerSideEmit sends a message to other Socket.IO servers in the cluster (matching namespace.ts:536-549).
 func (n *Namespace) ServerSideEmit(event string, args ...any) error {
-	if isReservedEvent(event) {
+	if isServerReservedEvent(event) {
 		return ErrReservedEvent
 	}
 	pkt := make([]any, 0, 1+len(args))
@@ -251,7 +270,7 @@ func (n *Namespace) ServerSideEmit(event string, args ...any) error {
 // ServerSideEmitWithAck sends a message to cluster peers and waits for acknowledgements
 // (matching namespace.ts:569-587).
 func (n *Namespace) ServerSideEmitWithAck(ctx context.Context, event string, timeout time.Duration, args ...any) ([]any, error) {
-	if isReservedEvent(event) {
+	if isServerReservedEvent(event) {
 		return nil, ErrReservedEvent
 	}
 	if ctx == nil {
@@ -279,6 +298,9 @@ func (n *Namespace) onServerSideEmit(args []any) {
 		return
 	}
 	event := formatEventName(args[0])
+	if isServerReservedEvent(event) {
+		return
+	}
 	rest := args[1:]
 	var ack AckFunc
 	if len(rest) > 0 {
@@ -298,6 +320,11 @@ func (n *Namespace) AllSockets() (map[SocketID]struct{}, error) {
 // FetchSockets returns matching sockets in this namespace (matching namespace.ts:716-720).
 func (n *Namespace) FetchSockets() ([]*RemoteSocket, error) {
 	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).FetchSockets()
+}
+
+// FetchSocketsContext returns matching sockets in this namespace with cancellation via ctx.
+func (n *Namespace) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).FetchSocketsContext(ctx)
 }
 
 // SocketsJoin makes all sockets in this namespace join rooms (matching namespace.ts:738-742).

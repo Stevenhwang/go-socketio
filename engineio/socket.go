@@ -52,6 +52,9 @@ type Socket struct {
 
 	deferMessages   bool
 	pendingMessages []Message
+	extraOnMessage  []listenerEntry[func(Message)]
+	extraOnClose    []listenerEntry[func(CloseReason, error)]
+	nextListenerSeq uint64
 
 	// Public callbacks (Go-idiomatic typed handlers, invoked outside mu and cbMu).
 	OnOpen          func()
@@ -72,15 +75,22 @@ func (s *Socket) SetOnMessage(fn func(Message)) {
 	s.cbMu.Lock()
 	s.OnMessage = fn
 	var pending []Message
+	var extra []func(Message)
 	if fn != nil && s.deferMessages {
 		s.deferMessages = false
 		pending = s.pendingMessages
 		s.pendingMessages = nil
+		for _, e := range s.extraOnMessage {
+			extra = append(extra, e.fn)
+		}
 	}
 	s.cbMu.Unlock()
 	if fn != nil && len(pending) > 0 {
 		for _, m := range pending {
 			fn(m)
+			for _, efn := range extra {
+				efn(m)
+			}
 		}
 	}
 }
@@ -97,10 +107,19 @@ func (s *Socket) endDeferMessages() {
 	pending := s.pendingMessages
 	s.pendingMessages = nil
 	fn := s.OnMessage
+	var extra []func(Message)
+	for _, e := range s.extraOnMessage {
+		extra = append(extra, e.fn)
+	}
 	s.cbMu.Unlock()
-	if fn != nil && len(pending) > 0 {
+	if len(pending) > 0 {
 		for _, m := range pending {
-			fn(m)
+			if fn != nil {
+				fn(m)
+			}
+			for _, efn := range extra {
+				efn(m)
+			}
 		}
 	}
 }
@@ -117,6 +136,90 @@ func (s *Socket) setInternalOnClose(fn func(reason CloseReason, err error)) {
 	s.cbMu.Lock()
 	s.internalOnClose = fn
 	s.cbMu.Unlock()
+}
+
+type listenerEntry[T any] struct {
+	id uint64
+	fn T
+}
+
+// AddOnMessage registers an additive incoming message listener without clobbering existing listeners
+// (used by higher layers such as socketio.Server.Bind).
+func (s *Socket) AddOnMessage(fn func(Message)) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.cbMu.Lock()
+	s.nextListenerSeq++
+	id := s.nextListenerSeq
+	s.extraOnMessage = append(s.extraOnMessage, listenerEntry[func(Message)]{id: id, fn: fn})
+	var pending []Message
+	if s.deferMessages {
+		s.deferMessages = false
+		pending = s.pendingMessages
+		s.pendingMessages = nil
+	}
+	primary := s.OnMessage
+	existingExtra := make([]func(Message), 0, len(s.extraOnMessage))
+	for _, e := range s.extraOnMessage {
+		existingExtra = append(existingExtra, e.fn)
+	}
+	s.cbMu.Unlock()
+
+	if len(pending) > 0 {
+		for _, m := range pending {
+			if primary != nil {
+				primary(m)
+			}
+			for _, efn := range existingExtra {
+				efn(m)
+			}
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.cbMu.Lock()
+			for i, e := range s.extraOnMessage {
+				if e.id == id {
+					copy(s.extraOnMessage[i:], s.extraOnMessage[i+1:])
+					s.extraOnMessage[len(s.extraOnMessage)-1] = listenerEntry[func(Message)]{}
+					s.extraOnMessage = s.extraOnMessage[:len(s.extraOnMessage)-1]
+					break
+				}
+			}
+			s.cbMu.Unlock()
+		})
+	}
+}
+
+// AddOnClose registers an additive close listener without clobbering existing listeners.
+func (s *Socket) AddOnClose(fn func(reason CloseReason, err error)) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.cbMu.Lock()
+	s.nextListenerSeq++
+	id := s.nextListenerSeq
+	s.extraOnClose = append(s.extraOnClose, listenerEntry[func(CloseReason, error)]{id: id, fn: fn})
+	s.cbMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.cbMu.Lock()
+			for i, e := range s.extraOnClose {
+				if e.id == id {
+					copy(s.extraOnClose[i:], s.extraOnClose[i+1:])
+					s.extraOnClose[len(s.extraOnClose)-1] = listenerEntry[func(CloseReason, error)]{}
+					s.extraOnClose = s.extraOnClose[:len(s.extraOnClose)-1]
+					break
+				}
+			}
+			s.cbMu.Unlock()
+		})
+	}
 }
 
 // ClearCallbacks safely clears OnMessage and OnClose callbacks.
@@ -258,6 +361,13 @@ func (s *Socket) onPacket(pkt Packet) {
 
 	s.cbMu.RLock()
 	onMessageFn := s.OnMessage
+	var extraMsgFns []func(Message)
+	if len(s.extraOnMessage) > 0 {
+		extraMsgFns = make([]func(Message), len(s.extraOnMessage))
+		for i, e := range s.extraOnMessage {
+			extraMsgFns[i] = e.fn
+		}
+	}
 	s.cbMu.RUnlock()
 	onPacketFn := s.OnPacket
 	onHeartbeatFn := s.OnHeartbeat
@@ -307,16 +417,27 @@ func (s *Socket) onPacket(pkt Packet) {
 		msg := Message{Data: pkt.Data, IsBinary: pkt.IsBinary}
 		if onMessageFn != nil {
 			onMessageFn(msg)
-		} else {
+		}
+		for _, efn := range extraMsgFns {
+			efn(msg)
+		}
+		if onMessageFn == nil && len(extraMsgFns) == 0 {
 			s.cbMu.Lock()
 			if s.deferMessages {
 				s.pendingMessages = append(s.pendingMessages, msg)
 				s.cbMu.Unlock()
 			} else {
 				onMsg := s.OnMessage
+				var extra []func(Message)
+				for _, e := range s.extraOnMessage {
+					extra = append(extra, e.fn)
+				}
 				s.cbMu.Unlock()
 				if onMsg != nil {
 					onMsg(msg)
+				}
+				for _, efn := range extra {
+					efn(msg)
 				}
 			}
 		}
@@ -673,7 +794,7 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 					upgMu.Unlock()
 
 					s.mu.Lock()
-					if s.readyState == SocketReadyClosed {
+					if s.readyState == SocketReadyClosed || s.readyState == SocketReadyClosing {
 						s.upgrading = false
 						s.upgradeCancel = nil
 						s.mu.Unlock()
@@ -708,6 +829,10 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 					}
 
 					s.setTransport(newTrans)
+					if newTrans.ReadyState() == TransportReadyClosed {
+						s.onClose(CloseReasonTransportClose, nil)
+						return
+					}
 
 					s.mu.Lock()
 					isClosed := s.readyState == SocketReadyClosed
@@ -835,6 +960,13 @@ func (s *Socket) onClose(reason CloseReason, err error) {
 	s.cbMu.RLock()
 	onCloseFn := s.OnClose
 	internalOnClose := s.internalOnClose
+	var extraCloseFns []func(CloseReason, error)
+	if len(s.extraOnClose) > 0 {
+		extraCloseFns = make([]func(CloseReason, error), len(s.extraOnClose))
+		for i, e := range s.extraOnClose {
+			extraCloseFns[i] = e.fn
+		}
+	}
 	s.cbMu.RUnlock()
 
 	if internalOnClose != nil {
@@ -842,6 +974,9 @@ func (s *Socket) onClose(reason CloseReason, err error) {
 	}
 	if onCloseFn != nil {
 		onCloseFn(reason, err)
+	}
+	for _, fn := range extraCloseFns {
+		fn(reason, err)
 	}
 }
 
@@ -988,6 +1123,7 @@ func (s *Socket) getAvailableUpgrades(trans Transport) []string {
 func (s *Socket) Close(discard bool) {
 	s.mu.Lock()
 	if discard && (s.readyState == SocketReadyOpen || s.readyState == SocketReadyClosing) {
+		s.readyState = SocketReadyClosing
 		s.mu.Unlock()
 		s.closeTransport(true)
 		return

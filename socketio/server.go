@@ -635,10 +635,22 @@ func (s *Server) OnConnection(fn func(*Socket)) *Server {
 	return s
 }
 
+// OffConnection removes all connection handlers on the root "/" namespace.
+func (s *Server) OffConnection() *Server {
+	s.sockets.OffConnection()
+	return s
+}
+
 // OnServerSideEvent registers a listener on the root "/" namespace for incoming serverSideEmit events
 // (matching official io.on("event", fn), index.ts:1198-1202).
 func (s *Server) OnServerSideEvent(event string, fn EventHandler) *Server {
 	s.sockets.OnServerSideEvent(event, fn)
+	return s
+}
+
+// OffServerSideEvent removes serverSideEmit listeners for event on the root "/" namespace.
+func (s *Server) OffServerSideEvent(event string) *Server {
+	s.sockets.OffServerSideEvent(event)
 	return s
 }
 
@@ -654,6 +666,14 @@ func (s *Server) OnNewNamespace(fn func(*Namespace)) *Server {
 	return s
 }
 
+// OffNewNamespace removes all new_namespace callbacks on the root "/" namespace.
+func (s *Server) OffNewNamespace() *Server {
+	s.sockets.mu.Lock()
+	s.sockets.onNewNspFns = nil
+	s.sockets.mu.Unlock()
+	return s
+}
+
 // Root namespace convenience methods (delegating to s.sockets, matching index.ts:905-1185).
 
 func (s *Server) To(rooms ...Room) *BroadcastOperator        { return s.sockets.To(rooms...) }
@@ -664,10 +684,16 @@ func (s *Server) Volatile() *BroadcastOperator               { return s.sockets.
 func (s *Server) Local() *BroadcastOperator                  { return s.sockets.Local() }
 func (s *Server) Timeout(d time.Duration) *BroadcastOperator { return s.sockets.Timeout(d) }
 func (s *Server) Emit(event string, args ...any) error       { return s.sockets.Emit(event, args...) }
+func (s *Server) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
+	return s.sockets.EmitWithAck(ctx, event, args...)
+}
 func (s *Server) Send(args ...any) error                     { return s.sockets.Send(args...) }
 func (s *Server) Write(args ...any) error                    { return s.sockets.Write(args...) }
 func (s *Server) AllSockets() (map[SocketID]struct{}, error) { return s.sockets.AllSockets() }
 func (s *Server) FetchSockets() ([]*RemoteSocket, error)     { return s.sockets.FetchSockets() }
+func (s *Server) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
+	return s.sockets.FetchSocketsContext(ctx)
+}
 func (s *Server) SocketsJoin(rooms ...Room) error            { return s.sockets.SocketsJoin(rooms...) }
 func (s *Server) SocketsLeave(rooms ...Room) error           { return s.sockets.SocketsLeave(rooms...) }
 func (s *Server) DisconnectSockets(closeConn ...bool) error {

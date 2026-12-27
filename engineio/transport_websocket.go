@@ -2,6 +2,7 @@ package engineio
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -10,6 +11,8 @@ import (
 )
 
 // Direct translation of socket.io/packages/engine.io/lib/transports/websocket.ts.
+
+const wsWriteTimeout = 10 * time.Second
 
 type wsTransport struct {
 	transportBase
@@ -78,6 +81,15 @@ func (t *wsTransport) readLoop() {
 	for {
 		msgType, data, err := t.conn.Read(t.closeCtx)
 		if err != nil {
+			// If transport is still open and read failed abnormally (e.g. ErrMessageTooBig / TCP reset),
+			// emit transport error (CloseReasonTransportError, err); otherwise emit close (CloseReasonTransportClose).
+			t.mu.Lock()
+			stillOpen := t.readyState == TransportReadyOpen
+			t.mu.Unlock()
+			if stillOpen && websocket.CloseStatus(err) == -1 && !errors.Is(err, context.Canceled) {
+				t.emitError(err)
+				return
+			}
 			// Official websocket.ts:25: socket.once("close", this.onClose.bind(this)).
 			if fn, ok := t.markClosedAndTakeCallback(); ok && fn != nil {
 				fn()
@@ -117,11 +129,13 @@ func (t *wsTransport) Send(packets []Packet) {
 			writeErr = err
 			break
 		}
+		writeCtx, cancel := context.WithTimeout(t.closeCtx, wsWriteTimeout)
 		if isBin {
-			writeErr = t.conn.Write(t.closeCtx, websocket.MessageBinary, bin)
+			writeErr = t.conn.Write(writeCtx, websocket.MessageBinary, bin)
 		} else {
-			writeErr = t.conn.Write(t.closeCtx, websocket.MessageText, []byte(text))
+			writeErr = t.conn.Write(writeCtx, websocket.MessageText, []byte(text))
 		}
+		cancel()
 		if writeErr != nil {
 			break
 		}
@@ -156,7 +170,14 @@ func (t *wsTransport) Send(packets []Packet) {
 // Close translates official Transport.close (transport.ts:134-139).
 func (t *wsTransport) Close(fn func()) {
 	t.mu.Lock()
-	if t.readyState == TransportReadyClosed || t.readyState == TransportReadyClosing {
+	if t.readyState == TransportReadyClosed {
+		t.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	if t.readyState == TransportReadyClosing {
 		t.mu.Unlock()
 		return
 	}

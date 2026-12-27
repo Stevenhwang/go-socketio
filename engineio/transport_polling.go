@@ -137,7 +137,8 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	}
 	p.mu.Unlock()
 
-	isBinary := r.Header.Get("Content-Type") == "application/octet-stream"
+	mediaType := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
+	isBinary := strings.EqualFold(mediaType, "application/octet-stream")
 	if isBinary {
 		// Official polling.ts:112-115: application/octet-stream is invalid for Engine.IO v4 polling.
 		p.emitError(errors.New("invalid content"))
@@ -155,22 +156,21 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	p.dataAborted = false
 	p.mu.Unlock()
 
-	bodyTimeout := time.Duration(p.opts.HTTPRequestBodyTimeout)
-	if bodyTimeout <= 0 {
-		bodyTimeout = 30 * time.Second
-	}
-
 	timedOut := false
-	timer := time.AfterFunc(bodyTimeout, func() {
-		p.mu.Lock()
-		if p.dataReq == r {
-			timedOut = true
-		}
-		p.mu.Unlock()
-		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now())
-	})
-	defer timer.Stop()
+	bodyTimeout := time.Duration(p.opts.HTTPRequestBodyTimeout)
+	var timer *time.Timer
+	if bodyTimeout > 0 {
+		timer = time.AfterFunc(bodyTimeout, func() {
+			p.mu.Lock()
+			if p.dataReq == r {
+				timedOut = true
+			}
+			p.mu.Unlock()
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now())
+		})
+		defer timer.Stop()
+	}
 
 	maxSize := p.opts.MaxHTTPBufferSize
 	if maxSize <= 0 {
@@ -195,6 +195,8 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 				p.mu.Lock()
 				p.dataReq = nil
 				p.mu.Unlock()
+				rc := http.NewResponseController(w)
+				_ = rc.SetReadDeadline(time.Now())
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				p.emitError(errPayloadTooLarge)
 				return
@@ -204,6 +206,8 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 				p.mu.Lock()
 				p.dataReq = nil
 				p.mu.Unlock()
+				rc := http.NewResponseController(w)
+				_ = rc.SetReadDeadline(time.Now())
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				p.emitError(errTooManyChunks)
 				return
@@ -218,7 +222,14 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	timer.Stop()
+	if timer != nil {
+		timer.Stop()
+	}
+	// If the read deadline was touched or timed out right as EOF arrived, restore keep-alive read deadline.
+	if timedOut {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 
 	if readErr != nil || r.Context().Err() != nil {
 		p.mu.Lock()

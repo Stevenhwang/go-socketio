@@ -284,10 +284,22 @@ func (b *BroadcastOperator) AllSockets() (map[SocketID]struct{}, error) {
 
 // FetchSockets returns matching local or remote sockets (matching broadcast-operator.ts:380-399).
 func (b *BroadcastOperator) FetchSockets() ([]*RemoteSocket, error) {
+	return b.FetchSocketsContext(context.Background())
+}
+
+// FetchSocketsContext returns matching local or remote sockets with cancellation via ctx.
+func (b *BroadcastOperator) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	details, err := b.adapter.FetchSockets(BroadcastOptions{
-		Rooms:  b.rooms,
-		Except: b.exceptRooms,
-		Flags:  b.flags,
+		Rooms:   b.rooms,
+		Except:  b.exceptRooms,
+		Flags:   b.flags,
+		Context: ctx,
 	})
 	if err != nil {
 		return nil, err

@@ -646,6 +646,14 @@ func splitComma(s string) []string {
 	return parts
 }
 
+func isAckFuncArg(v any) bool {
+	fn, ok := v.(AckFunc)
+	if !ok {
+		return false
+	}
+	return fn != nil && !reflect.ValueOf(fn).IsNil()
+}
+
 func decodeBinarySafe(v any) any {
 	if v == nil {
 		return nil

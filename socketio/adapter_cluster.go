@@ -114,6 +114,14 @@ func NewClusterAdapterFactory(bus ClusterBus, opts ClusterAdapterOptions) Adapte
 	}
 }
 
+// NewClusterAdapterFactoryWithSessionStore returns an AdapterFactory creating ClusterAdapterWithHeartbeat
+// instances backed by an external SessionStore for cross-node Connection State Recovery.
+func NewClusterAdapterFactoryWithSessionStore(bus ClusterBus, opts ClusterAdapterOptions, store SessionStore) AdapterFactory {
+	return func(nsp *Namespace) Adapter {
+		return NewClusterAdapterWithHeartbeat(nsp, bus, opts, store)
+	}
+}
+
 // UID returns this node's unique cluster server ID.
 func (a *ClusterAdapterWithHeartbeat) UID() ServerID { return a.uid }
 
@@ -294,6 +302,9 @@ func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOp
 	if packet == nil {
 		return nil
 	}
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
 	pktCopy := *packet
 	onlyLocal := opts.Flags.Local
 	var offset string
@@ -312,16 +323,20 @@ func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOp
 			Packet: ptrWirePacket(toWirePacket(pktCopy)),
 			Offset: localOffset,
 		})
-		if err == nil {
-			pubOffset, pubErr := a.publishAndReturnOffset(context.Background(), ClusterMessage{
-				Type: MessageTypeBroadcast,
-				Data: wireData,
-			})
-			if pubErr == nil && pubOffset != "" {
-				offset = pubOffset
-			} else if localOffset != "" {
-				offset = localOffset
-			}
+		if err != nil {
+			return err
+		}
+		pubOffset, pubErr := a.publishAndReturnOffset(context.Background(), ClusterMessage{
+			Type: MessageTypeBroadcast,
+			Data: wireData,
+		})
+		if pubErr != nil {
+			return pubErr
+		}
+		if pubOffset != "" {
+			offset = pubOffset
+		} else if localOffset != "" {
+			offset = localOffset
 		}
 	}
 
@@ -410,6 +425,9 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 		}
 		return nil, nil
 	}
+	if a.closed.Load() {
+		return nil, ErrClusterClosed
+	}
 	onlyLocal := opts.Flags.Local
 	var cancel func()
 	if !onlyLocal && a.hasPeers() {
@@ -446,11 +464,16 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 			Packet:    ptrWirePacket(toWirePacket(*packet)),
 			RequestID: requestID,
 		})
-		if err == nil {
-			_, _ = a.publishAndReturnOffset(context.Background(), ClusterMessage{
-				Type: MessageTypeBroadcast,
-				Data: wireData,
-			})
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		if _, err := a.publishAndReturnOffset(context.Background(), ClusterMessage{
+			Type: MessageTypeBroadcast,
+			Data: wireData,
+		}); err != nil {
+			cancel()
+			return nil, err
 		}
 	}
 
@@ -460,16 +483,22 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 
 // AddSockets translates official ClusterAdapter.addSockets (cluster-adapter.ts:510-528).
 func (a *ClusterAdapterWithHeartbeat) AddSockets(opts BroadcastOptions, rooms []Room) error {
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
 	if !opts.Flags.Local {
 		wireData, err := MarshalValue(RoomMutationMessageData{
 			Opts:  encodeOptions(opts),
 			Rooms: rooms,
 		})
-		if err == nil {
-			_, _ = a.publishAndReturnOffset(context.Background(), ClusterMessage{
-				Type: MessageTypeSocketsJoin,
-				Data: wireData,
-			})
+		if err != nil {
+			return err
+		}
+		if _, err := a.publishAndReturnOffset(context.Background(), ClusterMessage{
+			Type: MessageTypeSocketsJoin,
+			Data: wireData,
+		}); err != nil {
+			return err
 		}
 	}
 	return a.SessionAwareAdapter.AddSockets(opts, rooms)
@@ -477,16 +506,22 @@ func (a *ClusterAdapterWithHeartbeat) AddSockets(opts BroadcastOptions, rooms []
 
 // DelSockets translates official ClusterAdapter.delSockets (cluster-adapter.ts:530-548).
 func (a *ClusterAdapterWithHeartbeat) DelSockets(opts BroadcastOptions, rooms []Room) error {
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
 	if !opts.Flags.Local {
 		wireData, err := MarshalValue(RoomMutationMessageData{
 			Opts:  encodeOptions(opts),
 			Rooms: rooms,
 		})
-		if err == nil {
-			_, _ = a.publishAndReturnOffset(context.Background(), ClusterMessage{
-				Type: MessageTypeSocketsLeave,
-				Data: wireData,
-			})
+		if err != nil {
+			return err
+		}
+		if _, err := a.publishAndReturnOffset(context.Background(), ClusterMessage{
+			Type: MessageTypeSocketsLeave,
+			Data: wireData,
+		}); err != nil {
+			return err
 		}
 	}
 	return a.SessionAwareAdapter.DelSockets(opts, rooms)
@@ -494,16 +529,22 @@ func (a *ClusterAdapterWithHeartbeat) DelSockets(opts BroadcastOptions, rooms []
 
 // DisconnectSockets translates official ClusterAdapter.disconnectSockets (cluster-adapter.ts:550-568).
 func (a *ClusterAdapterWithHeartbeat) DisconnectSockets(opts BroadcastOptions, closeConn bool) error {
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
 	if !opts.Flags.Local {
 		wireData, err := MarshalValue(RoomMutationMessageData{
 			Opts:  encodeOptions(opts),
 			Close: closeConn,
 		})
-		if err == nil {
-			_, _ = a.publishAndReturnOffset(context.Background(), ClusterMessage{
-				Type: MessageTypeDisconnectSockets,
-				Data: wireData,
-			})
+		if err != nil {
+			return err
+		}
+		if _, err := a.publishAndReturnOffset(context.Background(), ClusterMessage{
+			Type: MessageTypeDisconnectSockets,
+			Data: wireData,
+		}); err != nil {
+			return err
 		}
 	}
 	return a.SessionAwareAdapter.DisconnectSockets(opts, closeConn)
@@ -511,6 +552,13 @@ func (a *ClusterAdapterWithHeartbeat) DisconnectSockets(opts BroadcastOptions, c
 
 // FetchSockets translates official ClusterAdapterWithHeartbeat.fetchSockets (cluster-adapter.ts:896-945).
 func (a *ClusterAdapterWithHeartbeat) FetchSockets(opts BroadcastOptions) ([]SocketDetails, error) {
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	localOpts := BroadcastOptions{
 		Rooms:  opts.Rooms,
 		Except: opts.Except,
@@ -522,6 +570,9 @@ func (a *ClusterAdapterWithHeartbeat) FetchSockets(opts BroadcastOptions) ([]Soc
 	}
 	if opts.Flags.Local {
 		return localSockets, nil
+	}
+	if a.closed.Load() {
+		return nil, ErrClusterClosed
 	}
 
 	a.hbMu.Lock()
@@ -610,11 +661,28 @@ func (a *ClusterAdapterWithHeartbeat) FetchSockets(opts BroadcastOptions) ([]Soc
 			delete(a.customRequests, requestID)
 		}
 		a.reqMu.Unlock()
-		return localSockets, nil
+		return nil, pubErr
 	}
 
-	res := <-resCh
-	return res.sockets, res.err
+	select {
+	case res := <-resCh:
+		return res.sockets, res.err
+	case <-ctx.Done():
+		a.reqMu.Lock()
+		stored, ok := a.customRequests[requestID]
+		if ok {
+			if stored.timer != nil {
+				stored.timer.Stop()
+			}
+			delete(a.customRequests, requestID)
+		}
+		var partial []SocketDetails
+		if ok {
+			partial = detailsFromAnySlice(stored.responses)
+		}
+		a.reqMu.Unlock()
+		return partial, ctx.Err()
+	}
 }
 
 // ServerSideEmit translates official ClusterAdapterWithHeartbeat.serverSideEmit (cluster-adapter.ts:838-894).
@@ -622,17 +690,23 @@ func (a *ClusterAdapterWithHeartbeat) ServerSideEmit(packet []any) error {
 	if len(packet) == 0 {
 		return nil
 	}
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
 	var ackFn AckFunc
 	payload := packet
-	if fn, ok := packet[len(packet)-1].(AckFunc); ok {
-		ackFn = fn
+	if isAckFuncArg(packet[len(packet)-1]) {
+		ackFn = packet[len(packet)-1].(AckFunc)
+		payload = packet[:len(packet)-1]
+	} else if _, ok := packet[len(packet)-1].(AckFunc); ok {
+		// Strip typed-nil AckFunc(nil) so MarshalValue does not fail.
 		payload = packet[:len(packet)-1]
 	}
 	if ackFn != nil {
 		go func() {
 			resps, err := a.ServerSideEmitWithAck(context.Background(), defaultClusterTimeout, payload)
 			if err != nil {
-				ackFn()
+				ackFn(append(resps, err)...)
 				return
 			}
 			if len(resps) > 0 {

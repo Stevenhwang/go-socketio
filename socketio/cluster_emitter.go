@@ -180,7 +180,7 @@ func (op *ClusterEmitterBroadcastOperator) SocketsJoin(rooms ...Room) error {
 		return errors.New("socketio: nil cluster bus")
 	}
 	wireData, err := MarshalValue(RoomMutationMessageData{
-		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
+		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: BroadcastFlags{}}),
 		Rooms: rooms,
 	})
 	if err != nil {
@@ -200,7 +200,7 @@ func (op *ClusterEmitterBroadcastOperator) SocketsLeave(rooms ...Room) error {
 		return errors.New("socketio: nil cluster bus")
 	}
 	wireData, err := MarshalValue(RoomMutationMessageData{
-		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
+		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: BroadcastFlags{}}),
 		Rooms: rooms,
 	})
 	if err != nil {
@@ -224,7 +224,7 @@ func (op *ClusterEmitterBroadcastOperator) DisconnectSockets(closeConn ...bool) 
 		cls = closeConn[0]
 	}
 	wireData, err := MarshalValue(RoomMutationMessageData{
-		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
+		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: BroadcastFlags{}}),
 		Close: cls,
 	})
 	if err != nil {
@@ -245,6 +245,9 @@ func (op *ClusterEmitterBroadcastOperator) ServerSideEmit(event string, args ...
 	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")
+	}
+	if len(args) > 0 && isAckFuncArg(args[len(args)-1]) {
+		return errors.New("socketio: acknowledgements are not supported in serverSideEmit")
 	}
 	pkt := make([]any, 0, 1+len(args))
 	pkt = append(pkt, event)

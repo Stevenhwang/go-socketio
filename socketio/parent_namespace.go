@@ -112,6 +112,11 @@ func (p *ParentNamespace) DisconnectSockets(closeConn ...bool) error {
 	return firstErr
 }
 
+// EmitWithAck emits across all child namespaces and waits for acknowledgements.
+func (p *ParentNamespace) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
+	return p.To().EmitWithAck(ctx, event, args...)
+}
+
 // AllSockets returns all connected socket IDs across all child namespaces.
 func (p *ParentNamespace) AllSockets() (map[SocketID]struct{}, error) {
 	out := make(map[SocketID]struct{})
@@ -129,6 +134,11 @@ func (p *ParentNamespace) AllSockets() (map[SocketID]struct{}, error) {
 
 // FetchSockets strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:101-108.
 func (p *ParentNamespace) FetchSockets() ([]*RemoteSocket, error) {
+	return nil, ErrParentFetchUnsupported
+}
+
+// FetchSocketsContext strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:101-108.
+func (p *ParentNamespace) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
 	return nil, ErrParentFetchUnsupported
 }
 
@@ -151,6 +161,26 @@ func (p *ParentNamespace) Except(rooms ...Room) *ParentBroadcastOperator {
 		parent:      p,
 		exceptRooms: toStringSet(rooms),
 	}
+}
+
+// Local returns a ParentBroadcastOperator targeting local child namespaces.
+func (p *ParentNamespace) Local() *ParentBroadcastOperator {
+	return p.To().Local()
+}
+
+// Volatile returns a volatile ParentBroadcastOperator.
+func (p *ParentNamespace) Volatile() *ParentBroadcastOperator {
+	return p.To().Volatile()
+}
+
+// Compress returns a ParentBroadcastOperator with compress flag set.
+func (p *ParentNamespace) Compress(c bool) *ParentBroadcastOperator {
+	return p.To().Compress(c)
+}
+
+// Timeout returns a ParentBroadcastOperator with ack timeout set.
+func (p *ParentNamespace) Timeout(d time.Duration) *ParentBroadcastOperator {
+	return p.To().Timeout(d)
 }
 
 // CreateChild creates and registers a concrete child namespace (matching parent-namespace.ts:65-99).
@@ -341,6 +371,11 @@ func (op *ParentBroadcastOperator) FetchSockets() ([]*RemoteSocket, error) {
 	return nil, ErrParentFetchUnsupported
 }
 
+// FetchSocketsContext strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:107.
+func (op *ParentBroadcastOperator) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
+	return nil, ErrParentFetchUnsupported
+}
+
 // Emit broadcasts to all child namespaces.
 func (op *ParentBroadcastOperator) Emit(event string, args ...any) error {
 	if isReservedEvent(event) {
@@ -356,6 +391,87 @@ func (op *ParentBroadcastOperator) Emit(event string, args ...any) error {
 		Except: op.exceptRooms,
 		Flags:  op.flags,
 	})
+}
+
+// EmitWithAck broadcasts to all child namespaces and collects acknowledgements.
+func (op *ParentBroadcastOperator) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
+	if isReservedEvent(event) {
+		return nil, ErrReservedEvent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if op.flags.Timeout != nil {
+		waitCtx, cancel = context.WithTimeout(ctx, *op.flags.Timeout)
+		defer cancel()
+	}
+	var all []any
+	for _, child := range op.parent.childNamespaces() {
+		childOp := newBroadcastOperator(child.getAdapter(), op.rooms, op.exceptRooms, op.flags, false)
+		resps, err := childOp.EmitWithAck(waitCtx, event, args...)
+		if err != nil {
+			return all, err
+		}
+		all = append(all, resps...)
+	}
+	return all, nil
+}
+
+// AllSockets returns matching socket IDs across all child namespaces.
+func (op *ParentBroadcastOperator) AllSockets() (map[SocketID]struct{}, error) {
+	out := make(map[SocketID]struct{})
+	for _, child := range op.parent.childNamespaces() {
+		childOp := newBroadcastOperator(child.getAdapter(), op.rooms, op.exceptRooms, op.flags, false)
+		sids, err := childOp.AllSockets()
+		if err != nil {
+			return nil, err
+		}
+		for id := range sids {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// SocketsJoin makes matching sockets across all child namespaces join rooms.
+func (op *ParentBroadcastOperator) SocketsJoin(rooms ...Room) error {
+	var firstErr error
+	for _, child := range op.parent.childNamespaces() {
+		childOp := newBroadcastOperator(child.getAdapter(), op.rooms, op.exceptRooms, op.flags, false)
+		if err := childOp.SocketsJoin(rooms...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SocketsLeave makes matching sockets across all child namespaces leave rooms.
+func (op *ParentBroadcastOperator) SocketsLeave(rooms ...Room) error {
+	var firstErr error
+	for _, child := range op.parent.childNamespaces() {
+		childOp := newBroadcastOperator(child.getAdapter(), op.rooms, op.exceptRooms, op.flags, false)
+		if err := childOp.SocketsLeave(rooms...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// DisconnectSockets disconnects matching sockets across all child namespaces.
+func (op *ParentBroadcastOperator) DisconnectSockets(closeConn ...bool) error {
+	var firstErr error
+	for _, child := range op.parent.childNamespaces() {
+		childOp := newBroadcastOperator(child.getAdapter(), op.rooms, op.exceptRooms, op.flags, false)
+		if err := childOp.DisconnectSockets(closeConn...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // parentBroadcastAdapter translates official ParentBroadcastAdapter (parent-namespace.ts:115-121).

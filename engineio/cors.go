@@ -21,62 +21,68 @@ type CORSConfig struct {
 	MaxAge           time.Duration
 }
 
-// applyCORS writes CORS response headers for w and r according to cfg (matching Express cors).
+// applyCORS writes CORS response headers for w and r according to cfg (matching Express cors v2.8.5).
 // It returns true when r is a CORS OPTIONS preflight request that has been handled
 // and should terminate with http.StatusNoContent (204).
 func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPreflight bool) {
-	if cfg == nil || len(cfg.AllowOrigins) == 0 {
+	if cfg == nil {
 		return false
 	}
 
 	origin := r.Header.Get("Origin")
-	allowed, allowAll := matchOrigin(origin, cfg.AllowOrigins)
+	// Express cors v2.8.5: requests without an Origin header are not CORS requests.
+	if origin == "" {
+		return false
+	}
+
+	allowOrigins := cfg.AllowOrigins
+	if len(allowOrigins) == 0 {
+		// Non-nil &CORSConfig{} defaults to wildcard origin "*", matching cors({}) / cors(true).
+		allowOrigins = []string{"*"}
+	}
+
+	allowed, allowAll := matchOrigin(origin, allowOrigins)
 	h := w.Header()
 
-	if origin != "" {
-		switch {
-		case allowed && cfg.AllowCredentials:
-			h.Set("Access-Control-Allow-Origin", origin)
+	switch {
+	case allowed && cfg.AllowCredentials:
+		h.Set("Access-Control-Allow-Origin", origin)
+		addVary(h, "Origin")
+	case allowed && allowAll:
+		h.Set("Access-Control-Allow-Origin", "*")
+	case allowed:
+		h.Set("Access-Control-Allow-Origin", origin)
+		addVary(h, "Origin")
+	default:
+		if !allowAll || cfg.AllowCredentials {
 			addVary(h, "Origin")
-		case allowed && allowAll:
-			h.Set("Access-Control-Allow-Origin", "*")
-		case allowed:
-			h.Set("Access-Control-Allow-Origin", origin)
-			addVary(h, "Origin")
-		default:
-			if !allowAll || cfg.AllowCredentials {
-				addVary(h, "Origin")
-			}
 		}
-		if allowed {
-			if cfg.AllowCredentials {
-				h.Set("Access-Control-Allow-Credentials", "true")
-			}
-			if len(cfg.ExposeHeaders) > 0 {
-				h.Set("Access-Control-Expose-Headers", strings.Join(cfg.ExposeHeaders, ", "))
-			}
+	}
+	if allowed {
+		if cfg.AllowCredentials {
+			h.Set("Access-Control-Allow-Credentials", "true")
+		}
+		if len(cfg.ExposeHeaders) > 0 {
+			h.Set("Access-Control-Expose-Headers", strings.Join(cfg.ExposeHeaders, ", "))
 		}
 	}
 
 	if r.Method == http.MethodOptions && (origin != "" || r.Header.Get("Access-Control-Request-Method") != "") {
 		// Disallowed Origin omits Allow-Methods / Allow-Headers (Vary: Origin is set above).
-		if origin != "" && !allowed {
+		if !allowed {
 			return true
 		}
 		methods := cfg.AllowMethods
 		if len(methods) == 0 {
-			methods = []string{http.MethodGet, http.MethodPost, http.MethodOptions}
+			// Express cors v2.8.5 default allowed methods.
+			methods = []string{"GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"}
 		}
 		h.Set("Access-Control-Allow-Methods", strings.Join(methods, ", "))
 
 		if len(cfg.AllowHeaders) > 0 {
 			h.Set("Access-Control-Allow-Headers", strings.Join(cfg.AllowHeaders, ", "))
-		} else {
-			if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
-				h.Set("Access-Control-Allow-Headers", reqHeaders)
-			} else {
-				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-			}
+		} else if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
+			h.Set("Access-Control-Allow-Headers", reqHeaders)
 			addVary(h, "Access-Control-Request-Headers")
 		}
 

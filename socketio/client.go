@@ -101,13 +101,15 @@ type Client struct {
 	decoder *Decoder
 	queue   *dispatchQueue
 
-	mu             sync.Mutex
-	sockets        map[SocketID]*Socket
-	nsps           map[string]*Socket
-	connectingNsps map[string]struct{}
-	connectTimer   *time.Timer
-	closed         bool
-	destroyed      bool
+	mu              sync.Mutex
+	sockets         map[SocketID]*Socket
+	nsps            map[string]*Socket
+	connectingNsps  map[string]struct{}
+	connectTimer    *time.Timer
+	removeOnMessage func()
+	removeOnClose   func()
+	closed          bool
+	destroyed       bool
 }
 
 func newClient(server *Server, conn *engineio.Socket) *Client {
@@ -137,8 +139,8 @@ func (c *Client) request() *http.Request {
 
 func (c *Client) setup() {
 	c.decoder.SetOnDecoded(c.onDecoded)
-	c.conn.SetOnMessage(c.onData)
-	c.conn.SetOnClose(c.onClose)
+	c.removeOnMessage = c.conn.AddOnMessage(c.onData)
+	c.removeOnClose = c.conn.AddOnClose(c.onClose)
 
 	timeout := c.server.getConnectTimeout()
 	// Official client.ts:111-118: arm connectTimeout (<=0 closes immediately if unconnected).
@@ -425,11 +427,18 @@ func (c *Client) destroy() {
 		c.connectTimer.Stop()
 		c.connectTimer = nil
 	}
+	rmMsg := c.removeOnMessage
+	rmClose := c.removeOnClose
+	c.removeOnMessage = nil
+	c.removeOnClose = nil
 	c.decoder.SetOnDecoded(nil)
 	c.mu.Unlock()
 
-	if c.conn != nil {
-		c.conn.ClearCallbacks()
+	if rmMsg != nil {
+		rmMsg()
+	}
+	if rmClose != nil {
+		rmClose()
 	}
 }
 

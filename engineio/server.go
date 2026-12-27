@@ -2,8 +2,10 @@ package engineio
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -168,6 +170,18 @@ func NewServer(cfg Config) *Server {
 	var corsCfg *CORSConfig
 	if cfg.CORS != nil {
 		c := *cfg.CORS
+		if c.AllowOrigins != nil {
+			c.AllowOrigins = append([]string(nil), c.AllowOrigins...)
+		}
+		if c.AllowMethods != nil {
+			c.AllowMethods = append([]string(nil), c.AllowMethods...)
+		}
+		if c.AllowHeaders != nil {
+			c.AllowHeaders = append([]string(nil), c.AllowHeaders...)
+		}
+		if c.ExposeHeaders != nil {
+			c.ExposeHeaders = append([]string(nil), c.ExposeHeaders...)
+		}
 		corsCfg = &c
 	}
 
@@ -316,36 +330,133 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
+}
+
+// responseTrackingWriter wraps http.ResponseWriter to record whether headers or body bytes
+// were committed by a middleware, while preserving http.Hijacker / http.Flusher / io.ReaderFrom.
+type responseTrackingWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func newResponseTrackingWriter(w http.ResponseWriter) *responseTrackingWriter {
+	if tw, ok := w.(*responseTrackingWriter); ok {
+		return tw
+	}
+	return &responseTrackingWriter{ResponseWriter: w}
+}
+
+func (tw *responseTrackingWriter) WriteHeader(code int) {
+	tw.wrote = true
+	tw.ResponseWriter.WriteHeader(code)
+}
+
+func (tw *responseTrackingWriter) Write(b []byte) (int, error) {
+	tw.wrote = true
+	return tw.ResponseWriter.Write(b)
+}
+
+func (tw *responseTrackingWriter) Flush() {
+	if f, ok := tw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (tw *responseTrackingWriter) Unwrap() http.ResponseWriter {
+	return tw.ResponseWriter
+}
+
+// WriteTo preserves io.ReaderFrom fast path when underlying ResponseWriter implements it.
+func (tw *responseTrackingWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rf, ok := tw.ResponseWriter.(io.ReaderFrom); ok {
+		tw.wrote = true
+		return rf.ReadFrom(src)
+	}
+	tw.wrote = true
+	return io.Copy(tw.ResponseWriter, src)
+}
+
+func isWebSocketUpgradeRequest(r *http.Request) bool {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	return headerContainsToken(r.Header, "Connection", "upgrade")
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, v := range h.Values(key) {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isValidWebSocketUpgradeRequest verifies RFC 6455 client handshake headers before mutating response headers.
+func isValidWebSocketUpgradeRequest(r *http.Request) bool {
+	if !isWebSocketUpgradeRequest(r) {
+		return false
+	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		return false
+	}
+	key := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if key == "" {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	return err == nil && len(decoded) == 16
+}
+
 // ServeHTTP implements http.Handler, dispatching HTTP polling and WebSocket upgrade requests
 // matching official Server.attach / handleRequest / handleUpgrade (engine.io/lib/server.ts:814-1037).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Apply CORS headers and handle OPTIONS preflight when configured (server.ts:245-247).
-	if applyCORS(w, r, s.corsCfg) {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
-	// Path matching (server.ts:989-992): exact prefix check on RequestURI.
+	// Path matching (server.ts:989-992): exact prefix check on RequestURI runs BEFORE CORS and middlewares.
 	if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
 		http.NotFound(w, r)
 		return
 	}
 
+	// Reject requests after Server.Close()/Shutdown() instead of processing handshakes.
+	if s.isClosed() {
+		abortRequest(w, ErrCodeForbidden, map[string]any{"message": ErrClosed.Error()})
+		return
+	}
+
+	// Apply CORS headers and handle OPTIONS preflight AFTER path match and BEFORE user middlewares (server.ts:245-247).
+	if applyCORS(w, r, s.corsCfg) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	tw := newResponseTrackingWriter(w)
+	isUpgrade := isWebSocketUpgradeRequest(r)
+
 	// Apply middlewares (server.ts:405-422).
-	if err := s.applyMiddlewares(w, r); err != nil {
-		isUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	if err := s.applyMiddlewares(tw, r); err != nil {
 		er := newEngineRequest(r)
 		s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
-		if isUpgrade {
-			abortUpgrade(w, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
-		} else {
-			abortRequest(w, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+		if !tw.wrote {
+			if isUpgrade {
+				abortUpgrade(tw, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+			} else {
+				abortRequest(tw, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+			}
 		}
+		return
+	}
+	// If a middleware already committed and ended the response cleanly without returning an error, stop here.
+	if tw.wrote {
 		return
 	}
 
 	er := newEngineRequest(r)
-	isUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 
 	// Use verifyOK so ErrCodeUnknownTransport (0) is never confused with success.
 	s.verifyOK(er, isUpgrade, func(ok bool, code ErrorCode, errCtx map[string]any) {
@@ -487,6 +598,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, er *engineRequest) {
 		}
 		clientTrans := client.Transport()
 		if clientTrans == nil {
+			s.emitConnectionError(er, ErrCodeUnknownSID, map[string]any{"sid": sid})
 			abortRequest(w, ErrCodeUnknownSID, map[string]any{"sid": sid})
 			return
 		}
@@ -499,6 +611,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, er *engineRequest) {
 }
 
 func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
+	if s.isClosed() {
+		abortRequest(w, ErrCodeForbidden, map[string]any{"message": ErrClosed.Error()})
+		return
+	}
+
 	// Official server.ts:464-478: reject non-v4 (including missing EIO, EIO=abc, EIO=3).
 	if er.protocol != Protocol {
 		errCtx := map[string]any{"protocol": er.protocol}
@@ -517,18 +634,6 @@ func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
 
 	opts := s.transportOpts()
 	pollTrans := newPollingTransport(er.query, opts)
-
-	// Wire headers callback (server.ts:518-531).
-	pollTrans.setCallbacks(nil, nil, nil, nil, nil, func(h http.Header, r *http.Request) {
-		if r != nil && r.URL != nil && r.URL.Query().Get("sid") == "" {
-			if s.cookieCfg != nil {
-				s.setHandshakeCookie(h, id)
-			}
-			s.fireInitialHeaders(h, r)
-		}
-		s.fireHeaders(h, r)
-	})
-
 	sock := newSocket(id, s, pollTrans, er.req, er.protocol)
 
 	// Register client BEFORE writing the open response so immediate subsequent requests see sid.
@@ -540,10 +645,12 @@ func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
 	sock.setInternalOnClose(func(CloseReason, error) {
 		s.unregisterClient(id, sock)
 	})
-	s.fireConnection(sock)
-
-	// Deliver initial polling request (writes 0{...} and returns).
+	// Official server.ts:533-543: deliver initial polling response (writing 0{...} and firing initial_headers/headers)
+	// before emitting connection, while deferring any early incoming packets until OnConnection installs its handler.
+	sock.beginDeferMessages()
 	pollTrans.OnRequest(w, er.req)
+	s.fireConnection(sock)
+	sock.endDeferMessages()
 }
 
 // handleUpgrade translates official Server.handleUpgrade & onWebSocket (server.ts:861-977).
@@ -600,8 +707,12 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			return
 		}
 
-		// Apply CORS & upgrade headers before WebSocket 101 response (if configured; server.ts:758-763).
-		applyCORS(w, er.req, s.corsCfg)
+		// Validate RFC 6455 upgrade headers before writing custom headers or firing OnHeaders.
+		if !isValidWebSocketUpgradeRequest(er.req) {
+			client.cancelUpgrading()
+			abortUpgrade(w, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR"})
+			return
+		}
 		s.fireHeaders(w.Header(), er.req)
 
 		conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{
@@ -624,10 +735,19 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	}
 
 	// Direct WebSocket handshake (server.ts:963-971).
+	if s.isClosed() {
+		abortUpgrade(w, ErrCodeForbidden, map[string]any{"message": ErrClosed.Error()})
+		return
+	}
 	if er.protocol != Protocol {
 		errCtx := map[string]any{"protocol": er.protocol}
 		s.emitConnectionError(er, ErrCodeUnsupportedProtocolVersion, errCtx)
 		abortUpgrade(w, ErrCodeUnsupportedProtocolVersion, errCtx)
+		return
+	}
+	if !isValidWebSocketUpgradeRequest(er.req) {
+		s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR"})
+		abortUpgrade(w, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR"})
 		return
 	}
 
@@ -639,8 +759,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		return
 	}
 
-	// Apply CORS & custom handshake headers before WebSocket 101 Switching Protocols (server.ts:752-769).
-	applyCORS(w, er.req, s.corsCfg)
+	// Apply handshake headers before WebSocket 101 Switching Protocols (server.ts:752-769).
+	// Note: CORS headers were already applied once in ServeHTTP after path check and before middlewares.
 	if s.cookieCfg != nil {
 		s.setHandshakeCookie(w.Header(), id)
 	}
@@ -679,6 +799,9 @@ func (s *Server) registerClient(id string, sock *Socket) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
+		return false
+	}
+	if _, exists := s.clients[id]; exists {
 		return false
 	}
 	s.clients[id] = sock
@@ -773,11 +896,16 @@ func (s *Server) setHandshakeCookie(h http.Header, id string) {
 		HttpOnly: c.HTTPOnly != nil && *c.HTTPOnly,
 		SameSite: c.SameSite,
 	}
-	h.Add("Set-Cookie", hc.String())
+	if serialized := hc.String(); serialized != "" {
+		h.Add("Set-Cookie", serialized)
+	}
 }
 
 // abortRequest translates official abortRequest (engine.io/lib/server.ts:1049-1076).
 func abortRequest(w http.ResponseWriter, code ErrorCode, errCtx map[string]any) {
+	if tw, ok := w.(*responseTrackingWriter); ok && tw.wrote {
+		return
+	}
 	statusCode := http.StatusBadRequest
 	if code == ErrCodeForbidden {
 		statusCode = http.StatusForbidden
@@ -794,6 +922,9 @@ func abortRequest(w http.ResponseWriter, code ErrorCode, errCtx map[string]any) 
 
 // abortUpgrade translates official abortUpgrade (engine.io/lib/server.ts:1086-1106).
 func abortUpgrade(w http.ResponseWriter, code ErrorCode, errCtx map[string]any) {
+	if tw, ok := w.(*responseTrackingWriter); ok && tw.wrote {
+		return
+	}
 	msg := abortMessage(code, errCtx)
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Content-Type", "text/html")

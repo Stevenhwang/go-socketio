@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,8 +137,49 @@ func (s *Socket) PID() PrivateSessionID { return s.pid }
 // Recovered reports whether this socket recovered a previous session (socket.ts:104).
 func (s *Socket) Recovered() bool { return s.recovered }
 
-// Handshake returns the client's handshake metadata (socket.ts:108).
-func (s *Socket) Handshake() Handshake { return s.handshake }
+// Handshake returns a defensive copy of the client's handshake metadata (socket.ts:108).
+func (s *Socket) Handshake() Handshake {
+	h := s.handshake
+	if s.handshake.Headers != nil {
+		h.Headers = s.handshake.Headers.Clone()
+	}
+	if s.handshake.Query != nil {
+		q := make(map[string]string, len(s.handshake.Query))
+		for k, v := range s.handshake.Query {
+			q[k] = v
+		}
+		h.Query = q
+	}
+	if s.handshake.Auth != nil {
+		a := make(map[string]any, len(s.handshake.Auth))
+		for k, v := range s.handshake.Auth {
+			a[k] = v
+		}
+		h.Auth = a
+	}
+	return h
+}
+
+// SetOnDisconnect safely sets the disconnect callback.
+func (s *Socket) SetOnDisconnect(fn func(reason DisconnectReason, description any)) {
+	s.mu.Lock()
+	s.OnDisconnect = fn
+	s.mu.Unlock()
+}
+
+// SetOnDisconnecting safely sets the disconnecting callback.
+func (s *Socket) SetOnDisconnecting(fn func(reason DisconnectReason, description any)) {
+	s.mu.Lock()
+	s.OnDisconnecting = fn
+	s.mu.Unlock()
+}
+
+// SetOnError safely sets the error callback.
+func (s *Socket) SetOnError(fn func(err error)) {
+	s.mu.Lock()
+	s.OnError = fn
+	s.mu.Unlock()
+}
 
 // Data returns arbitrary user data attached to this socket (socket.ts:113).
 func (s *Socket) Data() any {
@@ -455,6 +497,9 @@ func (s *Socket) Write(args ...any) error {
 
 func (s *Socket) emitWithOptionalAck(event string, args []any, ackCb func(args []any)) (int, error) {
 	if isReservedEvent(event) {
+		s.mu.Lock()
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
 		return -1, ErrReservedEvent
 	}
 	data := make([]any, 0, 1+len(args))
@@ -517,12 +562,18 @@ func (s *Socket) EmitWithAck(ctx context.Context, event string, args ...any) (an
 // EmitWithAckArgs sends an event and waits for all ACK arguments from the client.
 func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any) ([]any, error) {
 	if isReservedEvent(event) {
+		s.mu.Lock()
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
 		return nil, ErrReservedEvent
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		s.mu.Lock()
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
 		return nil, err
 	}
 
@@ -536,6 +587,7 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 
 	s.mu.Lock()
 	if !s.connected || s.closing {
+		s.flags = BroadcastFlags{}
 		s.mu.Unlock()
 		return nil, errors.New("socketio: socket disconnected")
 	}
@@ -828,8 +880,11 @@ func (s *Socket) dispatch(event string, args []any, ackFn AckFunc) {
 		if i < len(fns) {
 			argsCopy := make([]any, len(args))
 			copy(argsCopy, args)
+			var once sync.Once
 			fns[i](event, argsCopy, func(nextErr error) {
-				runNext(i+1, nextErr)
+				once.Do(func() {
+					runNext(i+1, nextErr)
+				})
 			})
 			return
 		}
@@ -903,6 +958,7 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	onDisconnecting := s.OnDisconnecting
 	onDisconnectFn := s.OnDisconnect
 	csrEnabled := s.server != nil && s.server.cfg.ConnectionStateRecovery.Enabled
+	data := s.data
 	s.mu.Unlock()
 
 	if onDisconnecting != nil {
@@ -915,10 +971,7 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	ad := s.getAdapter()
 	if csrEnabled && s.pid != "" {
 		if _, recoverable := recoverableDisconnectReasons[reason]; recoverable && ad != nil {
-			s.mu.Lock()
 			rooms := s.Rooms()
-			data := s.data
-			s.mu.Unlock()
 			_ = ad.PersistSession(SessionToPersist{
 				SID:   s.id,
 				PID:   s.pid,
@@ -1020,10 +1073,43 @@ func writeOptionsFromFlags(flags BroadcastFlags) writeOptions {
 }
 
 func formatEventName(v any) string {
-	if s, ok := v.(string); ok {
-		return s
+	switch x := v.(type) {
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	case int8:
+		return strconv.FormatInt(int64(x), 10)
+	case int16:
+		return strconv.FormatInt(int64(x), 10)
+	case int32:
+		return strconv.FormatInt(int64(x), 10)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case float32:
+		f := float64(x)
+		if f == float64(int64(f)) {
+			return strconv.FormatInt(int64(f), 10)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 32)
+	default:
+		return ""
 	}
-	return ""
 }
 
 func funcPtr(fn any) uintptr {

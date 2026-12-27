@@ -39,3 +39,15 @@ func isReservedEvent(name string) bool {
 	_, ok := ReservedEvents[name]
 	return ok
 }
+
+// serverReservedEvents matches official Namespace RESERVED_EVENTS (socket.io/lib/namespace.ts:64-66).
+var serverReservedEvents = map[string]struct{}{
+	"connect":       {},
+	"connection":    {},
+	"new_namespace": {},
+}
+
+func isServerReservedEvent(name string) bool {
+	_, ok := serverReservedEvents[name]
+	return ok
+}

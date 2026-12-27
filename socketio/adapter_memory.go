@@ -31,9 +31,10 @@ type BroadcastFlags struct {
 
 // BroadcastOptions translates official BroadcastOptions (in-memory-adapter.ts:31-35).
 type BroadcastOptions struct {
-	Rooms  map[string]struct{}
-	Except map[string]struct{}
-	Flags  BroadcastFlags
+	Rooms   map[string]struct{}
+	Except  map[string]struct{}
+	Flags   BroadcastFlags
+	Context context.Context // optional cancellation context for cluster RPCs
 }
 
 // SessionToPersist translates official SessionToPersist (in-memory-adapter.ts:37-42).
@@ -140,10 +141,8 @@ func (a *MemoryAdapter) ServerCount(ctx context.Context) (int, error) {
 }
 
 // AddAll translates official Adapter.addAll (in-memory-adapter.ts:87-104).
+// Even when rooms is empty, the socket ID is registered in a.sids (matching in-memory-adapter.ts:88-90).
 func (a *MemoryAdapter) AddAll(id SocketID, rooms map[Room]struct{}) error {
-	if len(rooms) == 0 {
-		return nil
-	}
 	var created, joined []Room
 
 	a.mu.Lock()
@@ -327,6 +326,21 @@ func (a *MemoryAdapter) Sockets(rooms map[Room]struct{}) (map[SocketID]struct{},
 		sids[sock.id] = struct{}{}
 	})
 	return sids, nil
+}
+
+// Rooms returns a defensive snapshot of all rooms and their member socket IDs.
+func (a *MemoryAdapter) Rooms() map[Room][]SocketID {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make(map[Room][]SocketID, len(a.rooms))
+	for room, members := range a.rooms {
+		sids := make([]SocketID, 0, len(members))
+		for id := range members {
+			sids = append(sids, id)
+		}
+		out[room] = sids
+	}
+	return out
 }
 
 // SocketRooms translates official Adapter.socketRooms (in-memory-adapter.ts:278-280).
