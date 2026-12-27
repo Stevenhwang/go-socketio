@@ -39,7 +39,7 @@ func EncodePacket(pkt Packet, supportsBinary bool) (text string, binary []byte, 
 		return "", nil, false, ErrInvalidPacket
 	}
 	if len(pkt.Data) == 0 {
-		return string(pkt.Type), nil, false, nil
+		return string(rune(pkt.Type)), nil, false, nil
 	}
-	return string(pkt.Type) + string(pkt.Data), nil, false, nil
+	return string(rune(pkt.Type)) + string(pkt.Data), nil, false, nil
 }

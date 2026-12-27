@@ -3,8 +3,8 @@ package engineio
 // Direct translation of socket.io/packages/engine.io-parser/lib/commons.ts
 // and protocol constant from socket.io/packages/engine.io-parser/lib/index.ts:199.
 
-// PacketType identifies an Engine.IO v4 wire packet type ('0'..'6').
-type PacketType byte
+// PacketType identifies an Engine.IO v4 wire packet type ('0'..'6'), or -1 for PacketError.
+type PacketType int8
 
 const (
 	PacketOpen    PacketType = '0'
@@ -14,7 +14,7 @@ const (
 	PacketMessage PacketType = '4'
 	PacketUpgrade PacketType = '5'
 	PacketNoop    PacketType = '6'
-	PacketError   PacketType = 0 // mirrors official ERROR_PACKET.type === "error"
+	PacketError   PacketType = -1 // distinct from Go zero value Packet{}; mirrors official ERROR_PACKET.type === "error"
 )
 
 // Separator is the ASCII Record Separator (0x1e) used to delimit HTTP long-polling payloads.
@@ -34,9 +34,10 @@ type Packet struct {
 	Compress *bool // nil defaults to true (matching official options.compress !== false)
 }
 
-// ShouldCompress reports whether HTTP polling compression is enabled for this packet.
+// ShouldCompress reports whether HTTP polling compression is enabled for this packet
+// (matching official polling.ts:243-245: packet.options && packet.options.compress).
 func (p Packet) ShouldCompress() bool {
-	return p.Compress == nil || *p.Compress
+	return p.Compress != nil && *p.Compress
 }
 
 // TextPacket constructs a plaintext Engine.IO packet.

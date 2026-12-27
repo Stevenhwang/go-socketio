@@ -31,6 +31,19 @@ const (
 	defaultDestroyUpgradeTimeout  = 1 * time.Second
 )
 
+// PerMessageDeflateConfig configures RFC 7692 permessage-deflate WebSocket compression
+// (matching official ServerOptions.perMessageDeflate, engine.io/lib/server.ts:118, 249-256).
+// A nil pointer disables compression (official default). Pass &PerMessageDeflateConfig{} to enable
+// with defaults (Threshold: 1024, context takeover enabled).
+type PerMessageDeflateConfig struct {
+	// Disabled explicitly disables compression even when non-nil (mirrors perMessageDeflate: false).
+	Disabled bool
+	// Threshold is the minimum message size in bytes to compress (0 defaults to 1024; <0 sets 0).
+	Threshold int
+	// NoContextTakeover disables sliding window context takeover across messages.
+	NoContextTakeover bool
+}
+
 // CookieConfig mirrors official opts.cookie defaults (engine.io/lib/server.ts:233-243).
 type CookieConfig struct {
 	Name     string
@@ -44,6 +57,11 @@ type CookieConfig struct {
 
 // Config holds Engine.IO v4 server configuration (matching official ServerOptions & AttachOptions,
 // engine.io/lib/server.ts:38-156, with Go zero-value-safe defaults).
+//
+// Duration & limit zero-value semantics:
+//   - PingTimeout, PingInterval, UpgradeTimeout, HTTPRequestBodyTimeout: 0 uses official default; negative (e.g. -1) clamps to 0.
+//   - MaxHTTPBufferSize, MaxBufferedChunks: 0 uses official default; negative (e.g. -1) clamps to 0 (unlimited).
+//   - HTTPCompressionThreshold: 0 uses official default (1024); negative (e.g. -1) clamps to 0 (compress all).
 type Config struct {
 	PingTimeout              time.Duration
 	PingInterval             time.Duration
@@ -55,12 +73,16 @@ type Config struct {
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
-	Path                     string // default: "/engine.io"
+	HTTPCompressionLevel     *int // optional gzip/zlib compression level (nil = default -1; 0 = NoCompression; 1..9)
+	PerMessageDeflate        *PerMessageDeflateConfig
+	InitialPacket            *Message // optional message packet sent immediately after open packet
+	Path                     string   // default: "/engine.io"
 	DisableTrailingSlash     bool
-	DisableDestroyUpgrade    bool
-	DestroyUpgradeTimeout    time.Duration
+	DisableDestroyUpgrade    bool          // retained for AttachOptions compatibility (Go http.ServeMux owns unhandled upgrades)
+	DestroyUpgradeTimeout    time.Duration // retained for AttachOptions compatibility
 	CORS                     *CORSConfig
 	Cookie                   *CookieConfig
+	OnOpen                   func(*Socket) // optional callback invoked during Socket open (before OnConnection)
 	Logger                   *slog.Logger
 }
 
@@ -71,7 +93,8 @@ type Server struct {
 	allowUpgrades          bool
 	httpCompressionEnabled bool
 	httpCompressionThresh  int
-	destroyUpgrade         bool
+	perMessageDeflate      *PerMessageDeflateConfig
+	initialPkt             *Message
 	addTrailingSlash       bool
 	pathVal                string
 	cookieCfg              *CookieConfig
@@ -84,7 +107,6 @@ type Server struct {
 	middlewares  []func(http.ResponseWriter, *http.Request) error
 	closed       bool
 	httpServer   *http.Server
-	httpListener func() // optional listener hook for ListenAndServe
 
 	// Callbacks (Go-idiomatic typed handlers, invoked outside mu).
 	OnConnection      func(*Socket)
@@ -114,10 +136,14 @@ func NewServer(cfg Config) *Server {
 	} else if cfg.UpgradeTimeout == 0 {
 		cfg.UpgradeTimeout = defaultUpgradeTimeout
 	}
-	if cfg.MaxHTTPBufferSize <= 0 {
+	if cfg.MaxHTTPBufferSize < 0 {
+		cfg.MaxHTTPBufferSize = 0
+	} else if cfg.MaxHTTPBufferSize == 0 {
 		cfg.MaxHTTPBufferSize = defaultMaxHTTPBufferSize
 	}
-	if cfg.MaxBufferedChunks <= 0 {
+	if cfg.MaxBufferedChunks < 0 {
+		cfg.MaxBufferedChunks = 0
+	} else if cfg.MaxBufferedChunks == 0 {
 		cfg.MaxBufferedChunks = defaultMaxBufferedChunks
 	}
 	if cfg.HTTPRequestBodyTimeout < 0 {
@@ -132,15 +158,33 @@ func NewServer(cfg Config) *Server {
 		copy(cp, cfg.Transports)
 		cfg.Transports = cp
 	}
-	if cfg.DestroyUpgradeTimeout < 0 {
-		cfg.DestroyUpgradeTimeout = 0
-	} else if cfg.DestroyUpgradeTimeout == 0 {
-		cfg.DestroyUpgradeTimeout = defaultDestroyUpgradeTimeout
-	}
 
 	thresh := cfg.HTTPCompressionThreshold
-	if thresh <= 0 {
+	if thresh < 0 {
+		thresh = 0
+	} else if thresh == 0 {
 		thresh = defaultHTTPCompressionThresh
+	}
+	cfg.HTTPCompressionThreshold = thresh
+
+	var pmdCfg *PerMessageDeflateConfig
+	if cfg.PerMessageDeflate != nil {
+		p := *cfg.PerMessageDeflate
+		if p.Threshold < 0 {
+			p.Threshold = 0
+		} else if p.Threshold == 0 {
+			p.Threshold = defaultHTTPCompressionThresh
+		}
+		pmdCfg = &p
+	}
+
+	var initPkt *Message
+	if cfg.InitialPacket != nil {
+		m := Message{
+			Data:     append([]byte(nil), cfg.InitialPacket.Data...),
+			IsBinary: cfg.InitialPacket.IsBinary,
+		}
+		initPkt = &m
 	}
 
 	logger := cfg.Logger
@@ -190,7 +234,8 @@ func NewServer(cfg Config) *Server {
 		allowUpgrades:          !cfg.DisableUpgrades,
 		httpCompressionEnabled: !cfg.DisableHTTPCompression,
 		httpCompressionThresh:  thresh,
-		destroyUpgrade:         !cfg.DisableDestroyUpgrade,
+		perMessageDeflate:      pmdCfg,
+		initialPkt:             initPkt,
 		addTrailingSlash:       !cfg.DisableTrailingSlash,
 		cookieCfg:              cookieCfg,
 		corsCfg:                corsCfg,
@@ -303,6 +348,25 @@ func (s *Server) Close() error {
 		return err
 	}
 	return nil
+}
+
+// ListenAndServe starts a dedicated http.Server bound to addr serving this Engine.IO server.
+// Unlike the package-level ListenAndServe helper, configuring this method lets callers register
+// middlewares and callbacks (OnConnection, AllowRequest, Use) on srv beforehand.
+func (s *Server) ListenAndServe(addr string) error {
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           s,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+	}
+	s.mu.Lock()
+	s.httpServer = httpSrv
+	s.mu.Unlock()
+	err := httpSrv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 // Shutdown gracefully closes all active Engine.IO sockets and shuts down any HTTP server with ctx.
@@ -461,6 +525,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Use verifyOK so ErrCodeUnknownTransport (0) is never confused with success.
 	s.verifyOK(er, isUpgrade, func(ok bool, code ErrorCode, errCtx map[string]any) {
 		if !ok {
+			if s.logger != nil {
+				s.logger.Debug("engineio verify failed", "code", code, "isUpgrade", isUpgrade, "path", r.URL.RequestURI())
+			}
 			s.emitConnectionError(er, code, errCtx)
 			if isUpgrade {
 				abortUpgrade(w, code, errCtx)
@@ -675,34 +742,14 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			// so the client observes a clean close event instead of an HTTP 400 handshake error.
 			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err == nil {
-				done := make(chan struct{})
-				go func() {
-					_ = conn.Close(websocket.StatusNormalClosure, "")
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-time.After(200 * time.Millisecond):
-					_ = conn.CloseNow()
-					<-done
-				}
+				closeWSNormal(conn)
 			}
 			return
 		}
 		if !client.tryStartUpgrading() {
 			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err == nil {
-				done := make(chan struct{})
-				go func() {
-					_ = conn.Close(websocket.StatusNormalClosure, "")
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-time.After(200 * time.Millisecond):
-					_ = conn.CloseNow()
-					<-done
-				}
+				closeWSNormal(conn)
 			}
 			return
 		}
@@ -715,10 +762,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		}
 		s.fireHeaders(w.Header(), er.req)
 
-		conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{
-			InsecureSkipVerify: true,
-			CompressionMode:    websocket.CompressionDisabled,
-		})
+		conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 		if err != nil {
 			client.cancelUpgrading()
 			return
@@ -767,10 +811,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	s.fireInitialHeaders(w.Header(), er.req)
 	s.fireHeaders(w.Header(), er.req)
 
-	conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-		CompressionMode:    websocket.CompressionDisabled,
-	})
+	conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 	if err != nil {
 		return
 	}
@@ -780,8 +821,9 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	}
 
 	wsTrans := newWebSocketTransport(conn, er.query)
-	sock := newSocket(id, s, wsTrans, er.req, er.protocol)
+	sock := initSocket(id, s, wsTrans, er.req, er.protocol)
 
+	// Register client BEFORE writing the 0{...} open packet so immediate queries see sid.
 	if !s.registerClient(id, sock) {
 		sock.Close(true)
 		return
@@ -790,6 +832,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		s.unregisterClient(id, sock)
 	})
 	sock.beginDeferMessages()
+	sock.onOpen()
 	wsTrans.enableRead()
 	s.fireConnection(sock)
 	sock.endDeferMessages()
@@ -825,13 +868,44 @@ func (s *Server) generateSocketID(r *http.Request) (string, error) {
 	return generateID(), nil
 }
 
+func closeWSNormal(conn *websocket.Conn) {
+	done := make(chan struct{})
+	go func() {
+		_ = conn.Close(websocket.StatusNoStatusRcvd, "")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		_ = conn.CloseNow()
+		<-done
+	}
+}
+
+func (s *Server) wsAcceptOptions() *websocket.AcceptOptions {
+	opts := &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
+	}
+	if s.perMessageDeflate != nil && !s.perMessageDeflate.Disabled {
+		if s.perMessageDeflate.NoContextTakeover {
+			opts.CompressionMode = websocket.CompressionNoContextTakeover
+		} else {
+			opts.CompressionMode = websocket.CompressionContextTakeover
+		}
+		opts.CompressionThreshold = s.perMessageDeflate.Threshold
+	}
+	return opts
+}
+
 func (s *Server) transportOpts() TransportOptions {
 	return TransportOptions{
 		MaxHTTPBufferSize:        s.opts.MaxHTTPBufferSize,
 		MaxBufferedChunks:        s.opts.MaxBufferedChunks,
-		HTTPRequestBodyTimeout:   int64(s.opts.HTTPRequestBodyTimeout),
+		HTTPRequestBodyTimeout:   s.opts.HTTPRequestBodyTimeout,
 		DisableHTTPCompression:   !s.httpCompressionEnabled,
 		HTTPCompressionThreshold: s.httpCompressionThresh,
+		HTTPCompressionLevel:     s.opts.HTTPCompressionLevel,
 	}
 }
 
@@ -841,6 +915,7 @@ func (s *Server) upgradeTimeout() time.Duration { return s.opts.UpgradeTimeout }
 func (s *Server) pingIntervalMs() int64         { return s.opts.PingInterval.Milliseconds() }
 func (s *Server) pingTimeoutMs() int64          { return s.opts.PingTimeout.Milliseconds() }
 func (s *Server) maxHTTPBufferSize() int64      { return s.opts.MaxHTTPBufferSize }
+func (s *Server) initialPacket() *Message       { return s.initialPkt }
 
 func (s *Server) emitConnectionError(er *engineRequest, code ErrorCode, errCtx map[string]any) {
 	if s.OnConnectionError == nil {

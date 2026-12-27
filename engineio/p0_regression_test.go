@@ -43,7 +43,13 @@ func TestP0WebSocketGracefulCloseReasonIsForcedClose(t *testing.T) {
 	if len(clients) != 1 {
 		t.Fatalf("expected 1 client, got %d", len(clients))
 	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _, _ = conn.Read(ctx)
+	}()
 	clients[0].Close(false)
+	<-readDone
 
 	select {
 	case <-done:

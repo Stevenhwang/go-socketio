@@ -51,7 +51,7 @@ type Socket struct {
 	transportGen            uint64
 
 	deferMessages   bool
-	pendingMessages []Message
+	pendingMessages []pendingMsgEntry
 	extraOnMessage  []listenerEntry[func(Message)]
 	extraOnClose    []listenerEntry[func(CloseReason, error)]
 	nextListenerSeq uint64
@@ -59,6 +59,7 @@ type Socket struct {
 	// Public callbacks (Go-idiomatic typed handlers, invoked outside mu and cbMu).
 	OnOpen          func()
 	OnPacket        func(Packet)
+	OnData          func(Message)
 	OnMessage       func(Message)
 	OnHeartbeat     func()
 	OnUpgrading     func(Transport)
@@ -70,27 +71,92 @@ type Socket struct {
 	internalOnClose func(reason CloseReason, err error)
 }
 
-// SetOnMessage safely sets the incoming message callback and flushes any early buffered messages.
+// SetOnOpen safely sets the open callback (effective before open completes).
+func (s *Socket) SetOnOpen(fn func()) {
+	s.cbMu.Lock()
+	s.OnOpen = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnPacket safely sets the packet callback.
+func (s *Socket) SetOnPacket(fn func(Packet)) {
+	s.cbMu.Lock()
+	s.OnPacket = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnData safely sets the incoming data callback (fires alongside OnMessage, matching official socket.ts:213).
+func (s *Socket) SetOnData(fn func(Message)) {
+	s.cbMu.Lock()
+	s.OnData = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnHeartbeat safely sets the heartbeat callback.
+func (s *Socket) SetOnHeartbeat(fn func()) {
+	s.cbMu.Lock()
+	s.OnHeartbeat = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnUpgrading safely sets the upgrading callback.
+func (s *Socket) SetOnUpgrading(fn func(Transport)) {
+	s.cbMu.Lock()
+	s.OnUpgrading = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnUpgrade safely sets the upgrade callback.
+func (s *Socket) SetOnUpgrade(fn func(Transport)) {
+	s.cbMu.Lock()
+	s.OnUpgrade = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnPacketCreate safely sets the packetCreate callback.
+func (s *Socket) SetOnPacketCreate(fn func(*Packet)) {
+	s.cbMu.Lock()
+	s.OnPacketCreate = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnFlush safely sets the flush callback.
+func (s *Socket) SetOnFlush(fn func([]Packet)) {
+	s.cbMu.Lock()
+	s.OnFlush = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnDrain safely sets the drain callback.
+func (s *Socket) SetOnDrain(fn func()) {
+	s.cbMu.Lock()
+	s.OnDrain = fn
+	s.cbMu.Unlock()
+}
+
+type pendingMsgEntry struct {
+	msg                Message
+	deliveredToPrimary bool
+	deliveredExtra     map[uint64]bool
+}
+
+// SetOnMessage safely sets the incoming message callback and delivers any pending messages not yet delivered to it.
 func (s *Socket) SetOnMessage(fn func(Message)) {
 	s.cbMu.Lock()
 	s.OnMessage = fn
-	var pending []Message
-	var extra []func(Message)
-	if fn != nil && s.deferMessages {
-		s.deferMessages = false
-		pending = s.pendingMessages
-		s.pendingMessages = nil
-		for _, e := range s.extraOnMessage {
-			extra = append(extra, e.fn)
+	var toDeliver []Message
+	if fn != nil {
+		for i := range s.pendingMessages {
+			if !s.pendingMessages[i].deliveredToPrimary {
+				s.pendingMessages[i].deliveredToPrimary = true
+				toDeliver = append(toDeliver, s.pendingMessages[i].msg)
+			}
 		}
 	}
 	s.cbMu.Unlock()
-	if fn != nil && len(pending) > 0 {
-		for _, m := range pending {
+	if fn != nil && len(toDeliver) > 0 {
+		for _, m := range toDeliver {
 			fn(m)
-			for _, efn := range extra {
-				efn(m)
-			}
 		}
 	}
 }
@@ -107,18 +173,20 @@ func (s *Socket) endDeferMessages() {
 	pending := s.pendingMessages
 	s.pendingMessages = nil
 	fn := s.OnMessage
-	var extra []func(Message)
-	for _, e := range s.extraOnMessage {
-		extra = append(extra, e.fn)
+	var extra []listenerEntry[func(Message)]
+	if len(s.extraOnMessage) > 0 {
+		extra = append(extra, s.extraOnMessage...)
 	}
 	s.cbMu.Unlock()
 	if len(pending) > 0 {
-		for _, m := range pending {
-			if fn != nil {
-				fn(m)
+		for _, entry := range pending {
+			if fn != nil && !entry.deliveredToPrimary {
+				fn(entry.msg)
 			}
-			for _, efn := range extra {
-				efn(m)
+			for _, e := range extra {
+				if !entry.deliveredExtra[e.id] {
+					e.fn(entry.msg)
+				}
 			}
 		}
 	}
@@ -153,27 +221,20 @@ func (s *Socket) AddOnMessage(fn func(Message)) (remove func()) {
 	s.nextListenerSeq++
 	id := s.nextListenerSeq
 	s.extraOnMessage = append(s.extraOnMessage, listenerEntry[func(Message)]{id: id, fn: fn})
-	var pending []Message
-	if s.deferMessages {
-		s.deferMessages = false
-		pending = s.pendingMessages
-		s.pendingMessages = nil
-	}
-	primary := s.OnMessage
-	existingExtra := make([]func(Message), 0, len(s.extraOnMessage))
-	for _, e := range s.extraOnMessage {
-		existingExtra = append(existingExtra, e.fn)
+	var toDeliver []Message
+	for i := range s.pendingMessages {
+		if !s.pendingMessages[i].deliveredExtra[id] {
+			if s.pendingMessages[i].deliveredExtra == nil {
+				s.pendingMessages[i].deliveredExtra = make(map[uint64]bool)
+			}
+			s.pendingMessages[i].deliveredExtra[id] = true
+			toDeliver = append(toDeliver, s.pendingMessages[i].msg)
+		}
 	}
 	s.cbMu.Unlock()
-
-	if len(pending) > 0 {
-		for _, m := range pending {
-			if primary != nil {
-				primary(m)
-			}
-			for _, efn := range existingExtra {
-				efn(m)
-			}
+	if len(toDeliver) > 0 {
+		for _, m := range toDeliver {
+			fn(m)
 		}
 	}
 
@@ -222,15 +283,22 @@ func (s *Socket) AddOnClose(fn func(reason CloseReason, err error)) (remove func
 	}
 }
 
-// ClearCallbacks safely clears OnMessage and OnClose callbacks.
+// ClearCallbacks safely clears OnMessage, OnData, and OnClose callbacks.
 func (s *Socket) ClearCallbacks() {
 	s.cbMu.Lock()
 	s.OnMessage = nil
+	s.OnData = nil
 	s.OnClose = nil
 	s.cbMu.Unlock()
 }
 
 func newSocket(id string, server *Server, transport Transport, req *http.Request, protocol int) *Socket {
+	s := initSocket(id, server, transport, req, protocol)
+	s.onOpen()
+	return s
+}
+
+func initSocket(id string, server *Server, transport Transport, req *http.Request, protocol int) *Socket {
 	remoteAddr := ""
 	if req != nil {
 		host, _, err := net.SplitHostPort(req.RemoteAddr)
@@ -248,8 +316,11 @@ func newSocket(id string, server *Server, transport Transport, req *http.Request
 		remoteAddress: remoteAddr,
 		readyState:    SocketReadyOpening,
 	}
+	if server != nil && server.opts.OnOpen != nil {
+		openCb := server.opts.OnOpen
+		s.OnOpen = func() { openCb(s) }
+	}
 	s.setTransport(transport)
-	s.onOpen()
 	return s
 }
 
@@ -310,11 +381,16 @@ func (s *Socket) onOpen() {
 	s.mu.Lock()
 	s.readyState = SocketReadyOpen
 	trans := s.transport
-	onOpenFn := s.OnOpen
 	s.mu.Unlock()
 
+	s.cbMu.RLock()
+	onOpenFn := s.OnOpen
+	s.cbMu.RUnlock()
+
 	if trans != nil {
-		if tb, ok := trans.(interface{ setSID(string) }); ok {
+		if ts, ok := trans.(TransportSIDSetter); ok {
+			ts.SetSID(s.id)
+		} else if tb, ok := trans.(interface{ setSID(string) }); ok {
 			tb.setSID(s.id)
 		}
 	}
@@ -329,6 +405,19 @@ func (s *Socket) onOpen() {
 	})
 	if err == nil {
 		s.sendRawPacket(openPkt, nil)
+	}
+
+	if initPkt := s.server.initialPacket(); initPkt != nil {
+		pkt := Packet{
+			Type:     PacketMessage,
+			Data:     append([]byte(nil), initPkt.Data...),
+			IsBinary: initPkt.IsBinary,
+		}
+		s.sendRawPacket(pkt, nil)
+	}
+
+	if s.server != nil && s.server.logger != nil {
+		s.server.logger.Debug("engineio socket opened", "sid", s.id, "transport", s.TransportName())
 	}
 
 	if onOpenFn != nil {
@@ -346,7 +435,7 @@ func (s *Socket) onPacket(pkt Packet) {
 		return
 	}
 
-	if s.protocol != 3 && s.pingTimeoutTimer != nil && !s.hasRefreshedPingTimeout && pkt.Type != PacketPong {
+	if s.pingTimeoutTimer != nil && !s.hasRefreshedPingTimeout && pkt.Type != PacketPong {
 		// Official socket.ts:173-182: got packet while waiting for pong - refresh ping timeout once.
 		s.hasRefreshedPingTimeout = true
 		s.pingTimeoutGen++
@@ -360,7 +449,11 @@ func (s *Socket) onPacket(pkt Packet) {
 	}
 
 	s.cbMu.RLock()
+	onPacketFn := s.OnPacket
+	onDataFn := s.OnData
 	onMessageFn := s.OnMessage
+	onHeartbeatFn := s.OnHeartbeat
+	deferMsg := s.deferMessages
 	var extraMsgFns []func(Message)
 	if len(s.extraOnMessage) > 0 {
 		extraMsgFns = make([]func(Message), len(s.extraOnMessage))
@@ -369,8 +462,6 @@ func (s *Socket) onPacket(pkt Packet) {
 		}
 	}
 	s.cbMu.RUnlock()
-	onPacketFn := s.OnPacket
-	onHeartbeatFn := s.OnHeartbeat
 	s.mu.Unlock()
 
 	if onPacketFn != nil {
@@ -415,24 +506,64 @@ func (s *Socket) onPacket(pkt Packet) {
 
 	case PacketMessage:
 		msg := Message{Data: pkt.Data, IsBinary: pkt.IsBinary}
+		if onDataFn != nil {
+			onDataFn(msg)
+		}
 		if onMessageFn != nil {
+			if deferMsg {
+				s.cbMu.Lock()
+				if s.deferMessages {
+					extraMap := make(map[uint64]bool, len(s.extraOnMessage))
+					for _, e := range s.extraOnMessage {
+						extraMap[e.id] = true
+					}
+					s.pendingMessages = append(s.pendingMessages, pendingMsgEntry{
+						msg:                msg,
+						deliveredToPrimary: true,
+						deliveredExtra:     extraMap,
+					})
+				}
+				s.cbMu.Unlock()
+			}
 			onMessageFn(msg)
-		}
-		for _, efn := range extraMsgFns {
-			efn(msg)
-		}
-		if onMessageFn == nil && len(extraMsgFns) == 0 {
+			for _, efn := range extraMsgFns {
+				efn(msg)
+			}
+		} else if len(extraMsgFns) > 0 {
+			if deferMsg {
+				s.cbMu.Lock()
+				if s.deferMessages {
+					extraMap := make(map[uint64]bool, len(s.extraOnMessage))
+					for _, e := range s.extraOnMessage {
+						extraMap[e.id] = true
+					}
+					s.pendingMessages = append(s.pendingMessages, pendingMsgEntry{
+						msg:                msg,
+						deliveredToPrimary: false,
+						deliveredExtra:     extraMap,
+					})
+				}
+				s.cbMu.Unlock()
+			}
+			for _, efn := range extraMsgFns {
+				efn(msg)
+			}
+		} else {
 			s.cbMu.Lock()
 			if s.deferMessages {
-				s.pendingMessages = append(s.pendingMessages, msg)
+				s.pendingMessages = append(s.pendingMessages, pendingMsgEntry{msg: msg})
 				s.cbMu.Unlock()
 			} else {
 				onMsg := s.OnMessage
+				onD := s.OnData
 				var extra []func(Message)
 				for _, e := range s.extraOnMessage {
 					extra = append(extra, e.fn)
 				}
 				s.cbMu.Unlock()
+				if onD != nil && onDataFn == nil {
+					onD(msg)
+				}
 				if onMsg != nil {
 					onMsg(msg)
 				}
@@ -492,26 +623,6 @@ func (s *Socket) onPingInterval(gen uint64) {
 	s.sendRawPacket(pingPkt, nil)
 }
 
-// resetPingTimeout translates official Socket.resetPingTimeout (socket.ts:253-264).
-func (s *Socket) resetPingTimeout() {
-	timeout := s.server.pingTimeout()
-	s.mu.Lock()
-	if s.readyState != SocketReadyOpen || !s.awaitingPong {
-		s.mu.Unlock()
-		return
-	}
-	if s.pingTimeoutTimer != nil {
-		s.pingTimeoutTimer.Stop()
-	}
-	s.pingTimeoutGen++
-	gen := s.pingTimeoutGen
-	s.pingDeadline = time.Now().Add(timeout)
-	s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
-		s.onPingTimeout(gen)
-	})
-	s.mu.Unlock()
-}
-
 func (s *Socket) onPingTimeout(gen uint64) {
 	s.mu.Lock()
 	if s.readyState == SocketReadyClosed || !s.awaitingPong || s.pingTimeoutGen != gen {
@@ -522,6 +633,9 @@ func (s *Socket) onPingTimeout(gen uint64) {
 	s.mu.Unlock()
 	if !expired {
 		return
+	}
+	if s.server != nil && s.server.logger != nil {
+		s.server.logger.Debug("engineio ping timeout", "sid", s.id)
 	}
 	s.onClose(CloseReasonPingTimeout, nil)
 }
@@ -543,42 +657,44 @@ func (s *Socket) attachTransport(trans Transport) uint64 {
 	s.mu.Unlock()
 
 	var active atomic.Bool
-	type callbackSetter interface {
-		setCallbacks(onPacket func(Packet), onDrain func(), onReady func(), onClose func(), onError func(error), onHeaders func(http.Header, *http.Request))
+	cbs := TransportCallbacks{
+		OnPacket: func(pkt Packet) {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.onPacket(pkt)
+			}
+		},
+		OnDrain: func() {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.onDrain()
+			}
+		},
+		OnReady: func() {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.flush()
+			}
+		},
+		OnClose: func() {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.onClose(CloseReasonTransportClose, nil)
+			}
+		},
+		OnError: func(err error) {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.onError(err)
+			}
+		},
+		OnHeaders: func(h http.Header, r *http.Request) {
+			if active.Load() && s.isCurrentTransport(trans, gen) {
+				s.applyTransportHeaders(h, r)
+			}
+		},
 	}
-	if cs, ok := trans.(callbackSetter); ok {
-		cs.setCallbacks(
-			func(pkt Packet) {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.onPacket(pkt)
-				}
-			},
-			func() {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.onDrain()
-				}
-			},
-			func() {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.flush()
-				}
-			},
-			func() {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.onClose(CloseReasonTransportClose, nil)
-				}
-			},
-			func(err error) {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.onError(err)
-				}
-			},
-			func(h http.Header, r *http.Request) {
-				if active.Load() && s.isCurrentTransport(trans, gen) {
-					s.applyTransportHeaders(h, r)
-				}
-			},
-		)
+	if cs, ok := trans.(TransportCallbackSetter); ok {
+		cs.SetTransportCallbacks(cbs)
+	} else if cs, ok := trans.(interface {
+		setCallbacks(onPacket func(Packet), onDrain func(), onReady func(), onClose func(), onError func(error), onHeaders func(http.Header, *http.Request))
+	}); ok {
+		cs.setCallbacks(cbs.OnPacket, cbs.OnDrain, cbs.OnReady, cbs.OnClose, cbs.OnError, cbs.OnHeaders)
 	}
 
 	s.mu.Lock()
@@ -744,9 +860,9 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 				}
 				if pkt.Type == PacketPing && string(pkt.Data) == "probe" {
 					newTrans.Send([]Packet{TextPacket(PacketPong, "probe")})
-					s.mu.Lock()
+					s.cbMu.RLock()
 					onUpgradingFn := s.OnUpgrading
-					s.mu.Unlock()
+					s.cbMu.RUnlock()
 					if onUpgradingFn != nil {
 						onUpgradingFn(newTrans)
 					}
@@ -836,14 +952,18 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 
 					s.mu.Lock()
 					isClosed := s.readyState == SocketReadyClosed
-					onUpgradeFn := s.OnUpgrade
 					closing := s.readyState == SocketReadyClosing
 					s.mu.Unlock()
 					if isClosed {
 						newTrans.Close(nil)
 						return
 					}
-
+					if s.server != nil && s.server.logger != nil {
+						s.server.logger.Debug("engineio transport upgraded", "sid", s.id, "transport", newTrans.Name())
+					}
+					s.cbMu.RLock()
+					onUpgradeFn := s.OnUpgrade
+					s.cbMu.RUnlock()
 					if onUpgradeFn != nil {
 						onUpgradeFn(newTrans)
 					}
@@ -952,6 +1072,14 @@ func (s *Socket) onClose(reason CloseReason, err error) {
 	s.upgradeCancel = nil
 	s.mu.Unlock()
 
+	if s.server != nil && s.server.logger != nil {
+		if err != nil {
+			s.server.logger.Debug("engineio socket closed", "sid", s.id, "reason", reason, "err", err)
+		} else {
+			s.server.logger.Debug("engineio socket closed", "sid", s.id, "reason", reason)
+		}
+	}
+
 	if upgradeCancel != nil {
 		upgradeCancel()
 	}
@@ -996,10 +1124,7 @@ func (s *Socket) Send(data []byte, isBinary bool, opts ...SendOptions) {
 		Type:     PacketMessage,
 		Data:     cp,
 		IsBinary: isBinary,
-	}
-	if !compress {
-		f := false
-		pkt.Compress = &f
+		Compress: &compress,
 	}
 	s.sendRawPacket(pkt, opt.OnSent)
 }
@@ -1015,10 +1140,7 @@ func (s *Socket) SendText(text string, opts ...SendOptions) {
 		compress = *opt.Compress
 	}
 	pkt := TextPacket(PacketMessage, text)
-	if !compress {
-		f := false
-		pkt.Compress = &f
-	}
+	pkt.Compress = &compress
 	s.sendRawPacket(pkt, opt.OnSent)
 }
 
@@ -1033,10 +1155,7 @@ func (s *Socket) SendBinary(data []byte, opts ...SendOptions) {
 		compress = *opt.Compress
 	}
 	pkt := BinaryPacket(data)
-	if !compress {
-		f := false
-		pkt.Compress = &f
-	}
+	pkt.Compress = &compress
 	s.sendRawPacket(pkt, opt.OnSent)
 }
 
@@ -1052,9 +1171,11 @@ func (s *Socket) sendRawPacket(pkt Packet, onSent func(Transport)) {
 		s.mu.Unlock()
 		return
 	}
-	onCreateFn := s.OnPacketCreate
 	s.mu.Unlock()
 
+	s.cbMu.RLock()
+	onCreateFn := s.OnPacketCreate
+	s.cbMu.RUnlock()
 	if onCreateFn != nil {
 		onCreateFn(&pkt)
 	}
@@ -1089,8 +1210,12 @@ func (s *Socket) flush() {
 	} else {
 		s.sentCallbackFn = append(s.sentCallbackFn, nil)
 	}
-	onFlushFn := s.OnFlush
 	s.mu.Unlock()
+
+	s.cbMu.RLock()
+	onFlushFn := s.OnFlush
+	onDrainFn := s.OnDrain
+	s.cbMu.RUnlock()
 
 	if onFlushFn != nil {
 		onFlushFn(wbuf)
@@ -1101,9 +1226,6 @@ func (s *Socket) flush() {
 
 	trans.Send(wbuf)
 
-	s.mu.Lock()
-	onDrainFn := s.OnDrain
-	s.mu.Unlock()
 	if onDrainFn != nil {
 		onDrainFn()
 	}

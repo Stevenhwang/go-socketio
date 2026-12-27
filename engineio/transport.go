@@ -3,6 +3,7 @@ package engineio
 import (
 	"net/http"
 	"sync"
+	"time"
 )
 
 // Direct translation of socket.io/packages/engine.io/lib/transport.ts.
@@ -35,9 +36,32 @@ type Transport interface {
 type TransportOptions struct {
 	MaxHTTPBufferSize        int64
 	MaxBufferedChunks        int
-	HTTPRequestBodyTimeout   int64 // nanoseconds (time.Duration)
+	HTTPRequestBodyTimeout   time.Duration
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
+	HTTPCompressionLevel     *int
+}
+
+// TransportCallbacks bundles lifecycle hooks attached to a Transport by an Engine.IO Socket.
+type TransportCallbacks struct {
+	OnPacket  func(Packet)
+	OnDrain   func()
+	OnReady   func()
+	OnClose   func()
+	OnError   func(error)
+	OnHeaders func(http.Header, *http.Request)
+}
+
+// TransportCallbackSetter is an optional interface that custom Transport implementations
+// may implement so Socket can attach lifecycle callbacks, packet/error notifications, and SID.
+type TransportCallbackSetter interface {
+	SetTransportCallbacks(TransportCallbacks)
+}
+
+// TransportSIDSetter is an optional interface that custom Transport implementations
+// may implement so Socket can assign its session ID.
+type TransportSIDSetter interface {
+	SetSID(sid string)
 }
 
 // transportBase implements the common state and lifecycle of official Transport (transport.ts:35-208).
@@ -62,16 +86,20 @@ type transportBase struct {
 }
 
 func initTransportBase(query map[string]string) transportBase {
-	protocol := computeProtocolRevision(query)
 	// Official transport.ts:109: this.supportsBinary = !(req._query && req._query.b64);
 	// In JS, !undefined and !"" are true; !"1" is false.
 	b64Val := query["b64"]
 	supportsBinary := b64Val == ""
 	return transportBase{
-		protocol:       protocol,
+		protocol:       Protocol,
 		readyState:     TransportReadyOpen,
 		supportsBinary: supportsBinary,
 	}
+}
+
+// SetTransportCallbacks implements TransportCallbackSetter for transportBase and embedding transports.
+func (b *transportBase) SetTransportCallbacks(cb TransportCallbacks) {
+	b.setCallbacks(cb.OnPacket, cb.OnDrain, cb.OnReady, cb.OnClose, cb.OnError, cb.OnHeaders)
 }
 
 func (b *transportBase) SID() string {
@@ -84,6 +112,11 @@ func (b *transportBase) setSID(sid string) {
 	b.mu.Lock()
 	b.sid = sid
 	b.mu.Unlock()
+}
+
+// SetSID implements TransportSIDSetter for transportBase and embedding transports.
+func (b *transportBase) SetSID(sid string) {
+	b.setSID(sid)
 }
 
 func (b *transportBase) Protocol() int {

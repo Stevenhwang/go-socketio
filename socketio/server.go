@@ -55,11 +55,15 @@ type Config struct {
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
+	HTTPCompressionLevel     *int
+	PerMessageDeflate        *engineio.PerMessageDeflateConfig
+	InitialPacket            *engineio.Message
 	DisableTrailingSlash     bool
 	DisableDestroyUpgrade    bool
 	DestroyUpgradeTimeout    time.Duration
 	CORS                     *CORSConfig
 	Cookie                   *CookieConfig
+	OnOpen                   func(*engineio.Socket)
 
 	// Socket.IO Server options.
 	ConnectTimeout              time.Duration // default: 45s (<0 clamps to 0)
@@ -402,11 +406,15 @@ func (s *Server) engineConfigLocked() engineio.Config {
 		DisableUpgrades:          s.cfg.DisableUpgrades,
 		DisableHTTPCompression:   s.cfg.DisableHTTPCompression,
 		HTTPCompressionThreshold: s.cfg.HTTPCompressionThreshold,
+		HTTPCompressionLevel:     s.cfg.HTTPCompressionLevel,
+		PerMessageDeflate:        s.cfg.PerMessageDeflate,
+		InitialPacket:            s.cfg.InitialPacket,
 		DisableTrailingSlash:     s.cfg.DisableTrailingSlash,
 		DisableDestroyUpgrade:    s.cfg.DisableDestroyUpgrade,
 		DestroyUpgradeTimeout:    s.cfg.DestroyUpgradeTimeout,
 		CORS:                     s.cfg.CORS,
 		Cookie:                   s.cfg.Cookie,
+		OnOpen:                   s.cfg.OnOpen,
 		Logger:                   s.logger,
 	}
 }

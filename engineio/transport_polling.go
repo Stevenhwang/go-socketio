@@ -157,7 +157,7 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	p.mu.Unlock()
 
 	timedOut := false
-	bodyTimeout := time.Duration(p.opts.HTTPRequestBodyTimeout)
+	bodyTimeout := p.opts.HTTPRequestBodyTimeout
 	var timer *time.Timer
 	if bodyTimeout > 0 {
 		timer = time.AfterFunc(bodyTimeout, func() {
@@ -173,13 +173,7 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	}
 
 	maxSize := p.opts.MaxHTTPBufferSize
-	if maxSize <= 0 {
-		maxSize = 1_000_000
-	}
 	maxChunks := p.opts.MaxBufferedChunks
-	if maxChunks <= 0 {
-		maxChunks = 10_000
-	}
 
 	var buf bytes.Buffer
 	var contentLength int64
@@ -191,7 +185,7 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		n, err := r.Body.Read(readBuf)
 		if n > 0 {
 			contentLength += int64(n)
-			if contentLength > maxSize {
+			if maxSize > 0 && contentLength > maxSize {
 				p.mu.Lock()
 				p.dataReq = nil
 				p.mu.Unlock()
@@ -202,7 +196,7 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			chunks++
-			if chunks > maxChunks {
+			if maxChunks > 0 && chunks > maxChunks {
 				p.mu.Lock()
 				p.dataReq = nil
 				p.mu.Unlock()
@@ -408,27 +402,48 @@ func (p *pollingTransport) doWrite(data string, compress bool) {
 
 	rawBytes := []byte(data)
 	threshold := p.opts.HTTPCompressionThreshold
-	if threshold <= 0 {
-		threshold = 1024
-	}
 
 	useCompression := !p.opts.DisableHTTPCompression && compress && len(rawBytes) >= threshold
 	if useCompression {
 		if enc := negotiateEncoding(req.Header.Get("Accept-Encoding"), []string{"gzip", "deflate"}); enc != "" {
+			level := gzip.DefaultCompression
+			if p.opts.HTTPCompressionLevel != nil {
+				level = *p.opts.HTTPCompressionLevel
+			}
+			if level == gzip.NoCompression {
+				// Explicit Z_NO_COMPRESSION (0): serve uncompressed.
+				useCompression = false
+			}
+		}
+	}
+	if useCompression {
+		if enc := negotiateEncoding(req.Header.Get("Accept-Encoding"), []string{"gzip", "deflate"}); enc != "" {
+			level := gzip.DefaultCompression
+			if p.opts.HTTPCompressionLevel != nil {
+				level = *p.opts.HTTPCompressionLevel
+			}
 			var compBuf bytes.Buffer
 			var compErr error
 			switch enc {
 			case "gzip":
-				gw := gzip.NewWriter(&compBuf)
-				_, compErr = gw.Write(rawBytes)
-				if closeErr := gw.Close(); compErr == nil {
-					compErr = closeErr
+				gw, err := gzip.NewWriterLevel(&compBuf, level)
+				if err != nil {
+					compErr = err
+				} else {
+					_, compErr = gw.Write(rawBytes)
+					if closeErr := gw.Close(); compErr == nil {
+						compErr = closeErr
+					}
 				}
 			case "deflate":
-				zw := zlib.NewWriter(&compBuf)
-				_, compErr = zw.Write(rawBytes)
-				if closeErr := zw.Close(); compErr == nil {
-					compErr = closeErr
+				zw, err := zlib.NewWriterLevel(&compBuf, level)
+				if err != nil {
+					compErr = err
+				} else {
+					_, compErr = zw.Write(rawBytes)
+					if closeErr := zw.Close(); compErr == nil {
+						compErr = closeErr
+					}
 				}
 			}
 			if compErr == nil {

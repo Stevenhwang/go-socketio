@@ -24,6 +24,7 @@ type wsTransport struct {
 	startOnce    sync.Once
 	dispatchCh   chan Packet
 	dispatchOnce sync.Once
+	readErrored  bool
 }
 
 func newWebSocketTransport(conn *websocket.Conn, query map[string]string) *wsTransport {
@@ -85,6 +86,7 @@ func (t *wsTransport) readLoop() {
 			// emit transport error (CloseReasonTransportError, err); otherwise emit close (CloseReasonTransportClose).
 			t.mu.Lock()
 			stillOpen := t.readyState == TransportReadyOpen
+			t.readErrored = true
 			t.mu.Unlock()
 			if stillOpen && websocket.CloseStatus(err) == -1 && !errors.Is(err, context.Canceled) {
 				t.emitError(err)
@@ -97,7 +99,7 @@ func (t *wsTransport) readLoop() {
 			return
 		}
 
-		var pkt Packet
+			var pkt Packet
 		if msgType == websocket.MessageBinary {
 			pkt = DecodePacketBinary(data)
 		} else {
@@ -117,6 +119,9 @@ func (t *wsTransport) readLoop() {
 
 // Send translates official WebSocket.send (websocket.ts:44-105).
 func (t *wsTransport) Send(packets []Packet) {
+	if len(packets) == 0 {
+		return
+	}
 	t.mu.Lock()
 	t.writable = false
 	t.mu.Unlock()
@@ -160,10 +165,18 @@ func (t *wsTransport) Send(packets []Packet) {
 		t.mu.Unlock()
 		return
 	}
-	t.writable = true
 	t.mu.Unlock()
 
 	t.emitDrain()
+
+	t.mu.Lock()
+	if t.readyState != TransportReadyOpen {
+		t.mu.Unlock()
+		return
+	}
+	t.writable = true
+	t.mu.Unlock()
+
 	t.emitReady()
 }
 
@@ -190,22 +203,37 @@ func (t *wsTransport) Close(fn func()) {
 
 // doClose translates official WebSocket.doClose (websocket.ts:107-111).
 func (t *wsTransport) doClose(fn func(), discarded bool) {
-	t.enableRead()
-	t.closeCancel()
-	if discarded {
+	t.mu.Lock()
+	readErrored := t.readErrored
+	t.mu.Unlock()
+
+	if discarded || readErrored {
+		t.enableRead()
+		t.closeCancel()
+		// Connection is discarded or read side has already failed: tear down immediately.
 		_ = t.conn.CloseNow()
 	} else {
+		// Perform the RFC 6455 close handshake before canceling t.closeCtx so readLoop can
+		// cleanly process the peer's close reply frame.
 		done := make(chan struct{})
 		go func() {
-			_ = t.conn.Close(websocket.StatusNormalClosure, "")
+			// Official ws.close() sends a close frame with no status code (StatusNoStatusRcvd).
+			_ = t.conn.Close(websocket.StatusNoStatusRcvd, "")
 			close(done)
 		}()
 		select {
 		case <-done:
 		case <-time.After(200 * time.Millisecond):
-			_ = t.conn.CloseNow()
-			<-done
+			// Unresponsive peer did not complete close handshake within 200ms; force-close asynchronously
+			// so Close()/Shutdown() never stalls for coder/websocket's 5s handshake timeout.
+			t.closeCancel()
+			go func() {
+				_ = t.conn.CloseNow()
+				<-done
+			}()
 		}
+		t.enableRead()
+		t.closeCancel()
 	}
 	if fn != nil {
 		fn()

@@ -4,9 +4,12 @@ package engineio
 
 import (
 	"net/http"
+	"time"
 )
 
 // Direct translation of socket.io/packages/engine.io/lib/engine.io.ts.
+
+const defaultReadHeaderTimeout = 10 * time.Second
 
 // New creates a new Engine.IO v4 Server with default options.
 func New() *Server {
@@ -19,8 +22,9 @@ func New() *Server {
 func Listen(addr string, cfg Config) (*Server, *http.Server) {
 	srv := NewServer(cfg)
 	httpSrv := &http.Server{
-		Addr:    addr,
-		Handler: srv,
+		Addr:              addr,
+		Handler:           srv,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
 	}
 	srv.mu.Lock()
 	srv.httpServer = httpSrv
