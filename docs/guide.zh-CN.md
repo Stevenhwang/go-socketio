@@ -111,7 +111,7 @@ if err := io.Shutdown(shutdownCtx); err != nil {
 }
 ```
 
-`socketio.Server.Shutdown(ctx)` 会先向活跃 Socket.IO 连接派发 `ReasonServerShutdown` 并关闭所有命名空间适配器，随后**先关闭底层 Engine.IO 会话**（立即释放 WebSocket 与长轮询连接），最后再调用内部 `http.Server.Shutdown(ctx)`，确保存在活跃长连接时也能毫秒级干净退出而不超时。
+`socketio.Server.Shutdown(ctx)` 会先向活跃 Socket.IO 连接派发 `ReasonServerShutdown`，并始终关闭全部命名空间适配器（即使 `ctx` 已取消或过期也会完成适配器清理，避免 Redis 订阅与后台协程泄漏），随后**先关闭底层 Engine.IO 会话**（立即释放 WebSocket 与长轮询连接），最后再调用内部 `http.Server.Shutdown(ctx)`，确保存在活跃长连接时也能毫秒级干净退出而不超时。
 
 ---
 
@@ -130,7 +130,7 @@ if err := io.Shutdown(shutdownCtx); err != nil {
 ### 4.2 配置建议
 
 - **单节点**：默认内置 `MemoryAdapter` 即可工作。
-- **多节点集群**：必须**同时开启** `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`，才能在客户端从 Node 1 断线并重连到 Node 2 时恢复会话并补发其他节点或独立 `redisemitter` 发出的消息（独立 Emitter 广播在各集群节点生成确定性唯一偏移，Redis 自动去重仅存一份）。
+- **多节点集群**：必须**同时开启** `socketio.Config.ConnectionStateRecovery.Enabled = true` 与 `redisadapter.Config.EnableRecoveryStore = true`，启动时建议使用 `socketio.NewServerWithError(cfg)`，以便 Redis 订阅初始化失败时立即报错而非静默降级运行。
 - **`Local().Emit()` 投递与恢复**：`Local().Emit()` 与 `sock.Local().Emit()` 仅向本节点投递、不跨节点广播，但会将偏移记入共享 `RecoveryStore`（与官方 `SessionAwareAdapter` 一致），确保客户端带新偏移重连任意节点时均可正常恢复。
 - **容量控制**：高吞吐广播服务务必设置合理的 `MaxBufferedPackets`（默认 `10_000`）与 `MaxDisconnectionDuration`（默认 `2m`），控制内存与 Redis 占用。
 

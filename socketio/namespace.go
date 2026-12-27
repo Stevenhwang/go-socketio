@@ -2,6 +2,7 @@ package socketio
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,12 @@ type Namespace struct {
 	deleteRoomFns []func(room string)
 	joinRoomFns   []func(room, sid string)
 	leaveRoomFns  []func(room, sid string)
+
+	initErrMu sync.RWMutex
+	initErr   error
 }
 
-func newNamespace(name string, srv *Server) *Namespace {
+func newNamespace(name string, srv *Server) (*Namespace, error) {
 	nsp := &Namespace{
 		name:    name,
 		server:  srv,
@@ -51,12 +55,33 @@ func newNamespace(name string, srv *Server) *Namespace {
 	if srv == nil || srv.isOpen() {
 		if err := nsp.adapter.Init(); err != nil {
 			_ = nsp.adapter.Close()
+			wrapped := fmt.Errorf("%w: nsp=%s: %w", ErrAdapterInitFailed, name, err)
+			nsp.setInitErr(wrapped)
 			if srv != nil {
-				srv.rc.logger.Debug("socketio: adapter init failed", "nsp", name, "err", err)
+				srv.rc.logger.Error("socketio: adapter init failed", "nsp", name, "err", err)
 			}
+			return nsp, wrapped
 		}
 	}
-	return nsp
+	return nsp, nil
+}
+
+// AdapterInitError returns any error encountered while initializing this namespace's Adapter.
+func (n *Namespace) AdapterInitError() error {
+	n.initErrMu.RLock()
+	err := n.initErr
+	n.initErrMu.RUnlock()
+	return err
+}
+
+func (n *Namespace) setInitErr(err error) {
+	n.initErrMu.Lock()
+	n.initErr = err
+	n.initErrMu.Unlock()
+}
+
+func (n *Namespace) clearInitErr() {
+	n.setInitErr(nil)
 }
 
 func (n *Namespace) localMemoryAdapter() *MemoryAdapter {

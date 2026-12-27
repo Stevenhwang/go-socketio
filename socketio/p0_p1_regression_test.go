@@ -881,4 +881,169 @@ func TestBatch2P1SocketIOCoreFixes(t *testing.T) {
 	}
 }
 
+type trackedFailAdapter struct {
+	MemoryAdapter
+	initErr    error
+	initCalls  atomic.Int32
+	closeCalls atomic.Int32
+}
+
+func (a *trackedFailAdapter) Init() error {
+	a.initCalls.Add(1)
+	if a.initErr != nil {
+		return a.initErr
+	}
+	return a.MemoryAdapter.Init()
+}
+
+func (a *trackedFailAdapter) Close() error {
+	a.closeCalls.Add(1)
+	return a.MemoryAdapter.Close()
+}
+
+func TestAdapterInitErrorsAndShutdownAlwaysClosesAllAdapters(t *testing.T) {
+	// 1. NewServerWithError returns ErrAdapterInitFailed and closes the failed adapter when Init() fails.
+	{
+		boom := errors.New("redis unreachable")
+		var created *trackedFailAdapter
+		srv, err := NewServerWithError(Config{
+			AdapterFactory: func(n *Namespace) Adapter {
+				created = &trackedFailAdapter{MemoryAdapter: *NewMemoryAdapter(n), initErr: boom}
+				return created
+			},
+		})
+		if srv != nil || !errors.Is(err, ErrAdapterInitFailed) || !errors.Is(err, boom) {
+			t.Fatalf("NewServerWithError = (%v, %v), want (nil, ErrAdapterInitFailed wrapping redis unreachable)", srv, err)
+		}
+		if created == nil || created.initCalls.Load() != 1 || created.closeCalls.Load() != 1 {
+			t.Fatalf("failed adapter lifecycle: created=%v init=%d close=%d, want 1/1", created != nil, created.initCalls.Load(), created.closeCalls.Load())
+		}
+	}
+
+	// 2. NewServer still exposes init error via InitError() & AdapterInitError(), and SetAdapter() recovers it when healthy.
+	{
+		boom := errors.New("redis down at boot")
+		var rootAd *trackedFailAdapter
+		srv := NewServer(Config{
+			AdapterFactory: func(n *Namespace) Adapter {
+				rootAd = &trackedFailAdapter{MemoryAdapter: *NewMemoryAdapter(n), initErr: boom}
+				return rootAd
+			},
+		})
+		defer srv.Close()
+
+		if !errors.Is(srv.InitError(), ErrAdapterInitFailed) || !errors.Is(srv.Sockets().AdapterInitError(), ErrAdapterInitFailed) {
+			t.Fatalf("NewServer init errors: srv=%v nsp=%v, want ErrAdapterInitFailed", srv.InitError(), srv.Sockets().AdapterInitError())
+		}
+		if rootAd.closeCalls.Load() != 1 {
+			t.Fatalf("failed root adapter closeCalls=%d, want 1", rootAd.closeCalls.Load())
+		}
+
+		// Recover with a healthy MemoryAdapterFactory -> must succeed and clear InitError()!
+		if err := srv.SetAdapter(func(n *Namespace) Adapter { return NewMemoryAdapter(n) }); err != nil {
+			t.Fatalf("SetAdapter(healthy) failed: %v", err)
+		}
+		if srv.InitError() != nil || srv.Sockets().AdapterInitError() != nil {
+			t.Fatalf("InitError after healthy SetAdapter = (%v, %v), want nil", srv.InitError(), srv.Sockets().AdapterInitError())
+		}
+	}
+
+	// 3. SetAdapter returning Init() error must fail, close newly created adapters, and KEEP existing working adapters intact & open!
+	{
+		var origAdapters []*trackedFailAdapter
+		origFactory := func(n *Namespace) Adapter {
+			a := &trackedFailAdapter{MemoryAdapter: *NewMemoryAdapter(n)}
+			origAdapters = append(origAdapters, a)
+			return a
+		}
+		srv, err := NewServerWithError(Config{AdapterFactory: origFactory})
+		if err != nil {
+			t.Fatalf("NewServerWithError failed: %v", err)
+		}
+		defer srv.Close()
+		_ = srv.Of("/chat") // 2 namespaces: "/" and "/chat"
+		if len(origAdapters) != 2 {
+			t.Fatalf("expected 2 original adapters, got %d", len(origAdapters))
+		}
+
+		// Prepare a failing factory that succeeds on "/" and fails on "/chat".
+		boom := errors.New("redis sub failed on /chat")
+		var newCreated []*trackedFailAdapter
+		failFactory := func(n *Namespace) Adapter {
+			ie := error(nil)
+			if n.Name() == "/chat" {
+				ie = boom
+			}
+			a := &trackedFailAdapter{MemoryAdapter: *NewMemoryAdapter(n), initErr: ie}
+			newCreated = append(newCreated, a)
+			return a
+		}
+		if err := srv.SetAdapter(failFactory); !errors.Is(err, ErrAdapterInitFailed) {
+			t.Fatalf("SetAdapter(failing) err = %v, want ErrAdapterInitFailed", err)
+		}
+		// Both newly created adapters (the succeeded "/" and the failed "/chat") must be closed, and BOTH original adapters must remain open and active!
+		for i, na := range newCreated {
+			if na.closeCalls.Load() != 1 {
+				t.Fatalf("new adapter %d closeCalls=%d, want 1", i, na.closeCalls.Load())
+			}
+		}
+		for i, oa := range origAdapters {
+			if oa.closeCalls.Load() != 0 {
+				t.Fatalf("original adapter %d was closed (%d) despite SetAdapter failure!", i, oa.closeCalls.Load())
+			}
+		}
+		if srv.Adapter() == nil {
+			t.Fatalf("server AdapterFactory became nil")
+		}
+	}
+
+	// 4. Server.Shutdown with an ALREADY-CANCELED context must STILL close EVERY namespace adapter!
+	{
+		var mu sync.Mutex
+		closedByNsp := make(map[string]int)
+		srv, err := NewServerWithError(Config{
+			AdapterFactory: func(n *Namespace) Adapter {
+				name := n.Name()
+				return &closeTrackAdapter{
+					MemoryAdapter: *NewMemoryAdapter(n),
+					onClose: func() {
+						mu.Lock()
+						closedByNsp[name]++
+						mu.Unlock()
+					},
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServerWithError failed: %v", err)
+		}
+		_ = srv.Of("/chat")
+		_ = srv.Of("/admin")
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = srv.Shutdown(canceledCtx)
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, name := range []string{"/", "/chat", "/admin"} {
+			if closedByNsp[name] != 1 {
+				t.Fatalf("Shutdown(canceledCtx) close count for %s = %d, want 1", name, closedByNsp[name])
+			}
+		}
+	}
+}
+
+type closeTrackAdapter struct {
+	MemoryAdapter
+	onClose func()
+}
+
+func (a *closeTrackAdapter) Close() error {
+	if a.onClose != nil {
+		a.onClose()
+	}
+	return a.MemoryAdapter.Close()
+}
+
 var _ = json.Marshal

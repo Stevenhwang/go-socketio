@@ -111,7 +111,7 @@ if err := io.Shutdown(shutdownCtx); err != nil {
 }
 ```
 
-`socketio.Server.Shutdown(ctx)` disconnects active Socket.IO connections with `ReasonServerShutdown`, closes all namespace adapters, **shuts down the underlying Engine.IO sessions first** (immediately releasing hijacked WebSocket and long-polling connections), and finally shuts down any internally owned `http.Server` so active connections exit cleanly without timing out.
+`socketio.Server.Shutdown(ctx)` disconnects active Socket.IO connections with `ReasonServerShutdown`, always closes all namespace adapters (even if `ctx` is canceled or expired) so Redis buses and background loops never leak, **shuts down the underlying Engine.IO sessions first** (immediately releasing hijacked WebSocket and long-polling connections), and finally shuts down any internally owned `http.Server` so active connections exit cleanly without timing out.
 
 ---
 
@@ -130,7 +130,7 @@ When `Config.ConnectionStateRecovery.Enabled = true`:
 ### 4.2 Configuration Recommendations
 
 - **Single node**: Built-in `MemoryAdapter` works out of the box.
-- **Multi-node cluster**: Enable **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true` so a client disconnecting from Node 1 and reconnecting to Node 2 recovers its session and receives missed events emitted from any node or standalone `redisemitter` (standalone emitter broadcasts use unique deterministic offsets across cluster nodes and are deduplicated atomically in Redis).
+- **Multi-node cluster**: Enable **both** `socketio.Config.ConnectionStateRecovery.Enabled = true` and `redisadapter.Config.EnableRecoveryStore = true`, and prefer `socketio.NewServerWithError(cfg)` at startup so Redis adapter subscription failures fail fast instead of silently running degraded.
 - **`Local().Emit()` delivery vs. recovery**: `Local().Emit()` and `sock.Local().Emit()` deliver only to sockets on the local node without broadcasting to remote peers, while recording their offset in the shared `RecoveryStore` (matching official `SessionAwareAdapter`) so reconnects to any node can recover cleanly.
 - **Capacity limits**: For high-throughput broadcasts, configure `MaxBufferedPackets` (default `10_000`) and `MaxDisconnectionDuration` (default `2m`) to bound memory and Redis usage.
 

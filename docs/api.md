@@ -117,8 +117,8 @@ type Config struct {
 
 Core `Server` methods (implements `http.Handler`):
 
-- **Lifecycle & binding**: `ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)` / `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)` / `Engine() *engineio.Server`
-- **Runtime config & middleware**: `Path()` / `SetPath(p)` (propagates live to Engine.IO) / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f)` / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
+- **Construction & lifecycle**: `NewServer(cfg)` / `NewServerWithError(cfg) (*Server, error)` (returns an error if default `"/"` adapter `Init()` fails; recommended for Redis/cluster setups) / `InitError() error` / `ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)` (always closes all namespace adapters even if `ctx` is canceled/expired) / `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)` (call once before serving traffic; hot-rebinding while active connections exist is not supported) / `Engine() *engineio.Server`
+- **Runtime config & middleware**: `Path()` / `SetPath(p)` (propagates live to Engine.IO) / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f) error` (rolls back and preserves existing working adapters if `Init()` fails) / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
 - **Namespaces**: `Of(name, onConn...)` / `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)` / `OnNewNamespace(fn)` / `OffNewNamespace(fn...)` / `Namespaces()` / `Sockets()` / `AllSockets()`
 - **Connection & room hooks**: `Use(mw)` / `OnConnection(fn)` / `OffConnection(fn...)` / `OnCreateRoom(fn)` / `OnDeleteRoom(fn)` / `OnJoinRoom(fn)` / `OnLeaveRoom(fn)`
 - **Broadcast & cluster shortcuts**: `Emit` / `EmitWithAck` / `Send` / `Write` / `SendWithAck` / `WriteWithAck` / `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `FetchSockets`

@@ -117,8 +117,8 @@ type Config struct {
 
 `Server` 核心方法（实现 `http.Handler`）：
 
-- **生命周期与绑定**：`ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)` / `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)` / `Engine() *engineio.Server`
-- **动态配置与中间件**：`Path()` / `SetPath(p)`（同步更新底层 Engine.IO 路由并立即生效） / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f)` / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
+- **构造、生命周期与绑定**：`NewServer(cfg)` / `NewServerWithError(cfg) (*Server, error)`（默认 `"/"` 适配器 `Init()` 失败时直接返回错误，推荐在 Redis/集群场景使用）/ `InitError() error` / `ListenAndServe(addr)` / `Serve(ln)` / `Shutdown(ctx)`（无论 `ctx` 是否取消或过期，始终关闭全部命名空间适配器）/ `Close()` / `HTTPServer()` / `Bind(eio *engineio.Server)`（应在开始服务前调用一次，不支持运行中有活跃连接时热切换旧 Engine.IO）/ `Engine() *engineio.Server`
+- **动态配置与中间件**：`Path()` / `SetPath(p)`（同步更新底层 Engine.IO 路由并立即生效） / `ConnectTimeout()` / `SetConnectTimeout(d)` / `Adapter()` / `SetAdapter(f) error`（新适配器 `Init()` 失败时关闭新建实例并保留原有可用适配器） / `CleanupEmptyChildNamespaces()` / `SetCleanupEmptyChildNamespaces(v)` / `UseHTTP(mw)`
 - **命名空间**：`Of(name, onConn...)` / `OfRegExp(re, onConn...)` / `OfMatch(fn, onConn...)` / `OnNewNamespace(fn)` / `OffNewNamespace(fn...)` / `Namespaces()` / `Sockets()` / `AllSockets()`
 - **连接与房间钩子**：`Use(mw)` / `OnConnection(fn)` / `OffConnection(fn...)` / `OnCreateRoom(fn)` / `OnDeleteRoom(fn)` / `OnJoinRoom(fn)` / `OnLeaveRoom(fn)`
 - **广播与集群快捷方法**：`Emit` / `EmitWithAck` / `Send` / `Write` / `SendWithAck` / `WriteWithAck` / `To` / `In` / `Except` / `Local` / `Volatile` / `Compress` / `Timeout` / `SocketsJoin` / `SocketsLeave` / `DisconnectSockets` / `FetchSockets`

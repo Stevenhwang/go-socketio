@@ -3,6 +3,7 @@ package socketio
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"regexp"
@@ -137,6 +138,8 @@ type Server struct {
 	connectTimeout    time.Duration
 	pathVal           string
 	adapterFac        AdapterFactory
+	initErrMu         sync.RWMutex
+	initErr           error
 
 	mu              sync.RWMutex
 	boundEio        *engineio.Server
@@ -148,7 +151,41 @@ type Server struct {
 	ownedHTTPServer *http.Server
 }
 
+func newServer(cfg Config) (*Server, error) {
+	rc := resolveConfig(cfg)
+	eio := engineio.NewServer(rc.cfg.Engine)
+
+	s := &Server{
+		rc:                rc,
+		eio:               eio,
+		boundEio:          eio,
+		cleanupEmptyChild: rc.cfg.CleanupEmptyChildNamespaces,
+		connectTimeout:    rc.cfg.ConnectTimeout,
+		pathVal:           rc.cfg.Path,
+		adapterFac:        rc.adapterFac,
+		namespaces:        make(map[string]*Namespace),
+		clients:           make(map[*client]struct{}),
+	}
+	var rootInitErr error
+	s.sockets, rootInitErr = s.ofWithErr("/")
+	if rootInitErr != nil {
+		_ = eio.Close()
+		return nil, rootInitErr
+	}
+	s.bindEngine(eio)
+	return s, nil
+}
+
+// NewServerWithError creates a new Socket.IO v5 server and returns an error if the
+// default namespace adapter fails to initialize (recommended for Redis/cluster setups).
+func NewServerWithError(cfg Config) (*Server, error) {
+	return newServer(cfg)
+}
+
 // NewServer creates a new Socket.IO v5 server with the given configuration.
+// If the default namespace adapter fails to initialize, the error is logged and recorded
+// on Server.InitError() and Server.Sockets().AdapterInitError(); use NewServerWithError
+// to receive initialization failures directly as an error.
 func NewServer(cfg Config) *Server {
 	rc := resolveConfig(cfg)
 	eio := engineio.NewServer(rc.cfg.Engine)
@@ -164,10 +201,31 @@ func NewServer(cfg Config) *Server {
 		namespaces:        make(map[string]*Namespace),
 		clients:           make(map[*client]struct{}),
 	}
-	s.sockets = s.Of("/")
-
+	var rootInitErr error
+	s.sockets, rootInitErr = s.ofWithErr("/")
+	if rootInitErr != nil {
+		s.setInitErr(rootInitErr)
+	}
 	s.bindEngine(eio)
 	return s
+}
+
+// InitError returns any adapter initialization error recorded on this server, or nil if healthy.
+func (s *Server) InitError() error {
+	s.initErrMu.RLock()
+	err := s.initErr
+	s.initErrMu.RUnlock()
+	return err
+}
+
+func (s *Server) setInitErr(err error) {
+	s.initErrMu.Lock()
+	s.initErr = err
+	s.initErrMu.Unlock()
+}
+
+func (s *Server) clearInitErr() {
+	s.setInitErr(nil)
 }
 
 func (s *Server) isOpen() bool {
@@ -214,6 +272,8 @@ func (s *Server) UseHTTP(mw engineio.HTTPMiddleware) *Server {
 }
 
 // Bind binds this Socket.IO server to an existing Engine.IO v4 server instance.
+// Call Bind once before serving traffic; hot-rebinding while active connections exist
+// is not supported and does not shut down the previously bound Engine.IO server.
 func (s *Server) Bind(eio *engineio.Server) {
 	if eio == nil {
 		return
@@ -297,13 +357,12 @@ func (s *Server) Adapter() AdapterFactory {
 }
 
 // SetAdapter dynamically replaces the AdapterFactory and re-initializes existing namespaces.
-func (s *Server) SetAdapter(fac AdapterFactory) {
+// If any new adapter fails Init(), all newly created adapters are closed, existing adapters
+// remain intact, and the error is returned.
+func (s *Server) SetAdapter(fac AdapterFactory) error {
 	if fac == nil {
 		fac = func(nsp *Namespace) Adapter { return NewMemoryAdapter(nsp) }
 	}
-	s.cfgMu.Lock()
-	s.adapterFac = fac
-	s.cfgMu.Unlock()
 
 	s.mu.RLock()
 	nsps := make([]*Namespace, 0, len(s.namespaces))
@@ -312,28 +371,53 @@ func (s *Server) SetAdapter(fac AdapterFactory) {
 	}
 	s.mu.RUnlock()
 
+	type preparedSwap struct {
+		nsp  *Namespace
+		next Adapter
+	}
+	prepared := make([]preparedSwap, 0, len(nsps))
 	for _, n := range nsps {
 		next := fac(n)
 		if next == nil {
 			next = NewMemoryAdapter(n)
 		}
-		_ = next.Init()
-		var old Adapter
-		var installed bool
-		s.mu.Lock()
-		if s.isOpen() {
-			old = n.swapAdapter(next)
-			installed = true
-		}
-		s.mu.Unlock()
-		if !installed {
+		if err := next.Init(); err != nil {
 			_ = next.Close()
-			continue
+			for _, p := range prepared {
+				_ = p.next.Close()
+			}
+			return fmt.Errorf("%w: nsp=%s: %w", ErrAdapterInitFailed, n.Name(), err)
 		}
+		prepared = append(prepared, preparedSwap{nsp: n, next: next})
+	}
+
+	s.cfgMu.Lock()
+	s.adapterFac = fac
+	s.cfgMu.Unlock()
+
+	var toClose []Adapter
+	s.mu.Lock()
+	if !s.isOpen() {
+		s.mu.Unlock()
+		for _, p := range prepared {
+			_ = p.next.Close()
+		}
+		return ErrSocketClosed
+	}
+	for _, p := range prepared {
+		old := p.nsp.swapAdapter(p.next)
+		p.nsp.clearInitErr()
 		if old != nil {
-			_ = old.Close()
+			toClose = append(toClose, old)
 		}
 	}
+	s.mu.Unlock()
+
+	for _, old := range toClose {
+		_ = old.Close()
+	}
+	s.clearInitErr()
+	return nil
 }
 
 // Engine returns the underlying Engine.IO v4 server instance.
@@ -424,6 +508,14 @@ func (s *Server) SetCleanupEmptyChildNamespaces(v bool) {
 // "" normalizes to "/", and "admin" normalizes to "/admin".
 // Optional onConn callbacks are registered immediately if provided.
 func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
+	nsp, initErr := s.ofWithErr(name, onConn...)
+	if initErr != nil {
+		s.setInitErr(initErr)
+	}
+	return nsp
+}
+
+func (s *Server) ofWithErr(name string, onConn ...func(*Socket)) (*Namespace, error) {
 	norm := NormalizeNamespace(name)
 	s.mu.RLock()
 	if existing, ok := s.namespaces[norm]; ok {
@@ -431,27 +523,18 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 		for _, fn := range onConn {
 			existing.OnConnection(fn)
 		}
-		return existing
+		return existing, nil
 	}
-	var parents []*ParentNamespace
-	if norm != "/" {
-		parents = append(parents, s.parents...)
-	}
-	s.mu.RUnlock()
-
-	// Match official index.ts:813-818 outside Server.mu: Server.Of(name) only matches
-	// regex-based parent namespaces (OfRegExp), never function-based OfMatch whose matcher
-	// may depend on a real client auth payload.
 	var regexParents []*ParentNamespace
 	if norm != "/" {
-		s.mu.RLock()
 		for _, p := range s.parents {
 			if p.isRegExp {
 				regexParents = append(regexParents, p)
 			}
 		}
-		s.mu.RUnlock()
 	}
+	s.mu.RUnlock()
+
 	var matchedParent *ParentNamespace
 	for _, p := range regexParents {
 		if p.matchFn != nil && p.matchFn(norm, nil) {
@@ -460,7 +543,13 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 		}
 	}
 
-	nsp := newNamespace(norm, s)
+	nsp, initErr := newNamespace(norm, s)
+	if initErr != nil && matchedParent != nil {
+		if oldAdapter := nsp.getAdapter(); oldAdapter != nil {
+			_ = oldAdapter.Close()
+		}
+		return nil, initErr
+	}
 	if matchedParent != nil {
 		nsp.isDynamic = true
 		nsp.parent = matchedParent
@@ -486,7 +575,7 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 		for _, fn := range onConn {
 			existing.OnConnection(fn)
 		}
-		return existing
+		return existing, nil
 	}
 	s.namespaces[norm] = nsp
 	if matchedParent != nil {
@@ -503,7 +592,7 @@ func (s *Server) Of(name string, onConn ...func(*Socket)) *Namespace {
 		s.rc.logger.Debug("socketio: namespace created", "nsp", norm)
 		s.fireNewNamespace(nsp)
 	}
-	return nsp
+	return nsp, initErr
 }
 
 // OfRegExp registers a dynamic parent namespace matching any namespace name against re.
@@ -554,7 +643,13 @@ func (s *Server) getOrCreateNamespace(norm string, auth json.RawMessage) *Namesp
 
 	for _, p := range parents {
 		if p.matchFn != nil && p.matchFn(norm, auth) {
-			child := newNamespace(norm, s)
+			child, initErr := newNamespace(norm, s)
+			if initErr != nil {
+				if oldAdapter := child.getAdapter(); oldAdapter != nil {
+					_ = oldAdapter.Close()
+				}
+				return nil
+			}
 			child.isDynamic = true
 			child.parent = p
 
@@ -714,14 +809,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		c.disconnectAllWithReason(ReasonServerShutdown, false)
 	}
+	// Always close EVERY namespace adapter regardless of ctx cancellation/deadline
+	// (matching official socket.io/lib/index.ts:837-848 and documented Shutdown semantics)
+	// so Redis buses, heartbeat loops, and cloned connections never leak.
+	var adapterWG sync.WaitGroup
 	for _, nsp := range nsps {
-		if ctx != nil && ctx.Err() != nil {
-			break
-		}
 		if a := nsp.getAdapter(); a != nil {
-			_ = a.Close()
+			adapterWG.Add(1)
+			go func(ad Adapter) {
+				defer adapterWG.Done()
+				_ = ad.Close()
+			}(a)
 		}
 	}
+	adapterWG.Wait()
 
 	// Close Engine.IO sessions BEFORE http.Server.Shutdown so hijacked WS and pending
 	// long-polling requests terminate immediately instead of blocking http.Server.Shutdown.

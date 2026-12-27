@@ -17,6 +17,7 @@ var (
 	ErrMaxDepthExceeded       = errors.New("socketio: maximum nesting depth exceeded")
 	ErrUnsupported            = errors.New("socketio: operation not supported by adapter")
 	ErrParentFetchUnsupported = errors.New("socketio: fetchSockets() is not supported on parent namespaces")
+	ErrAdapterInitFailed      = errors.New("socketio: adapter initialization failed")
 	ErrClusterTimeout         = errors.New("socketio: cluster request timed out")
 )
 
