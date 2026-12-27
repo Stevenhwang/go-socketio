@@ -1,0 +1,189 @@
+package engineio
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// Direct translation of socket.io/packages/engine.io/lib/transports/websocket.ts.
+
+type wsTransport struct {
+	transportBase
+	conn         *websocket.Conn
+	writeMu      sync.Mutex
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
+	startReading chan struct{}
+	startOnce    sync.Once
+	dispatchCh   chan Packet
+	dispatchOnce sync.Once
+}
+
+func newWebSocketTransport(conn *websocket.Conn, query map[string]string) *wsTransport {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	t := &wsTransport{
+		transportBase: initTransportBase(query),
+		conn:          conn,
+		closeCtx:      closeCtx,
+		closeCancel:   closeCancel,
+		startReading:  make(chan struct{}),
+		dispatchCh:    make(chan Packet, 64),
+	}
+	t.writable = true
+	go t.dispatchLoop()
+	go t.readLoop()
+	return t
+}
+
+func (t *wsTransport) enableRead() {
+	t.startOnce.Do(func() {
+		close(t.startReading)
+	})
+}
+
+func (t *wsTransport) closeDispatch() {
+	t.dispatchOnce.Do(func() {
+		close(t.dispatchCh)
+	})
+}
+
+// dispatchLoop delivers incoming packets in strict FIFO order without blocking conn.Read()
+// (preventing deadlocks when an event handler blocks on EmitWithAck and keeping heartbeat reads unblocked).
+func (t *wsTransport) dispatchLoop() {
+	for pkt := range t.dispatchCh {
+		t.emitPacket(pkt)
+	}
+}
+
+func (t *wsTransport) Name() string {
+	return "websocket"
+}
+
+func (t *wsTransport) OnRequest(w http.ResponseWriter, r *http.Request) {}
+
+// readLoop delivers incoming WebSocket frames matching websocket.ts:20-26.
+func (t *wsTransport) readLoop() {
+	select {
+	case <-t.startReading:
+	case <-t.closeCtx.Done():
+		t.closeDispatch()
+		return
+	}
+	defer t.closeDispatch()
+
+	for {
+		msgType, data, err := t.conn.Read(t.closeCtx)
+		if err != nil {
+			// Official websocket.ts:25: socket.once("close", this.onClose.bind(this)).
+			if fn, ok := t.markClosedAndTakeCallback(); ok && fn != nil {
+				fn()
+			}
+			return
+		}
+
+		var pkt Packet
+		if msgType == websocket.MessageBinary {
+			pkt = DecodePacketBinary(data)
+		} else {
+			var decErr error
+			pkt, decErr = DecodePacketText(string(data))
+			if decErr != nil {
+				pkt = ErrorPacket()
+			}
+		}
+		select {
+		case t.dispatchCh <- pkt:
+		case <-t.closeCtx.Done():
+			return
+		}
+	}
+}
+
+// Send translates official WebSocket.send (websocket.ts:44-105).
+func (t *wsTransport) Send(packets []Packet) {
+	t.mu.Lock()
+	t.writable = false
+	t.mu.Unlock()
+
+	t.writeMu.Lock()
+	var writeErr error
+	for _, pkt := range packets {
+		text, bin, isBin, err := EncodePacket(pkt, t.supportsBinary)
+		if err != nil {
+			writeErr = err
+			break
+		}
+		if isBin {
+			writeErr = t.conn.Write(t.closeCtx, websocket.MessageBinary, bin)
+		} else {
+			writeErr = t.conn.Write(t.closeCtx, websocket.MessageText, []byte(text))
+		}
+		if writeErr != nil {
+			break
+		}
+	}
+	t.writeMu.Unlock()
+
+	if writeErr != nil {
+		// Official websocket.ts:98-99: this.onError("write error", err.stack).
+		t.emitError(writeErr)
+		return
+	}
+
+	// Official websocket.ts:101-103: emit("drain"); this.writable = true; emit("ready");
+	t.mu.Lock()
+	if t.readyState != TransportReadyOpen {
+		t.mu.Unlock()
+		return
+	}
+	t.writable = true
+	t.mu.Unlock()
+
+	t.emitDrain()
+	t.emitReady()
+}
+
+// Close translates official Transport.close (transport.ts:134-139).
+func (t *wsTransport) Close(fn func()) {
+	t.mu.Lock()
+	if t.readyState == TransportReadyClosed || t.readyState == TransportReadyClosing {
+		t.mu.Unlock()
+		return
+	}
+	t.readyState = TransportReadyClosing
+	discarded := t.discarded
+	t.mu.Unlock()
+
+	t.doClose(fn, discarded)
+}
+
+// doClose translates official WebSocket.doClose (websocket.ts:107-111).
+func (t *wsTransport) doClose(fn func(), discarded bool) {
+	t.enableRead()
+	t.closeCancel()
+	if discarded {
+		_ = t.conn.CloseNow()
+	} else {
+		done := make(chan struct{})
+		go func() {
+			_ = t.conn.Close(websocket.StatusNormalClosure, "")
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			_ = t.conn.CloseNow()
+			<-done
+		}
+	}
+	if fn != nil {
+		fn()
+	}
+	if closeFn, ok := t.markClosedAndTakeCallback(); ok && closeFn != nil {
+		closeFn()
+	}
+}

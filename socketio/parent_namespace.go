@@ -2,325 +2,329 @@ package socketio
 
 import (
 	"context"
-	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// OnceServerSideEvent registers a one-shot server-side event handler propagated to all future dynamic child namespaces.
-func (p *ParentNamespace) OnceServerSideEvent(event string, fn func(ev ServerSideEvent)) *ParentNamespace {
-	if fn == nil {
-		return p
+// Direct translation of socket.io/packages/socket.io/lib/parent-namespace.ts.
+
+var parentNamespaceSeq atomic.Uint64
+
+// ParentNamespace translates official ParentNamespace (parent-namespace.ts:30-109).
+type ParentNamespace struct {
+	*Namespace
+
+	mu       sync.RWMutex
+	children map[string]*Namespace
+}
+
+func newParentNamespace(server *Server) *ParentNamespace {
+	id := parentNamespaceSeq.Add(1) - 1
+	p := &ParentNamespace{
+		children: make(map[string]*Namespace),
 	}
-	p.mu.Lock()
-	if p.serverSideListeners == nil {
-		p.serverSideListeners = make(map[string][]serverSideListener)
+	p.Namespace = &Namespace{
+		name:              "/_" + uitoa(id),
+		server:            server,
+		sockets:           make(map[SocketID]*Socket),
+		preConnectSockets: make(map[SocketID]*Socket),
 	}
-	p.serverSideListeners[event] = append(p.serverSideListeners[event], serverSideListener{fn: fn, once: true})
-	p.mu.Unlock()
+	p.setAdapter(&parentBroadcastAdapter{parent: p})
 	return p
 }
 
-// OffServerSideEvent removes all propagated server-side event handlers for event.
-func (p *ParentNamespace) OffServerSideEvent(event string) *ParentNamespace {
-	p.mu.Lock()
-	delete(p.serverSideListeners, event)
-	p.mu.Unlock()
-	return p
+func uitoa(v uint64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
 }
 
-// ServerSideEmit sends a server-side event to every active dynamic child namespace of this parent.
-func (p *ParentNamespace) ServerSideEmit(event string, args ...any) error {
-	if IsReservedServerSideEvent(event) {
+// Emit broadcasts an event across all child namespaces (matching parent-namespace.ts:54-63).
+func (p *ParentNamespace) Emit(event string, args ...any) error {
+	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
-	for _, ch := range p.Children() {
-		if err := ch.ServerSideEmit(event, args...); err != nil {
-			return err
+	p.mu.RLock()
+	kids := make([]*Namespace, 0, len(p.children))
+	for _, c := range p.children {
+		kids = append(kids, c)
+	}
+	p.mu.RUnlock()
+
+	var firstErr error
+	for _, c := range kids {
+		if err := c.Emit(event, args...); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
-// ServerSideEmitWithAck sends a server-side event across all active dynamic child namespaces
-// and aggregates acknowledgements from every peer node of each child namespace.
-func (p *ParentNamespace) ServerSideEmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
-	if IsReservedServerSideEvent(event) {
-		return nil, ErrReservedEvent
+// FetchSockets strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:101-108.
+func (p *ParentNamespace) FetchSockets() ([]*RemoteSocket, error) {
+	return nil, ErrParentFetchUnsupported
+}
+
+// To returns a ParentBroadcastOperator so chained FetchSockets also returns ErrParentFetchUnsupported.
+func (p *ParentNamespace) To(rooms ...Room) *ParentBroadcastOperator {
+	return &ParentBroadcastOperator{
+		parent: p,
+		rooms:  toStringSet(rooms),
 	}
-	children := p.Children()
-	if len(children) == 0 {
-		return []AckResult{}, nil
-	}
-	var all []AckResult
-	for _, ch := range children {
-		res, err := ch.ServerSideEmitWithAck(ctx, event, args...)
-		all = append(all, res...)
-		if err != nil {
-			return all, err
-		}
-	}
-	return all, nil
 }
 
-// Emit broadcasts an event across all currently active dynamic child namespaces of this parent.
-func (p *ParentNamespace) Emit(event string, args ...any) error {
-	return p.newOperator().Emit(event, args...)
-}
-
-// EmitWithAck broadcasts an event expecting acknowledgements across all active dynamic child namespaces.
-func (p *ParentNamespace) EmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
-	return p.newOperator().EmitWithAck(ctx, event, args...)
-}
-
-// Send broadcasts a "message" event across all active dynamic child namespaces.
-func (p *ParentNamespace) Send(args ...any) error { return p.Emit("message", args...) }
-
-// Write is an alias for Send.
-func (p *ParentNamespace) Write(args ...any) error { return p.Send(args...) }
-
-// SendWithAck broadcasts a "message" event expecting acknowledgements across all active dynamic child namespaces.
-func (p *ParentNamespace) SendWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return p.EmitWithAck(ctx, "message", args...)
-}
-
-// WriteWithAck is an alias for SendWithAck.
-func (p *ParentNamespace) WriteWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return p.SendWithAck(ctx, args...)
-}
-
-// To returns an immutable ParentBroadcastOperator targeting rooms across all active child namespaces.
-func (p *ParentNamespace) To(rooms ...string) *ParentBroadcastOperator {
-	return p.newOperator().To(rooms...)
-}
-
-// In is an alias for To.
-func (p *ParentNamespace) In(rooms ...string) *ParentBroadcastOperator {
+// In is an alias for To on ParentNamespace.
+func (p *ParentNamespace) In(rooms ...Room) *ParentBroadcastOperator {
 	return p.To(rooms...)
 }
 
-// Except returns an immutable ParentBroadcastOperator excluding rooms across all active child namespaces.
-func (p *ParentNamespace) Except(rooms ...string) *ParentBroadcastOperator {
-	return p.newOperator().Except(rooms...)
+// Except returns a ParentBroadcastOperator excluding rooms.
+func (p *ParentNamespace) Except(rooms ...Room) *ParentBroadcastOperator {
+	return &ParentBroadcastOperator{
+		parent:      p,
+		exceptRooms: toStringSet(rooms),
+	}
 }
 
-// Local restricts delivery to sockets on the current server instance across all active child namespaces.
-func (p *ParentNamespace) Local() *ParentBroadcastOperator { return p.newOperator().Local() }
+// CreateChild creates and registers a concrete child namespace (matching parent-namespace.ts:65-99).
+func (p *ParentNamespace) CreateChild(name string) *Namespace {
+	child := newNamespace(p.server, name)
 
-// Volatile enables volatile delivery across all active child namespaces.
-func (p *ParentNamespace) Volatile() *ParentBroadcastOperator { return p.newOperator().Volatile() }
+	p.Namespace.mu.RLock()
+	fns := make([]NamespaceMiddleware, len(p.Namespace.fns))
+	copy(fns, p.Namespace.fns)
+	connFns := make([]func(*Socket), len(p.Namespace.onConnectionFns))
+	copy(connFns, p.Namespace.onConnectionFns)
+	p.Namespace.mu.RUnlock()
 
-// Compress configures HTTP polling compression across all active child namespaces.
-func (p *ParentNamespace) Compress(compress bool) *ParentBroadcastOperator {
-	return p.newOperator().Compress(compress)
-}
-
-// Timeout configures acknowledgement timeout across all active child namespaces.
-func (p *ParentNamespace) Timeout(d time.Duration) *ParentBroadcastOperator {
-	return p.newOperator().Timeout(d)
-}
-
-// SocketsJoin makes matching sockets across all active child namespaces join rooms.
-func (p *ParentNamespace) SocketsJoin(rooms ...string) error {
-	return p.newOperator().SocketsJoin(rooms...)
-}
-
-// SocketsLeave makes matching sockets across all active child namespaces leave rooms.
-func (p *ParentNamespace) SocketsLeave(rooms ...string) error {
-	return p.newOperator().SocketsLeave(rooms...)
-}
-
-// DisconnectSockets disconnects matching sockets across all active child namespaces.
-func (p *ParentNamespace) DisconnectSockets(closeTransport bool) error {
-	return p.newOperator().DisconnectSockets(closeTransport)
-}
-
-// FetchSockets is not supported on parent namespaces (matching official socket.io/lib/parent-namespace.ts:101-108).
-func (p *ParentNamespace) FetchSockets(ctx context.Context) ([]*RemoteSocket, error) {
-	return nil, ErrParentFetchUnsupported
-}
-
-// AllSockets returns a sorted, deduplicated slice of all connected socket IDs across all active child namespaces.
-func (p *ParentNamespace) AllSockets() []string {
-	seen := make(map[string]struct{})
-	for _, ch := range p.Children() {
-		for _, id := range ch.AllSockets() {
-			seen[id] = struct{}{}
+	child.mu.Lock()
+	child.fns = append(child.fns, fns...)
+	child.onConnectionFns = append(child.onConnectionFns, connFns...)
+	if p.server != nil && p.server.cfg.CleanupEmptyChildNamespaces {
+		child.onSocketRemoved = func(c *Namespace, _ *Socket) {
+			c.mu.RLock()
+			empty := len(c.sockets) == 0
+			c.mu.RUnlock()
+			if !empty {
+				return
+			}
+			if ad := c.getAdapter(); ad != nil {
+				_ = ad.Close()
+			}
+			p.server.deleteNamespace(c.name)
+			p.mu.Lock()
+			delete(p.children, c.name)
+			p.mu.Unlock()
 		}
 	}
-	out := make([]string, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
+	child.mu.Unlock()
+
+	p.mu.Lock()
+	p.children[name] = child
+	p.mu.Unlock()
+
+	if p.server != nil {
+		p.server.registerNamespace(name, child)
 	}
-	sort.Strings(out)
+
+	// Notify any new_namespace listeners registered on server.sockets (parent-namespace.ts:96).
+	if p.server != nil && p.server.sockets != nil {
+		p.server.sockets.emitNewNamespace(child)
+	}
+	return child
+}
+
+func (p *ParentNamespace) childNamespaces() []*Namespace {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]*Namespace, 0, len(p.children))
+	for _, c := range p.children {
+		out = append(out, c)
+	}
 	return out
 }
 
-func (p *ParentNamespace) newOperator() *ParentBroadcastOperator {
-	return &ParentBroadcastOperator{parent: p}
-}
-
-// ParentBroadcastOperator builds immutable broadcast operations across all active child namespaces
-// of a ParentNamespace.
+// ParentBroadcastOperator provides fluent broadcasting over a ParentNamespace while rejecting FetchSockets.
 type ParentBroadcastOperator struct {
-	parent     *ParentNamespace
-	rooms      []string
-	except     []string
-	flags      BroadcastFlags
-	timeout    time.Duration
-	hasTimeout bool
+	parent      *ParentNamespace
+	rooms       map[Room]struct{}
+	exceptRooms map[Room]struct{}
+	flags       BroadcastFlags
 }
 
-func (op *ParentBroadcastOperator) clone() *ParentBroadcastOperator {
-	var comp *bool
-	if op.flags.Compress != nil {
-		v := *op.flags.Compress
-		comp = &v
+func (op *ParentBroadcastOperator) To(rooms ...Room) *ParentBroadcastOperator {
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
 	}
-	return &ParentBroadcastOperator{
-		parent: op.parent,
-		rooms:  append([]string(nil), op.rooms...),
-		except: append([]string(nil), op.except...),
-		flags: BroadcastFlags{
-			Volatile:   op.flags.Volatile,
-			Compress:   comp,
-			Local:      op.flags.Local,
-			Timeout:    op.flags.Timeout,
-			TimeoutSet: op.flags.TimeoutSet,
-		},
-		timeout:    op.timeout,
-		hasTimeout: op.hasTimeout,
+	if next.rooms == nil {
+		next.rooms = make(map[Room]struct{})
 	}
+	for _, r := range rooms {
+		next.rooms[r] = struct{}{}
+	}
+	return next
 }
 
-func (op *ParentBroadcastOperator) To(rooms ...string) *ParentBroadcastOperator {
-	cp := op.clone()
-	cp.rooms = append(cp.rooms, rooms...)
-	return cp
-}
-
-func (op *ParentBroadcastOperator) In(rooms ...string) *ParentBroadcastOperator {
+func (op *ParentBroadcastOperator) In(rooms ...Room) *ParentBroadcastOperator {
 	return op.To(rooms...)
 }
 
-func (op *ParentBroadcastOperator) Except(rooms ...string) *ParentBroadcastOperator {
-	cp := op.clone()
-	cp.except = append(cp.except, rooms...)
-	return cp
+func (op *ParentBroadcastOperator) Except(rooms ...Room) *ParentBroadcastOperator {
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
+	}
+	if next.exceptRooms == nil {
+		next.exceptRooms = make(map[Room]struct{})
+	}
+	for _, r := range rooms {
+		next.exceptRooms[r] = struct{}{}
+	}
+	return next
 }
 
 func (op *ParentBroadcastOperator) Local() *ParentBroadcastOperator {
-	cp := op.clone()
-	cp.flags.Local = true
-	return cp
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
+	}
+	next.flags.Local = true
+	return next
 }
 
 func (op *ParentBroadcastOperator) Volatile() *ParentBroadcastOperator {
-	cp := op.clone()
-	cp.flags.Volatile = true
-	return cp
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
+	}
+	next.flags.Volatile = true
+	return next
 }
 
-func (op *ParentBroadcastOperator) Compress(compress bool) *ParentBroadcastOperator {
-	cp := op.clone()
-	v := compress
-	cp.flags.Compress = &v
-	return cp
+func (op *ParentBroadcastOperator) Compress(c bool) *ParentBroadcastOperator {
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
+	}
+	b := c
+	next.flags.Compress = &b
+	return next
 }
 
 func (op *ParentBroadcastOperator) Timeout(d time.Duration) *ParentBroadcastOperator {
-	cp := op.clone()
-	cp.timeout = d
-	cp.hasTimeout = true
-	cp.flags.Timeout = d
-	cp.flags.TimeoutSet = true
-	return cp
-}
-
-func (op *ParentBroadcastOperator) applyTo(ch *Namespace) *BroadcastOperator {
-	bop := newBroadcastOperator(ch, BroadcastOptions{
-		Rooms:  op.rooms,
-		Except: op.except,
-		Flags:  op.flags,
-	})
-	if op.hasTimeout {
-		bop = bop.Timeout(op.timeout)
+	if d < 0 {
+		d = 0
 	}
-	return bop
+	next := &ParentBroadcastOperator{
+		parent:      op.parent,
+		rooms:       cloneStringSet(op.rooms),
+		exceptRooms: cloneStringSet(op.exceptRooms),
+		flags:       op.flags,
+	}
+	td := d
+	next.flags.Timeout = &td
+	return next
 }
 
-// Emit broadcasts event to matching sockets across all active child namespaces.
+// FetchSockets strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:107.
+func (op *ParentBroadcastOperator) FetchSockets() ([]*RemoteSocket, error) {
+	return nil, ErrParentFetchUnsupported
+}
+
+// Emit broadcasts to all child namespaces.
 func (op *ParentBroadcastOperator) Emit(event string, args ...any) error {
-	if IsReservedEvent(event) {
+	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
-	for _, ch := range op.parent.Children() {
-		if err := op.applyTo(ch).Emit(event, args...); err != nil {
-			return err
-		}
-	}
-	return nil
+	data := make([]any, 0, 1+len(args))
+	data = append(data, event)
+	data = append(data, args...)
+	pkt := Packet{Type: PacketEvent, Data: data}
+	ad := op.parent.getAdapter()
+	return ad.Broadcast(&pkt, BroadcastOptions{
+		Rooms:  op.rooms,
+		Except: op.exceptRooms,
+		Flags:  op.flags,
+	})
 }
 
-// EmitWithAck broadcasts event expecting acknowledgements from all matching sockets across all active child namespaces.
-func (op *ParentBroadcastOperator) EmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
-	if IsReservedEvent(event) {
-		return nil, ErrReservedEvent
-	}
-	children := op.parent.Children()
-	if len(children) == 0 {
-		return []AckResult{}, nil
-	}
-	var (
-		all     []AckResult
-		firstEr error
-	)
-	for _, ch := range children {
-		res, err := op.applyTo(ch).EmitWithAck(ctx, event, args...)
-		all = append(all, res...)
-		if err != nil && firstEr == nil {
-			firstEr = err
-		}
-	}
-	return all, firstEr
+// parentBroadcastAdapter translates official ParentBroadcastAdapter (parent-namespace.ts:115-121).
+type parentBroadcastAdapter struct {
+	parent *ParentNamespace
 }
 
-func (op *ParentBroadcastOperator) Send(args ...any) error  { return op.Emit("message", args...) }
-func (op *ParentBroadcastOperator) Write(args ...any) error { return op.Send(args...) }
-func (op *ParentBroadcastOperator) SendWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return op.EmitWithAck(ctx, "message", args...)
+func (a *parentBroadcastAdapter) Init() error                                  { return nil }
+func (a *parentBroadcastAdapter) Close() error                                 { return nil }
+func (a *parentBroadcastAdapter) ServerCount(ctx context.Context) (int, error) { return 1, nil }
+func (a *parentBroadcastAdapter) AddAll(SocketID, map[Room]struct{}) error     { return nil }
+func (a *parentBroadcastAdapter) Del(SocketID, Room) error                     { return nil }
+func (a *parentBroadcastAdapter) DelAll(SocketID) error                        { return nil }
+func (a *parentBroadcastAdapter) Sockets(map[Room]struct{}) (map[SocketID]struct{}, error) {
+	return nil, nil
 }
-func (op *ParentBroadcastOperator) WriteWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return op.SendWithAck(ctx, args...)
-}
-
-func (op *ParentBroadcastOperator) SocketsJoin(rooms ...string) error {
-	for _, ch := range op.parent.Children() {
-		if err := op.applyTo(ch).SocketsJoin(rooms...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (op *ParentBroadcastOperator) SocketsLeave(rooms ...string) error {
-	for _, ch := range op.parent.Children() {
-		if err := op.applyTo(ch).SocketsLeave(rooms...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (op *ParentBroadcastOperator) DisconnectSockets(closeTransport bool) error {
-	for _, ch := range op.parent.Children() {
-		if err := op.applyTo(ch).DisconnectSockets(closeTransport); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// FetchSockets is not supported on parent namespaces (matching official socket.io/lib/parent-namespace.ts:101-108).
-func (op *ParentBroadcastOperator) FetchSockets(ctx context.Context) ([]*RemoteSocket, error) {
+func (a *parentBroadcastAdapter) SocketRooms(SocketID) []Room { return nil }
+func (a *parentBroadcastAdapter) FetchSockets(BroadcastOptions) ([]SocketDetails, error) {
 	return nil, ErrParentFetchUnsupported
+}
+func (a *parentBroadcastAdapter) AddSockets(BroadcastOptions, []Room) error      { return nil }
+func (a *parentBroadcastAdapter) DelSockets(BroadcastOptions, []Room) error      { return nil }
+func (a *parentBroadcastAdapter) DisconnectSockets(BroadcastOptions, bool) error { return nil }
+func (a *parentBroadcastAdapter) ServerSideEmit([]any) error                     { return ErrUnsupported }
+func (a *parentBroadcastAdapter) PersistSession(SessionToPersist) error          { return nil }
+func (a *parentBroadcastAdapter) RestoreSession(context.Context, PrivateSessionID, string) (*Session, error) {
+	return nil, nil
+}
+
+func (a *parentBroadcastAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	for _, child := range a.parent.childNamespaces() {
+		if ad := child.getAdapter(); ad != nil {
+			_ = ad.Broadcast(packet, opts)
+		}
+	}
+	return nil
+}
+
+func (a *parentBroadcastAdapter) BroadcastWithAck(packet *Packet, opts BroadcastOptions, clientCountCallback func(int), ack func([]any)) error {
+	if clientCountCallback != nil {
+		clientCountCallback(0)
+	}
+	return nil
+}
+
+func toStringSet(items []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		out[item] = struct{}{}
+	}
+	return out
+}
+
+func (n *Namespace) emitNewNamespace(child *Namespace) {
+	n.mu.RLock()
+	fns := make([]func(*Namespace), len(n.onNewNspFns))
+	copy(fns, n.onNewNspFns)
+	n.mu.RUnlock()
+	for _, fn := range fns {
+		fn(child)
+	}
 }

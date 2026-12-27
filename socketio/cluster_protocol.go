@@ -1,365 +1,506 @@
 package socketio
 
 import (
-	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"strings"
+	"reflect"
+	"sync"
 	"time"
 )
 
-// EmitterUID is the reserved sender UID used by standalone emitters (e.g. RedisEmitter).
-// Messages from EmitterUID are processed by every server node in the cluster.
-const EmitterUID = "emitter"
+// Direct translation of socket.io/packages/socket.io-adapter/lib/cluster-adapter.ts (protocol types & codecs).
 
-// Default cluster timing constants matching official socket.io-adapter.
 const (
-	DefaultHeartbeatInterval = 5 * time.Second
-	DefaultHeartbeatTimeout  = 10 * time.Second
-	DefaultClusterTimeout    = 5 * time.Second
+	// EmitterUID mirrors official EMITTER_UID (cluster-adapter.ts:11).
+	EmitterUID = "emitter"
+
+	defaultClusterTimeout     = 5 * time.Second
+	defaultHeartbeatInterval  = 5 * time.Second
+	defaultHeartbeatTimeout   = 10 * time.Second
+	inMemoryBinarySentinelKey = "__socketio_bin__"
 )
 
-// Default Redis bus naming constants shared across cluster adapters and standalone emitters.
-const (
-	DefaultRedisChannelPrefix = "socket.io"
-	DefaultRedisStreamName    = "socket.io"
-	DefaultRedisStreamMaxLen  = 10000
-)
+// ServerID is the unique identifier of a cluster server node (cluster-adapter.ts:25).
+type ServerID = string
 
-// MessageType identifies the kind of cluster protocol message.
+// Offset is the unique packet identifier used for Connection State Recovery (cluster-adapter.ts:30).
+type Offset = string
+
+// MessageType matches official MessageType enum (cluster-adapter.ts:45-59).
 type MessageType int
 
 const (
-	MsgInitialHeartbeat     MessageType = 1
-	MsgHeartbeat            MessageType = 2
-	MsgBroadcast            MessageType = 3
-	MsgSocketsJoin          MessageType = 4
-	MsgSocketsLeave         MessageType = 5
-	MsgDisconnectSockets    MessageType = 6
-	MsgFetchSockets         MessageType = 7
-	MsgFetchSocketsResponse MessageType = 8
-	MsgServerSideEmit       MessageType = 9
-	MsgServerSideEmitReply  MessageType = 10
-	MsgBroadcastClientCount MessageType = 11
-	MsgBroadcastAck         MessageType = 12
-	MsgAdapterClose         MessageType = 13
+	MessageTypeInitialHeartbeat       MessageType = 1
+	MessageTypeHeartbeat              MessageType = 2
+	MessageTypeBroadcast              MessageType = 3
+	MessageTypeSocketsJoin            MessageType = 4
+	MessageTypeSocketsLeave           MessageType = 5
+	MessageTypeDisconnectSockets      MessageType = 6
+	MessageTypeFetchSockets           MessageType = 7
+	MessageTypeFetchSocketsResponse   MessageType = 8
+	MessageTypeServerSideEmit         MessageType = 9
+	MessageTypeServerSideEmitResponse MessageType = 10
+	MessageTypeBroadcastClientCount   MessageType = 11
+	MessageTypeBroadcastAck           MessageType = 12
+	MessageTypeAdapterClose           MessageType = 13
 )
 
-// String returns a human-readable name for a MessageType.
-func (t MessageType) String() string {
-	switch t {
-	case MsgInitialHeartbeat:
-		return "INITIAL_HEARTBEAT"
-	case MsgHeartbeat:
-		return "HEARTBEAT"
-	case MsgBroadcast:
-		return "BROADCAST"
-	case MsgSocketsJoin:
-		return "SOCKETS_JOIN"
-	case MsgSocketsLeave:
-		return "SOCKETS_LEAVE"
-	case MsgDisconnectSockets:
-		return "DISCONNECT_SOCKETS"
-	case MsgFetchSockets:
-		return "FETCH_SOCKETS"
-	case MsgFetchSocketsResponse:
-		return "FETCH_SOCKETS_RESPONSE"
-	case MsgServerSideEmit:
-		return "SERVER_SIDE_EMIT"
-	case MsgServerSideEmitReply:
-		return "SERVER_SIDE_EMIT_RESPONSE"
-	case MsgBroadcastClientCount:
-		return "BROADCAST_CLIENT_COUNT"
-	case MsgBroadcastAck:
-		return "BROADCAST_ACK"
-	case MsgAdapterClose:
-		return "ADAPTER_CLOSE"
-	default:
-		return "UNKNOWN"
-	}
+// ClusterAdapterOptions mirrors official ClusterAdapterOptions (cluster-adapter.ts:32-43).
+type ClusterAdapterOptions struct {
+	HeartbeatInterval time.Duration // default: 5s
+	HeartbeatTimeout  time.Duration // default: 10s
 }
 
-// ClusterWireBroadcastFlags is the JSON-serializable subset of BroadcastFlags.
-type ClusterWireBroadcastFlags struct {
-	Volatile   bool  `json:"volatile,omitempty"`
-	Compress   *bool `json:"compress,omitempty"`
-	Local      bool  `json:"local,omitempty"`
-	Timeout    int64 `json:"timeoutMs,omitempty"`
-	TimeoutSet bool  `json:"timeoutSet,omitempty"`
+// WireBroadcastFlags is the JSON-serializable representation of BroadcastFlags (cluster-adapter.ts:68-75).
+type WireBroadcastFlags struct {
+	Volatile  bool   `json:"volatile,omitempty"`
+	Compress  *bool  `json:"compress,omitempty"`
+	Local     bool   `json:"local,omitempty"`
+	Broadcast bool   `json:"broadcast,omitempty"`
+	Binary    bool   `json:"binary,omitempty"`
+	TimeoutMs *int64 `json:"timeout,omitempty"`
 }
 
-// ClusterWireBroadcastOptions is the JSON-serializable form of BroadcastOptions.
-type ClusterWireBroadcastOptions struct {
-	Rooms  []string                  `json:"rooms,omitempty"`
-	Except []string                  `json:"except,omitempty"`
-	Flags  ClusterWireBroadcastFlags `json:"flags,omitempty"`
+// WireBroadcastOptions is the JSON-serializable representation of BroadcastOptions (cluster-adapter.ts:74).
+type WireBroadcastOptions struct {
+	Rooms  []Room             `json:"rooms"`
+	Except []Room             `json:"except"`
+	Flags  WireBroadcastFlags `json:"flags"`
 }
 
-// RemoteSocketSnapshot is the JSON-serializable representation of a connected socket
-// transferred across cluster nodes in FetchSockets responses.
-type RemoteSocketSnapshot struct {
-	ID        string         `json:"id"`
-	Handshake Handshake      `json:"handshake"`
-	Rooms     []string       `json:"rooms"`
-	Data      map[string]any `json:"data,omitempty"`
-}
-
-// ClusterMessage is the cross-node envelope published for cluster operations and standalone emitters.
+// ClusterMessage matches official ClusterMessage (cluster-adapter.ts:61-107).
 type ClusterMessage struct {
-	Type MessageType `json:"type"`
-	UID  string      `json:"uid"`
+	UID  ServerID    `json:"uid"`
 	NSP  string      `json:"nsp"`
-
-	Packet         *EncodedPacket               `json:"packet,omitempty"`
-	Opts           *ClusterWireBroadcastOptions `json:"opts,omitempty"`
-	RequestID      string                       `json:"requestId,omitempty"`
-	AckID          int                          `json:"ackId,omitempty"`
-	SenderRecorded bool                         `json:"senderRecorded,omitempty"`
-
-	Rooms          []string `json:"rooms,omitempty"`
-	CloseTransport bool     `json:"close,omitempty"`
-
-	ServerEvent string            `json:"serverEvent,omitempty"`
-	ServerArgs  []json.RawMessage `json:"serverArgs,omitempty"`
-	ServerBins  [][]byte          `json:"serverBins,omitempty"`
-
-	Offset         string `json:"offset,omitempty"`
-	OffsetAppended bool   `json:"offsetAppended,omitempty"`
+	Type MessageType `json:"type"`
+	Data any         `json:"data,omitempty"`
 }
 
-// ClusterResponse is a targeted reply sent back to a specific requester UID in the cluster.
+// ClusterResponse matches official ClusterResponse (cluster-adapter.ts:118-150).
 type ClusterResponse struct {
-	Type        MessageType            `json:"type"`
-	UID         string                 `json:"uid"`
-	TargetUID   string                 `json:"targetUid,omitempty"`
-	NSP         string                 `json:"nsp"`
-	RequestID   string                 `json:"requestId"`
-	ClientCount int                    `json:"clientCount,omitempty"`
-	Ack         *AckResult             `json:"ack,omitempty"`
-	Sockets     []RemoteSocketSnapshot `json:"sockets,omitempty"`
+	UID  ServerID    `json:"uid"`
+	NSP  string      `json:"nsp"`
+	Type MessageType `json:"type"`
+	Data any         `json:"data,omitempty"`
 }
 
-// ToWireBroadcastOptions converts BroadcastOptions into a JSON-safe wire representation.
-func ToWireBroadcastOptions(opts BroadcastOptions) *ClusterWireBroadcastOptions {
-	var comp *bool
-	if opts.Flags.Compress != nil {
-		v := *opts.Flags.Compress
-		comp = &v
-	}
-	var timeoutMs int64
-	if opts.Flags.Timeout > 0 {
-		timeoutMs = opts.Flags.Timeout.Milliseconds()
-	}
-	return &ClusterWireBroadcastOptions{
-		Rooms:  append([]string(nil), opts.Rooms...),
-		Except: append([]string(nil), opts.Except...),
-		Flags: ClusterWireBroadcastFlags{
-			Volatile:   opts.Flags.Volatile,
-			Compress:   comp,
-			Local:      opts.Flags.Local,
-			Timeout:    timeoutMs,
-			TimeoutSet: opts.Flags.TimeoutSet,
-		},
-	}
+// BroadcastMessageData matches MessageType.BROADCAST data payload (cluster-adapter.ts:72-78).
+type BroadcastMessageData struct {
+	Opts      WireBroadcastOptions `json:"opts"`
+	Packet    *WirePacket          `json:"packet"`
+	RequestID string               `json:"requestId,omitempty"`
 }
 
-// FromWireBroadcastOptions restores BroadcastOptions from its wire representation.
-func FromWireBroadcastOptions(w *ClusterWireBroadcastOptions) BroadcastOptions {
-	if w == nil {
-		return BroadcastOptions{}
-	}
-	var comp *bool
-	if w.Flags.Compress != nil {
-		v := *w.Flags.Compress
-		comp = &v
-	}
-	return BroadcastOptions{
-		Rooms:  append([]string(nil), w.Rooms...),
-		Except: append([]string(nil), w.Except...),
-		Flags: BroadcastFlags{
-			Volatile:   w.Flags.Volatile,
-			Compress:   comp,
-			Local:      w.Flags.Local,
-			Timeout:    time.Duration(w.Flags.Timeout) * time.Millisecond,
-			TimeoutSet: w.Flags.TimeoutSet || w.Flags.Timeout > 0,
-		},
-	}
+// RoomMutationMessageData matches SOCKETS_JOIN / SOCKETS_LEAVE / DISCONNECT_SOCKETS payload (cluster-adapter.ts:79-92).
+type RoomMutationMessageData struct {
+	Opts  WireBroadcastOptions `json:"opts"`
+	Rooms []Room               `json:"rooms,omitempty"`
+	Close bool                 `json:"close,omitempty"`
 }
 
-// EncodeClusterMessage marshals a ClusterMessage to JSON bytes.
-func EncodeClusterMessage(msg ClusterMessage) ([]byte, error) {
-	if msg.NSP != "" {
-		msg.NSP = NormalizeNamespace(msg.NSP)
-	}
-	return json.Marshal(msg)
+// FetchSocketsMessageData matches MessageType.FETCH_SOCKETS payload (cluster-adapter.ts:93-99).
+type FetchSocketsMessageData struct {
+	Opts      WireBroadcastOptions `json:"opts"`
+	RequestID string               `json:"requestId"`
 }
 
-func (t MessageType) valid() bool {
-	switch t {
-	case MsgInitialHeartbeat,
-		MsgHeartbeat,
-		MsgBroadcast,
-		MsgSocketsJoin,
-		MsgSocketsLeave,
-		MsgDisconnectSockets,
-		MsgFetchSockets,
-		MsgServerSideEmit,
-		MsgAdapterClose,
-		MsgFetchSocketsResponse,
-		MsgServerSideEmitReply,
-		MsgBroadcastClientCount,
-		MsgBroadcastAck:
-		return true
-	default:
-		return false
+// ServerSideEmitMessageData matches MessageType.SERVER_SIDE_EMIT payload (cluster-adapter.ts:100-106).
+type ServerSideEmitMessageData struct {
+	RequestID string `json:"requestId,omitempty"`
+	Packet    []any  `json:"packet"`
+}
+
+// RemoteSocketDetails is the wire representation of SocketDetails (cluster-adapter.ts:295-300).
+type RemoteSocketDetails struct {
+	ID        SocketID  `json:"id"`
+	Handshake Handshake `json:"handshake"`
+	Rooms     []Room    `json:"rooms"`
+	Data      any       `json:"data,omitempty"`
+}
+
+// FetchSocketsResponseData matches FETCH_SOCKETS_RESPONSE payload (cluster-adapter.ts:123-128).
+type FetchSocketsResponseData struct {
+	RequestID string                `json:"requestId"`
+	Sockets   []RemoteSocketDetails `json:"sockets"`
+}
+
+// ServerSideEmitResponseData matches SERVER_SIDE_EMIT_RESPONSE payload (cluster-adapter.ts:130-135).
+type ServerSideEmitResponseData struct {
+	RequestID string `json:"requestId"`
+	Packet    any    `json:"packet"`
+}
+
+// BroadcastClientCountData matches BROADCAST_CLIENT_COUNT payload (cluster-adapter.ts:137-142).
+type BroadcastClientCountData struct {
+	RequestID   string `json:"requestId"`
+	ClientCount int    `json:"clientCount"`
+}
+
+// BroadcastAckData matches BROADCAST_ACK payload (cluster-adapter.ts:144-149).
+type BroadcastAckData struct {
+	RequestID string `json:"requestId"`
+	Packet    []any  `json:"packet"`
+}
+
+// WirePacket is the JSON-serializable representation of a Socket.IO Packet (preserving binary payloads).
+type WirePacket struct {
+	Type PacketType `json:"type"`
+	NSP  string     `json:"nsp,omitempty"`
+	Data any        `json:"data,omitempty"`
+	ID   *int       `json:"id,omitempty"`
+}
+
+func toWirePacket(pkt Packet) WirePacket {
+	return WirePacket{
+		Type: pkt.Type,
+		NSP:  pkt.NSP,
+		Data: encodeBinarySafe(pkt.Data),
+		ID:   pkt.ID,
 	}
 }
 
-func (t MessageType) validResponse() bool {
-	switch t {
-	case MsgFetchSocketsResponse,
-		MsgServerSideEmitReply,
-		MsgBroadcastClientCount,
-		MsgBroadcastAck:
-		return true
-	default:
-		return false
+func fromWirePacket(wp WirePacket) Packet {
+	return Packet{
+		Type: wp.Type,
+		NSP:  wp.NSP,
+		Data: decodeBinarySafe(wp.Data),
+		ID:   wp.ID,
 	}
 }
 
-// DecodeClusterMessage unmarshals a ClusterMessage from JSON bytes.
-func DecodeClusterMessage(data []byte) (ClusterMessage, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ClusterMessage{}, errors.New("socketio: invalid cluster message")
-	}
-	var msg *ClusterMessage
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
+// MarshalClusterMessage encodes a ClusterMessage to JSON preserving binary payloads.
+func MarshalClusterMessage(msg ClusterMessage) ([]byte, error) {
+	encoded := msg
+	encoded.Data = encodeBinarySafe(msg.Data)
+	return json.Marshal(encoded)
+}
+
+// UnmarshalClusterMessage decodes a JSON ClusterMessage restoring binary payloads.
+func UnmarshalClusterMessage(raw []byte) (ClusterMessage, error) {
+	var msg ClusterMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
 		return ClusterMessage{}, err
 	}
-	if msg == nil || !msg.Type.valid() || msg.UID == "" {
-		return ClusterMessage{}, errors.New("socketio: invalid cluster message fields")
-	}
-	msg.NSP = NormalizeNamespace(msg.NSP)
-	return *msg, nil
+	msg.Data = decodeBinarySafe(msg.Data)
+	return msg, nil
 }
 
-// EncodeClusterResponse marshals a ClusterResponse to JSON bytes.
-func EncodeClusterResponse(resp ClusterResponse) ([]byte, error) {
-	if resp.NSP != "" {
-		resp.NSP = NormalizeNamespace(resp.NSP)
-	}
-	return json.Marshal(resp)
+// MarshalClusterResponse encodes a ClusterResponse to JSON preserving binary payloads.
+func MarshalClusterResponse(resp ClusterResponse) ([]byte, error) {
+	encoded := resp
+	encoded.Data = encodeBinarySafe(resp.Data)
+	return json.Marshal(encoded)
 }
 
-// DecodeClusterResponse unmarshals a ClusterResponse from JSON bytes.
-func DecodeClusterResponse(data []byte) (ClusterResponse, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ClusterResponse{}, errors.New("socketio: invalid cluster response")
-	}
-	var resp *ClusterResponse
-	if err := json.Unmarshal(trimmed, &resp); err != nil {
+// UnmarshalClusterResponse decodes a JSON ClusterResponse restoring binary payloads.
+func UnmarshalClusterResponse(raw []byte) (ClusterResponse, error) {
+	var resp ClusterResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
 		return ClusterResponse{}, err
 	}
-	if resp == nil || !resp.Type.validResponse() || resp.UID == "" {
-		return ClusterResponse{}, errors.New("socketio: invalid cluster response fields")
-	}
-	resp.NSP = NormalizeNamespace(resp.NSP)
-	return *resp, nil
+	resp.Data = decodeBinarySafe(resp.Data)
+	return resp, nil
 }
 
-// PubSubBroadcastChannel returns the Redis Pub/Sub broadcast channel for prefix and namespace.
-func PubSubBroadcastChannel(prefix, nsp string) string {
-	if prefix == "" {
-		prefix = DefaultRedisChannelPrefix
-	}
-	return prefix + "#" + NormalizeNamespace(nsp) + "#"
+// MarshalValue encodes arbitrary data (such as BroadcastMessageData) as JSON bytes for ClusterMessage.Data.
+func MarshalValue(v any) ([]byte, error) {
+	return json.Marshal(encodeBinarySafe(v))
 }
 
-// PubSubResponseChannel returns the Redis Pub/Sub response channel for a specific node UID and namespace.
-func PubSubResponseChannel(prefix, uid, nsp string) string {
-	if prefix == "" {
-		prefix = DefaultRedisChannelPrefix
+// UnmarshalValue decodes ClusterMessage.Data into dst, keeping tagged binary maps intact
+// until the domain struct (such as fromWirePacket) calls decodeBinarySafe.
+func UnmarshalValue(src any, dst any) error {
+	var raw []byte
+	switch x := src.(type) {
+	case []byte:
+		raw = x
+	case json.RawMessage:
+		raw = x
+	default:
+		b, err := json.Marshal(src)
+		if err != nil {
+			return err
+		}
+		raw = b
 	}
-	return prefix + "-request#" + uid + "#" + NormalizeNamespace(nsp) + "#"
+	return json.Unmarshal(raw, dst)
 }
 
-// RedisStreamKey returns the Redis Stream key for baseName and namespace.
-func RedisStreamKey(baseName, nsp string) string {
-	if baseName == "" {
-		baseName = DefaultRedisStreamName
+func encodeOptions(opts BroadcastOptions) WireBroadcastOptions {
+	rooms := make([]Room, 0, len(opts.Rooms))
+	for r := range opts.Rooms {
+		rooms = append(rooms, r)
 	}
-	norm := NormalizeNamespace(nsp)
-	if norm == "/" {
-		return baseName
+	except := make([]Room, 0, len(opts.Except))
+	for r := range opts.Except {
+		except = append(except, r)
 	}
-	return baseName + "#" + strings.TrimPrefix(norm, "") + "#"
+	wf := WireBroadcastFlags{
+		Volatile:  opts.Flags.Volatile,
+		Compress:  opts.Flags.Compress,
+		Local:     opts.Flags.Local,
+		Broadcast: opts.Flags.Broadcast,
+		Binary:    opts.Flags.Binary,
+	}
+	if opts.Flags.Timeout != nil {
+		ms := opts.Flags.Timeout.Milliseconds()
+		wf.TimeoutMs = &ms
+	}
+	return WireBroadcastOptions{
+		Rooms:  rooms,
+		Except: except,
+		Flags:  wf,
+	}
 }
 
-// RedisStreamResponseKey returns the dedicated Redis Stream key for targeted cluster
-// responses destined to node uid on namespace nsp (mirroring PubSubResponseChannel and
-// official doPublishResponse(requesterUid, response) point-to-point targeting).
-func RedisStreamResponseKey(baseName, uid, nsp string) string {
-	if baseName == "" {
-		baseName = DefaultRedisStreamName
+func decodeOptions(w WireBroadcastOptions) BroadcastOptions {
+	rooms := make(map[Room]struct{}, len(w.Rooms))
+	for _, r := range w.Rooms {
+		rooms[r] = struct{}{}
 	}
-	norm := NormalizeNamespace(nsp)
-	return baseName + "-request#" + uid + "#" + norm + "#"
+	except := make(map[Room]struct{}, len(w.Except))
+	for _, r := range w.Except {
+		except[r] = struct{}{}
+	}
+	bf := BroadcastFlags{
+		Volatile:  w.Flags.Volatile,
+		Compress:  w.Flags.Compress,
+		Local:     w.Flags.Local,
+		Broadcast: w.Flags.Broadcast,
+		Binary:    w.Flags.Binary,
+	}
+	if w.Flags.TimeoutMs != nil {
+		d := time.Duration(*w.Flags.TimeoutMs) * time.Millisecond
+		bf.Timeout = &d
+	}
+	return BroadcastOptions{
+		Rooms:  rooms,
+		Except: except,
+		Flags:  bf,
+	}
 }
 
-// AppendOffsetToEncodedEvent appends offset to a pre-encoded non-ack Socket.IO EVENT
-// or BINARY_EVENT header string (used when a cluster receives an un-offset event while
-// Connection State Recovery is enabled).
-func AppendOffsetToEncodedEvent(pkt EncodedPacket, offset string, cfg ParserConfig) (EncodedPacket, error) {
-	decoded, err := DecodePacket(pkt.Header, cfg)
-	if err != nil {
-		return pkt, err
-	}
-	if (decoded.Type != PacketEvent && decoded.Type != PacketBinaryEvent) || decoded.HasAckID {
-		return pkt, nil
-	}
-	elems, ok := decodeJSONArray(decoded.Data, cfg.withDefaults().MaxPayloadElements)
-	if !ok {
-		return pkt, ErrInvalidPayload
-	}
-	offRaw, err := json.Marshal(offset)
-	if err != nil {
-		return pkt, err
-	}
-	elems = append(elems, json.RawMessage(offRaw))
-	newData, err := marshalNoEscape(elems)
-	if err != nil {
-		return pkt, err
-	}
-	decoded.Data = newData
-	newHeader, err := EncodePacket(decoded)
-	if err != nil {
-		return pkt, err
-	}
-	return EncodedPacket{
-		Header:   newHeader,
-		Binaries: pkt.Binaries,
-	}, nil
+// randomClusterID mirrors official randomId() (cluster-adapter.ts:14-16): 8 random bytes hex-encoded.
+func randomClusterID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
-// BuildServerSideEmitMessage constructs a ClusterMessage of type MsgServerSideEmit
-// (extracting binary attachments into ServerBins so binary payloads survive JSON round-trips).
-func BuildServerSideEmitMessage(nsp, uid, event, requestID string, args []any, cfg ParserConfig) (ClusterMessage, error) {
-	if IsReservedServerSideEvent(event) {
-		return ClusterMessage{}, ErrReservedEvent
+// OffsetGenerator generates monotonic, collision-free recovery offsets across processes.
+type OffsetGenerator struct {
+	mu     sync.Mutex
+	prev   string
+	seq    uint64
+	instID string
+}
+
+// NewOffsetGenerator creates an OffsetGenerator with a unique random instance token
+// so independent processes emitting within the same millisecond never collide.
+func NewOffsetGenerator() *OffsetGenerator {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return &OffsetGenerator{instID: hex.EncodeToString(b[:])}
+}
+
+// Next generates a new unique recovery offset.
+func (g *OffsetGenerator) Next() string {
+	now := yeastEncode(uint64(time.Now().UnixMilli()))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now != g.prev {
+		g.seq = 0
+		g.prev = now
+		return now + "-" + g.instID
 	}
-	rawArgs, bins, err := encodeServerSideArgs(event, args, cfg)
-	if err != nil {
-		return ClusterMessage{}, err
+	s := g.seq
+	g.seq++
+	return now + "." + yeastEncode(s) + "-" + g.instID
+}
+
+var sharedFallbackOffsetGen = NewOffsetGenerator()
+
+func nextOffsetFallback() string {
+	return sharedFallbackOffsetGen.Next()
+}
+
+// encodeBinarySafe recursively converts []byte/Binary values into tagged base64 objects
+// so JSON round-trips across Redis / ClusterBus never turn binary payloads into plain strings.
+func encodeBinarySafe(v any) any {
+	if v == nil {
+		return nil
 	}
-	return ClusterMessage{
-		Type:        MsgServerSideEmit,
-		UID:         uid,
-		NSP:         NormalizeNamespace(nsp),
-		RequestID:   requestID,
-		ServerEvent: event,
-		ServerArgs:  rawArgs,
-		ServerBins:  bins,
-	}, nil
+	switch x := v.(type) {
+	case json.RawMessage:
+		return x
+	case Binary:
+		if x == nil {
+			return nil
+		}
+		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = encodeBinarySafe(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = encodeBinarySafe(val)
+		}
+		return out
+	case Packet:
+		return toWirePacket(x)
+	case WirePacket:
+		return WirePacket{Type: x.Type, NSP: x.NSP, Data: encodeBinarySafe(x.Data), ID: x.ID}
+	case []RemoteSocketDetails:
+		out := make([]RemoteSocketDetails, len(x))
+		for i, item := range x {
+			itemCopy := item
+			itemCopy.Data = encodeBinarySafe(item.Data)
+			out[i] = itemCopy
+		}
+		return out
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return nil
+		}
+		return encodeBinarySafe(rv.Elem().Interface())
+	case reflect.Slice:
+		if rv.IsNil() {
+			return nil
+		}
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			cp := make([]byte, rv.Len())
+			reflect.Copy(reflect.ValueOf(cp), rv)
+			return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(cp)}
+		}
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = encodeBinarySafe(rv.Index(i).Interface())
+		}
+		return out
+	case reflect.Array:
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = encodeBinarySafe(rv.Index(i).Interface())
+		}
+		return out
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			out[mapKeyToString(iter.Key())] = encodeBinarySafe(iter.Value().Interface())
+		}
+		return out
+	case reflect.Struct:
+		if canMarshalToJSON(rv) {
+			if m, ok := marshalValueToAny(rv); ok {
+				return encodeBinarySafe(m)
+			}
+			return v
+		}
+		out := make(map[string]any)
+		encodeStructFields(rv, rv.Type(), out)
+		return out
+	}
+	return v
+}
+
+func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any) {
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		parts := splitComma(tag)
+		name := parts[0]
+		omitempty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitempty = true
+			}
+		}
+		fv := rv.Field(i)
+		if sf.Anonymous && name == "" {
+			fval := fv
+			if fval.Kind() == reflect.Pointer {
+				if fval.IsNil() {
+					continue
+				}
+				fval = fval.Elem()
+			}
+			if fval.Kind() == reflect.Struct {
+				encodeStructFields(fval, fval.Type(), out)
+				continue
+			}
+		}
+		if !sf.IsExported() || (omitempty && isEmptyJSONValue(fv)) {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if name != "" {
+			out[name] = encodeBinarySafe(fv.Interface())
+		}
+	}
+}
+
+func splitComma(s string) []string {
+	if s == "" {
+		return []string{"", ""}
+	}
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ',' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func decodeBinarySafe(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = decodeBinarySafe(item)
+		}
+		return out
+	case map[string]any:
+		if rawB64, ok := x[inMemoryBinarySentinelKey].(string); ok && len(x) == 1 {
+			if decoded, err := base64.StdEncoding.DecodeString(rawB64); err == nil {
+				return decoded
+			}
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = decodeBinarySafe(val)
+		}
+		return out
+	}
+	return v
 }

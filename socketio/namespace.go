@@ -2,603 +2,401 @@ package socketio
 
 import (
 	"context"
-	"fmt"
-	"sort"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Stevenhwang/go-socketio/engineio"
 )
 
-// Namespace represents a multiplexed Socket.IO communication channel (default "/").
+// Direct translation of socket.io/packages/socket.io/lib/namespace.ts.
+
+// NamespaceMiddleware translates namespace.use() middleware (namespace.ts:219-258).
+type NamespaceMiddleware func(sock *Socket, next func(err error))
+
+// Namespace translates official Namespace (socket.io/packages/socket.io/lib/namespace.ts:121-787).
 type Namespace struct {
-	name      string
-	server    *Server
-	isDynamic bool
-	parent    *ParentNamespace
+	name   string
+	server *Server
 
-	ackSeq       atomic.Int64
-	pendingCount atomic.Int32
+	adapterMu sync.RWMutex
+	adapter   Adapter
 
-	mu                  sync.RWMutex
-	middlewares         []MiddlewareFunc
-	connHandlers        []func(*Socket)
-	serverSideListeners map[string][]serverSideListener
-	sockets             map[string]*Socket
-	pendingRecoveryPIDs map[string]struct{}
-	cleanupEmpty        *bool
+	mu                sync.RWMutex
+	sockets           map[SocketID]*Socket
+	preConnectSockets map[SocketID]*Socket
+	fns               []NamespaceMiddleware
+	onConnectionFns   []func(*Socket)
+	onNewNspFns       []func(*Namespace)
+	onSocketRemoved   func(nsp *Namespace, sock *Socket)
 
-	adapter Adapter
-
-	hookMu        sync.RWMutex
-	createRoomFns []func(room string)
-	deleteRoomFns []func(room string)
-	joinRoomFns   []func(room, sid string)
-	leaveRoomFns  []func(room, sid string)
-
-	initErrMu sync.RWMutex
-	initErr   error
+	serverSideEmitter eventEmitter
+	ids               atomic.Int64
 }
 
-func newNamespace(name string, srv *Server) (*Namespace, error) {
-	nsp := &Namespace{
-		name:    name,
-		server:  srv,
-		sockets: make(map[string]*Socket),
+func newNamespace(server *Server, name string) *Namespace {
+	n := &Namespace{
+		name:              name,
+		server:            server,
+		sockets:           make(map[SocketID]*Socket),
+		preConnectSockets: make(map[SocketID]*Socket),
 	}
-	adapterFac := srv.Adapter()
-	if adapterFac != nil {
-		nsp.adapter = adapterFac(nsp)
+	n.initAdapter()
+	return n
+}
+
+// Name returns the namespace pathname (e.g. "/" or "/chat").
+func (n *Namespace) Name() string { return n.name }
+
+// Server returns the owning Socket.IO Server.
+func (n *Namespace) Server() *Server { return n.server }
+
+// Adapter returns the namespace's active Adapter.
+func (n *Namespace) Adapter() Adapter { return n.getAdapter() }
+
+func (n *Namespace) getAdapter() Adapter {
+	n.adapterMu.RLock()
+	defer n.adapterMu.RUnlock()
+	return n.adapter
+}
+
+func (n *Namespace) setAdapter(a Adapter) {
+	n.adapterMu.Lock()
+	n.adapter = a
+	n.adapterMu.Unlock()
+}
+
+func (n *Namespace) initAdapter() error {
+	if n.server == nil {
+		return nil
 	}
-	if nsp.adapter == nil {
-		nsp.adapter = NewMemoryAdapter(nsp)
+	fac := n.server.getAdapterFactory()
+	if fac == nil {
+		n.setAdapter(NewMemoryAdapter(n))
+		return nil
 	}
-	if srv == nil || srv.isOpen() {
-		if err := nsp.adapter.Init(); err != nil {
-			_ = nsp.adapter.Close()
-			wrapped := fmt.Errorf("%w: nsp=%s: %w", ErrAdapterInitFailed, name, err)
-			nsp.setInitErr(wrapped)
-			if srv != nil {
-				srv.rc.logger.Error("socketio: adapter init failed", "nsp", name, "err", err)
-			}
-			return nsp, wrapped
-		}
-	}
-	return nsp, nil
-}
-
-// AdapterInitError returns any error encountered while initializing this namespace's Adapter.
-func (n *Namespace) AdapterInitError() error {
-	n.initErrMu.RLock()
-	err := n.initErr
-	n.initErrMu.RUnlock()
-	return err
-}
-
-func (n *Namespace) setInitErr(err error) {
-	n.initErrMu.Lock()
-	n.initErr = err
-	n.initErrMu.Unlock()
-}
-
-func (n *Namespace) clearInitErr() {
-	n.setInitErr(nil)
-}
-
-func (n *Namespace) localMemoryAdapter() *MemoryAdapter {
-	a := n.getAdapter()
-	switch v := a.(type) {
-	case *MemoryAdapter:
-		return v
-	case *ClusterAdapter:
-		return v.MemoryAdapter
-	case *ClusterAdapterWithHeartbeat:
-		if v.ClusterAdapter != nil {
-			return v.ClusterAdapter.MemoryAdapter
+	ad := fac(n)
+	n.setAdapter(ad)
+	if ad != nil {
+		if err := ad.Init(); err != nil {
+			n.server.setInitErr(err)
+			return err
 		}
 	}
 	return nil
 }
 
-// Name returns the normalized namespace name (e.g. "/" or "/admin").
-func (n *Namespace) Name() string { return n.name }
+// nspName, nspNextID, nspGetSocket implement namespaceAdapterHost.
+func (n *Namespace) nspName() string { return n.name }
 
-// Server returns the Socket.IO Server owning this namespace.
-func (n *Namespace) Server() *Server { return n.server }
+func (n *Namespace) nspNextID() int {
+	return int(n.ids.Add(1) - 1)
+}
 
-// Adapter returns the room/broadcast adapter bound to this namespace.
-func (n *Namespace) Adapter() Adapter { return n.getAdapter() }
-
-func (n *Namespace) getAdapter() Adapter {
+func (n *Namespace) nspGetSocket(id string) *Socket {
 	n.mu.RLock()
-	a := n.adapter
-	n.mu.RUnlock()
-	return a
+	defer n.mu.RUnlock()
+	return n.sockets[id]
 }
 
-func (n *Namespace) setAdapter(a Adapter) {
-	n.mu.Lock()
-	n.adapter = a
-	n.mu.Unlock()
-}
-
-func (n *Namespace) swapAdapter(a Adapter) Adapter {
-	n.mu.Lock()
-	old := n.adapter
-	n.adapter = a
-	n.mu.Unlock()
-	return old
-}
-
-func (n *Namespace) hasSockets() bool {
+// Sockets returns a snapshot map of currently connected sockets in this namespace.
+func (n *Namespace) Sockets() map[SocketID]*Socket {
 	n.mu.RLock()
-	has := len(n.sockets) > 0
-	n.mu.RUnlock()
-	return has
-}
-
-// Use appends a connection middleware executed before accepting a client into this namespace.
-func (n *Namespace) Use(mw MiddlewareFunc) *Namespace {
-	if mw == nil {
-		return n
+	defer n.mu.RUnlock()
+	out := make(map[SocketID]*Socket, len(n.sockets))
+	for k, v := range n.sockets {
+		out[k] = v
 	}
-	n.mu.Lock()
-	n.middlewares = append(n.middlewares, mw)
-	n.mu.Unlock()
-	return n
-}
-
-// OnConnection registers a callback invoked when a socket completes connecting to this namespace.
-func (n *Namespace) OnConnection(fn func(s *Socket)) *Namespace {
-	if fn == nil {
-		return n
-	}
-	n.mu.Lock()
-	n.connHandlers = append(n.connHandlers, fn)
-	n.mu.Unlock()
-	return n
-}
-
-// OffConnection removes connection handlers registered on this namespace.
-// When no callbacks are supplied, all connection handlers are removed.
-// When one or more callbacks are supplied, the first matching occurrence of each callback is removed
-// (matching official namespace.off("connection", fn)).
-func (n *Namespace) OffConnection(fn ...func(s *Socket)) *Namespace {
-	n.mu.Lock()
-	if len(fn) == 0 {
-		n.connHandlers = nil
-		n.mu.Unlock()
-		return n
-	}
-	list := n.connHandlers
-	for _, target := range fn {
-		if target == nil {
-			continue
-		}
-		for i, cur := range list {
-			if sameFuncPtr(cur, target) {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-	}
-	n.connHandlers = list
-	n.mu.Unlock()
-	return n
-}
-
-// OnServerSideEvent registers a handler invoked when a ServerSideEmit event arrives for this namespace.
-func (n *Namespace) OnServerSideEvent(event string, fn func(ev ServerSideEvent)) *Namespace {
-	if fn == nil {
-		return n
-	}
-	n.mu.Lock()
-	if n.serverSideListeners == nil {
-		n.serverSideListeners = make(map[string][]serverSideListener)
-	}
-	n.serverSideListeners[event] = append(n.serverSideListeners[event], serverSideListener{fn: fn, once: false})
-	n.mu.Unlock()
-	return n
-}
-
-// OnceServerSideEvent registers a one-shot handler for the next ServerSideEmit event with the given name.
-func (n *Namespace) OnceServerSideEvent(event string, fn func(ev ServerSideEvent)) *Namespace {
-	if fn == nil {
-		return n
-	}
-	n.mu.Lock()
-	if n.serverSideListeners == nil {
-		n.serverSideListeners = make(map[string][]serverSideListener)
-	}
-	n.serverSideListeners[event] = append(n.serverSideListeners[event], serverSideListener{fn: fn, once: true})
-	n.mu.Unlock()
-	return n
-}
-
-// OffServerSideEvent removes all ServerSideEmit handlers registered for event.
-func (n *Namespace) OffServerSideEvent(event string) *Namespace {
-	n.mu.Lock()
-	delete(n.serverSideListeners, event)
-	n.mu.Unlock()
-	return n
-}
-
-// OnCreateRoom registers a hook invoked when a new room is created in this namespace.
-func (n *Namespace) OnCreateRoom(fn func(room string)) *Namespace {
-	n.addCreateRoomHook(fn)
-	return n
-}
-
-// OnDeleteRoom registers a hook invoked when a room becomes empty and is deleted in this namespace.
-func (n *Namespace) OnDeleteRoom(fn func(room string)) *Namespace {
-	n.addDeleteRoomHook(fn)
-	return n
-}
-
-// OnJoinRoom registers a hook invoked when a socket joins a room in this namespace.
-func (n *Namespace) OnJoinRoom(fn func(room, sid string)) *Namespace {
-	n.addJoinRoomHook(fn)
-	return n
-}
-
-// OnLeaveRoom registers a hook invoked when a socket leaves a room in this namespace.
-func (n *Namespace) OnLeaveRoom(fn func(room, sid string)) *Namespace {
-	n.addLeaveRoomHook(fn)
-	return n
-}
-
-// ServerSideEmit sends a server-to-server event to all OTHER Socket.IO servers in the cluster.
-func (n *Namespace) ServerSideEmit(event string, args ...any) error {
-	return emitServerSideEmit(n.getAdapter(), event, args)
-}
-
-// ServerSideEmitWithAck sends a server-to-server event and waits for an acknowledgement
-// from every other Socket.IO server in the cluster (or until ctx/default timeout expires).
-func (n *Namespace) ServerSideEmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
-	return emitServerSideEmitWithAck(ctx, n.getAdapter(), event, args)
-}
-
-func (n *Namespace) dispatchServerSideEvent(ev ServerSideEvent) {
-	n.mu.Lock()
-	list := n.serverSideListeners[ev.Name]
-	matched := make([]serverSideListener, len(list))
-	copy(matched, list)
-	if len(list) > 0 {
-		remaining := make([]serverSideListener, 0, len(list))
-		for _, l := range list {
-			if !l.once {
-				remaining = append(remaining, l)
-			}
-		}
-		if len(remaining) == 0 {
-			delete(n.serverSideListeners, ev.Name)
-		} else {
-			n.serverSideListeners[ev.Name] = remaining
-		}
-	}
-	n.mu.Unlock()
-
-	for _, l := range matched {
-		l.fn(ev)
-	}
-}
-
-func (n *Namespace) middlewaresSnapshot() []MiddlewareFunc {
-	n.mu.RLock()
-	out := append([]MiddlewareFunc(nil), n.middlewares...)
-	n.mu.RUnlock()
 	return out
 }
 
-func (n *Namespace) connHandlersSnapshot() []func(*Socket) {
+func (n *Namespace) allSockets() []*Socket {
 	n.mu.RLock()
-	out := append([]func(*Socket){}, n.connHandlers...)
-	n.mu.RUnlock()
-	return out
-}
-
-func (n *Namespace) fireConnection(sock *Socket) {
-	n.mu.RLock()
-	fns := append([]func(*Socket){}, n.connHandlers...)
-	n.mu.RUnlock()
-	for _, fn := range fns {
-		fn(sock)
-	}
-}
-
-func (n *Namespace) addSocket(sock *Socket) {
-	n.mu.Lock()
-	n.sockets[sock.ID()] = sock
-	n.mu.Unlock()
-}
-
-func (n *Namespace) removeSocket(sid string) {
-	n.mu.Lock()
-	delete(n.sockets, sid)
-	n.mu.Unlock()
-}
-
-func (n *Namespace) getSocket(sid string) *Socket {
-	n.mu.RLock()
-	s := n.sockets[sid]
-	n.mu.RUnlock()
-	return s
-}
-
-func (n *Namespace) tryRestoreSession(pid, offset string) (*RestoredSession, bool) {
-	store, ok := n.getAdapter().(SessionStore)
-	if !ok {
-		return nil, false
-	}
-	return store.RestoreSession(pid, offset)
-}
-
-// claimRecoveryPID atomically reserves pid for an in-flight recovery handshake so two
-// concurrent reconnects with the same pid cannot both restore into duplicate sockets sharing one sid.
-func (n *Namespace) claimRecoveryPID(pid string) bool {
-	if pid == "" {
-		return false
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.pendingRecoveryPIDs == nil {
-		n.pendingRecoveryPIDs = make(map[string]struct{})
-	}
-	if _, exists := n.pendingRecoveryPIDs[pid]; exists {
-		return false
-	}
-	n.pendingRecoveryPIDs[pid] = struct{}{}
-	return true
-}
-
-func (n *Namespace) releaseRecoveryPID(pid string) {
-	if pid == "" {
-		return
-	}
-	n.mu.Lock()
-	delete(n.pendingRecoveryPIDs, pid)
-	n.mu.Unlock()
-}
-
-func (n *Namespace) tryConsumeSession(pid string) {
-	defer n.releaseRecoveryPID(pid)
-	if consumer, ok := n.getAdapter().(SessionConsumer); ok {
-		_ = consumer.DeleteSession(pid)
-	}
-}
-
-func (n *Namespace) isEmptyForCleanup() bool {
-	n.mu.RLock()
-	empty := len(n.sockets) == 0
-	n.mu.RUnlock()
-	return empty && n.pendingCount.Load() == 0
-}
-
-// SetCleanupEmpty overrides whether this dynamic child namespace is automatically
-// removed once it becomes empty. Calling this with false overrides Server-level CleanupEmptyChildNamespaces.
-func (n *Namespace) SetCleanupEmpty(cleanup bool) *Namespace {
-	v := cleanup
-	n.mu.Lock()
-	n.cleanupEmpty = &v
-	n.mu.Unlock()
-	return n
-}
-
-func (n *Namespace) shouldCleanupEmptyChild() bool {
-	if !n.isDynamic || n.parent == nil {
-		return false
-	}
-	n.mu.RLock()
-	explicit := n.cleanupEmpty
-	n.mu.RUnlock()
-	if explicit != nil {
-		return *explicit
-	}
-	if parentVal, set := n.parent.getCleanupEmpty(); set {
-		return parentVal
-	}
-	if n.server != nil {
-		return n.server.CleanupEmptyChildNamespaces()
-	}
-	return false
-}
-
-// Sockets returns a snapshot slice of all currently connected sockets in this namespace.
-func (n *Namespace) Sockets() []*Socket {
-	n.mu.RLock()
+	defer n.mu.RUnlock()
 	out := make([]*Socket, 0, len(n.sockets))
 	for _, s := range n.sockets {
 		out = append(out, s)
 	}
-	n.mu.RUnlock()
 	return out
 }
 
-// AllSockets returns a sorted slice of all currently connected socket IDs in this namespace.
-func (n *Namespace) AllSockets() []string {
-	n.mu.RLock()
-	out := make([]string, 0, len(n.sockets))
-	for id := range n.sockets {
-		out = append(out, id)
+// Use registers a connection middleware for this namespace (matching namespace.ts:219-227).
+func (n *Namespace) Use(fn NamespaceMiddleware) *Namespace {
+	if fn == nil {
+		return n
 	}
-	n.mu.RUnlock()
-	sort.Strings(out)
-	return out
+	n.mu.Lock()
+	n.fns = append(n.fns, fn)
+	n.mu.Unlock()
+	return n
 }
 
-// Count returns the number of currently connected sockets in this namespace.
-func (n *Namespace) Count() int {
-	n.mu.RLock()
-	c := len(n.sockets)
-	n.mu.RUnlock()
-	return c
+// OnConnection registers a callback invoked when a client connects to this namespace
+// (matching official on("connection") / on("connect"), namespace.ts:35-41).
+func (n *Namespace) OnConnection(fn func(*Socket)) *Namespace {
+	if fn == nil {
+		return n
+	}
+	n.mu.Lock()
+	n.onConnectionFns = append(n.onConnectionFns, fn)
+	n.mu.Unlock()
+	return n
 }
 
-func (n *Namespace) nextAckID() int {
-	return int(n.ackSeq.Add(1) - 1)
+// OnServerSideEvent registers a listener for incoming serverSideEmit events from cluster peers
+// (matching namespace.ts:516-531, 596-598).
+func (n *Namespace) OnServerSideEvent(event string, fn EventHandler) *Namespace {
+	if fn == nil {
+		return n
+	}
+	n.serverSideEmitter.on(event, func(args ...any) {
+		var evArgs []any
+		var ack AckFunc
+		if len(args) > 0 {
+			evArgs, _ = args[0].([]any)
+		}
+		if len(args) > 1 {
+			ack, _ = args[1].(AckFunc)
+		}
+		fn(evArgs, ack)
+	})
+	return n
 }
 
-// Emit broadcasts an event to all connected sockets in this namespace.
+// To targets rooms when emitting on this namespace (matching namespace.ts:278-283).
+func (n *Namespace) To(rooms ...Room) *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).To(rooms...)
+}
+
+// In is an alias for To (matching namespace.ts:297-302).
+func (n *Namespace) In(rooms ...Room) *BroadcastOperator {
+	return n.To(rooms...)
+}
+
+// Except excludes rooms when emitting on this namespace (matching namespace.ts:322-327).
+func (n *Namespace) Except(rooms ...Room) *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Except(rooms...)
+}
+
+// Compress sets the compress flag for broadcasting on this namespace (matching namespace.ts:623-628).
+func (n *Namespace) Compress(compress bool) *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Compress(compress)
+}
+
+// Volatile marks subsequent broadcasts on this namespace as volatile (matching namespace.ts:642-647).
+func (n *Namespace) Volatile() *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Volatile()
+}
+
+// Local restricts subsequent broadcasts on this namespace to this node (matching namespace.ts:660-665).
+func (n *Namespace) Local() *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Local()
+}
+
+// Timeout sets the timeout for subsequent EmitWithAck calls on this namespace (matching namespace.ts:683-688).
+func (n *Namespace) Timeout(d time.Duration) *BroadcastOperator {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Timeout(d)
+}
+
+// Emit broadcasts an event to all connected clients in this namespace (matching namespace.ts:462-470).
 func (n *Namespace) Emit(event string, args ...any) error {
-	return newBroadcastOperator(n, BroadcastOptions{}).Emit(event, args...)
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).Emit(event, args...)
 }
 
-// EmitWithAck broadcasts an event expecting an acknowledgement from all connected sockets.
-func (n *Namespace) EmitWithAck(ctx context.Context, event string, args ...any) ([]AckResult, error) {
-	return newBroadcastOperator(n, BroadcastOptions{}).EmitWithAck(ctx, event, args...)
-}
-
-// Send broadcasts a "message" event to all connected sockets in this namespace.
+// Send emits a "message" event to all connected clients in this namespace (matching namespace.ts:489-494).
 func (n *Namespace) Send(args ...any) error {
 	return n.Emit("message", args...)
 }
 
-// Write is an alias for Send.
+// Write is an alias for Send (matching namespace.ts:501-506).
 func (n *Namespace) Write(args ...any) error {
-	return n.Send(args...)
+	return n.Emit("message", args...)
 }
 
-// SendWithAck broadcasts a "message" event with acknowledgement to all connected sockets.
-func (n *Namespace) SendWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return n.EmitWithAck(ctx, "message", args...)
+// ServerSideEmit sends a message to other Socket.IO servers in the cluster (matching namespace.ts:536-549).
+func (n *Namespace) ServerSideEmit(event string, args ...any) error {
+	if isReservedEvent(event) {
+		return ErrReservedEvent
+	}
+	pkt := make([]any, 0, 1+len(args))
+	pkt = append(pkt, event)
+	pkt = append(pkt, args...)
+	return n.getAdapter().ServerSideEmit(pkt)
 }
 
-// WriteWithAck is an alias for SendWithAck.
-func (n *Namespace) WriteWithAck(ctx context.Context, args ...any) ([]AckResult, error) {
-	return n.SendWithAck(ctx, args...)
+// ServerSideEmitWithAck sends a message to cluster peers and waits for acknowledgements
+// (matching namespace.ts:569-587).
+func (n *Namespace) ServerSideEmitWithAck(ctx context.Context, event string, timeout time.Duration, args ...any) ([]any, error) {
+	if isReservedEvent(event) {
+		return nil, ErrReservedEvent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pkt := make([]any, 0, 1+len(args))
+	pkt = append(pkt, event)
+	pkt = append(pkt, args...)
+	if ca, ok := n.getAdapter().(*ClusterAdapterWithHeartbeat); ok {
+		if timeout <= 0 {
+			timeout = defaultClusterTimeout
+		}
+		return ca.ServerSideEmitWithAck(ctx, timeout, pkt)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return nil, n.getAdapter().ServerSideEmit(pkt)
 }
 
-func (n *Namespace) To(rooms ...string) *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).To(rooms...)
-}
-
-func (n *Namespace) In(rooms ...string) *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).In(rooms...)
-}
-
-func (n *Namespace) Except(rooms ...string) *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).Except(rooms...)
-}
-
-func (n *Namespace) Local() *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).Local()
-}
-
-func (n *Namespace) Volatile() *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).Volatile()
-}
-
-func (n *Namespace) Compress(compress bool) *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).Compress(compress)
-}
-
-func (n *Namespace) Timeout(d time.Duration) *BroadcastOperator {
-	return newBroadcastOperator(n, BroadcastOptions{}).Timeout(d)
-}
-
-func (n *Namespace) SocketsJoin(rooms ...string) error {
-	return newBroadcastOperator(n, BroadcastOptions{}).SocketsJoin(rooms...)
-}
-
-func (n *Namespace) SocketsLeave(rooms ...string) error {
-	return newBroadcastOperator(n, BroadcastOptions{}).SocketsLeave(rooms...)
-}
-
-func (n *Namespace) DisconnectSockets(closeTransport bool) error {
-	return newBroadcastOperator(n, BroadcastOptions{}).DisconnectSockets(closeTransport)
-}
-
-func (n *Namespace) FetchSockets(ctx context.Context) ([]*RemoteSocket, error) {
-	return newBroadcastOperator(n, BroadcastOptions{}).FetchSockets(ctx)
-}
-
-// Room lifecycle hook registration & dispatch helpers.
-func (n *Namespace) addCreateRoomHook(fn func(room string)) {
-	if fn == nil {
+func (n *Namespace) onServerSideEmit(args []any) {
+	if len(args) == 0 {
 		return
 	}
-	n.hookMu.Lock()
-	n.createRoomFns = append(n.createRoomFns, fn)
-	n.hookMu.Unlock()
-}
-
-func (n *Namespace) addDeleteRoomHook(fn func(room string)) {
-	if fn == nil {
-		return
-	}
-	n.hookMu.Lock()
-	n.deleteRoomFns = append(n.deleteRoomFns, fn)
-	n.hookMu.Unlock()
-}
-
-func (n *Namespace) addJoinRoomHook(fn func(room, sid string)) {
-	if fn == nil {
-		return
-	}
-	n.hookMu.Lock()
-	n.joinRoomFns = append(n.joinRoomFns, fn)
-	n.hookMu.Unlock()
-}
-
-func (n *Namespace) addLeaveRoomHook(fn func(room, sid string)) {
-	if fn == nil {
-		return
-	}
-	n.hookMu.Lock()
-	n.leaveRoomFns = append(n.leaveRoomFns, fn)
-	n.hookMu.Unlock()
-}
-
-func (n *Namespace) fireCreateRooms(rooms []string) {
-	if len(rooms) == 0 {
-		return
-	}
-	n.hookMu.RLock()
-	fns := append([]func(string){}, n.createRoomFns...)
-	n.hookMu.RUnlock()
-	for _, r := range rooms {
-		for _, fn := range fns {
-			fn(r)
+	event := formatEventName(args[0])
+	rest := args[1:]
+	var ack AckFunc
+	if len(rest) > 0 {
+		if fn, ok := rest[len(rest)-1].(AckFunc); ok {
+			ack = fn
+			rest = rest[:len(rest)-1]
 		}
 	}
+	n.serverSideEmitter.emit(event, rest, ack)
 }
 
-func (n *Namespace) fireDeleteRooms(rooms []string) {
-	if len(rooms) == 0 {
+// AllSockets returns all connected socket IDs in this namespace (matching namespace.ts:606-610).
+func (n *Namespace) AllSockets() (map[SocketID]struct{}, error) {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).AllSockets()
+}
+
+// FetchSockets returns matching sockets in this namespace (matching namespace.ts:716-720).
+func (n *Namespace) FetchSockets() ([]*RemoteSocket, error) {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).FetchSockets()
+}
+
+// SocketsJoin makes all sockets in this namespace join rooms (matching namespace.ts:738-742).
+func (n *Namespace) SocketsJoin(rooms ...Room) error {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).SocketsJoin(rooms...)
+}
+
+// SocketsLeave makes all sockets in this namespace leave rooms (matching namespace.ts:760-764).
+func (n *Namespace) SocketsLeave(rooms ...Room) error {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).SocketsLeave(rooms...)
+}
+
+// DisconnectSockets disconnects sockets in this namespace (matching namespace.ts:782-786).
+func (n *Namespace) DisconnectSockets(closeConn ...bool) error {
+	return newBroadcastOperator(n.getAdapter(), nil, nil, BroadcastFlags{}, false).DisconnectSockets(closeConn...)
+}
+
+// add translates official Namespace._add & _createSocket (namespace.ts:335-406).
+func (n *Namespace) add(client *Client, auth map[string]any, fn func(*Socket)) {
+	sock := n.createSocket(client, auth)
+
+	n.mu.Lock()
+	n.preConnectSockets[sock.id] = sock
+	skipMiddlewares := n.server != nil &&
+		n.server.cfg.ConnectionStateRecovery.Enabled &&
+		n.server.skipRecoveryMiddlewares() &&
+		sock.recovered &&
+		client.conn.ReadyState() == engineio.SocketReadyOpen
+	fns := make([]NamespaceMiddleware, len(n.fns))
+	copy(fns, n.fns)
+	n.mu.Unlock()
+
+	if skipMiddlewares {
+		n.doConnect(sock, fn)
 		return
 	}
-	n.hookMu.RLock()
-	fns := append([]func(string){}, n.deleteRoomFns...)
-	n.hookMu.RUnlock()
-	for _, r := range rooms {
-		for _, fn := range fns {
-			fn(r)
+
+	var runNext func(i int, err error)
+	runNext = func(i int, err error) {
+		if client.conn.ReadyState() != engineio.SocketReadyOpen {
+			sock.cleanup()
+			return
+		}
+		if err != nil {
+			sock.cleanup()
+			payload := buildConnectErrorPayload(err)
+			sock.sendErrorPacket(payload)
+			return
+		}
+		if i < len(fns) {
+			fns[i](sock, func(nextErr error) {
+				runNext(i+1, nextErr)
+			})
+			return
+		}
+		n.doConnect(sock, fn)
+	}
+
+	runNext(0, nil)
+}
+
+func (n *Namespace) createSocket(client *Client, auth map[string]any) *Socket {
+	if n.server != nil && n.server.cfg.ConnectionStateRecovery.Enabled && auth != nil {
+		sessionID, ok1 := auth["pid"].(string)
+		offset, ok2 := auth["offset"].(string)
+		if ok1 && ok2 && sessionID != "" && offset != "" {
+			ad := n.getAdapter()
+			if ad != nil {
+				sess, err := ad.RestoreSession(context.Background(), sessionID, offset)
+				if err == nil && sess != nil {
+					return newSocket(n, client, auth, sess)
+				}
+			}
 		}
 	}
+	return newSocket(n, client, auth, nil)
 }
 
-func (n *Namespace) fireDeleteRoom(room string) {
-	n.fireDeleteRooms([]string{room})
-}
+func (n *Namespace) doConnect(sock *Socket, fn func(*Socket)) {
+	n.mu.Lock()
+	delete(n.preConnectSockets, sock.id)
+	n.sockets[sock.id] = sock
+	connFns := make([]func(*Socket), len(n.onConnectionFns))
+	copy(connFns, n.onConnectionFns)
+	n.mu.Unlock()
 
-func (n *Namespace) fireJoinRooms(evs [][2]string) {
-	if len(evs) == 0 {
-		return
+	// Official namespace.ts:421: internal onconnect runs before user connection handlers.
+	sock.onConnect()
+	if fn != nil {
+		fn(sock)
 	}
-	n.hookMu.RLock()
-	fns := append([]func(string, string){}, n.joinRoomFns...)
-	n.hookMu.RUnlock()
-	for _, ev := range evs {
-		for _, fn := range fns {
-			fn(ev[0], ev[1])
+	for _, cb := range connFns {
+		cb(sock)
+	}
+}
+
+// remove translates official Namespace._remove (namespace.ts:434-438).
+func (n *Namespace) remove(sock *Socket) {
+	n.mu.Lock()
+	_, inMain := n.sockets[sock.id]
+	if inMain {
+		delete(n.sockets, sock.id)
+	} else {
+		delete(n.preConnectSockets, sock.id)
+	}
+	empty := len(n.sockets) == 0
+	onRemoved := n.onSocketRemoved
+	n.mu.Unlock()
+
+	if empty && onRemoved != nil {
+		onRemoved(n, sock)
+	}
+}
+
+func buildConnectErrorPayload(err error) map[string]any {
+	var ce *ConnectError
+	if errors.As(err, &ce) && ce != nil {
+		out := map[string]any{"message": ce.Message}
+		if ce.Data != nil {
+			out["data"] = ce.Data
 		}
+		return out
 	}
-}
-
-func (n *Namespace) fireLeaveRoom(room, sid string) {
-	n.hookMu.RLock()
-	fns := append([]func(string, string){}, n.leaveRoomFns...)
-	n.hookMu.RUnlock()
-	for _, fn := range fns {
-		fn(room, sid)
-	}
+	return map[string]any{"message": err.Error()}
 }

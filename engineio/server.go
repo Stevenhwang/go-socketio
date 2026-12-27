@@ -4,1488 +4,823 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"mime"
-	"net"
+	"log/slog"
 	"net/http"
-	"net/url"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
-
-	"github.com/Stevenhwang/go-socketio/internal/cors"
-	"github.com/Stevenhwang/go-socketio/internal/idgen"
 )
 
-// Server implements an Engine.IO v4 server as an http.Handler.
+// Direct translation of socket.io/packages/engine.io/lib/server.ts.
+
+// Defaults matching official Server constructor (engine.io/lib/server.ts:213-231).
+const (
+	defaultPingTimeout            = 20 * time.Second
+	defaultPingInterval           = 25 * time.Second
+	defaultUpgradeTimeout         = 10 * time.Second
+	defaultMaxHTTPBufferSize      = int64(1_000_000)
+	defaultMaxBufferedChunks      = 10_000
+	defaultHTTPRequestBodyTimeout = 30 * time.Second
+	defaultHTTPCompressionThresh  = 1024
+	defaultPath                   = "/engine.io"
+	defaultDestroyUpgradeTimeout  = 1 * time.Second
+)
+
+// CookieConfig mirrors official opts.cookie defaults (engine.io/lib/server.ts:233-243).
+type CookieConfig struct {
+	Name     string
+	Path     string
+	Domain   string
+	MaxAge   int
+	Secure   bool
+	HTTPOnly *bool
+	SameSite http.SameSite
+}
+
+// Config holds Engine.IO v4 server configuration (matching official ServerOptions & AttachOptions,
+// engine.io/lib/server.ts:38-156, with Go zero-value-safe defaults).
+type Config struct {
+	PingTimeout              time.Duration
+	PingInterval             time.Duration
+	UpgradeTimeout           time.Duration
+	MaxHTTPBufferSize        int64
+	MaxBufferedChunks        int
+	HTTPRequestBodyTimeout   time.Duration
+	Transports               []string // default: ["polling", "websocket"]
+	DisableUpgrades          bool
+	DisableHTTPCompression   bool
+	HTTPCompressionThreshold int
+	Path                     string // default: "/engine.io"
+	DisableTrailingSlash     bool
+	DisableDestroyUpgrade    bool
+	DestroyUpgradeTimeout    time.Duration
+	CORS                     *CORSConfig
+	Cookie                   *CookieConfig
+	Logger                   *slog.Logger
+}
+
+// Server translates official Engine.IO Server (socket.io/packages/engine.io/lib/server.ts).
 type Server struct {
-	rc resolvedConfig
+	opts Config
 
-	mu               sync.RWMutex
-	clients          map[string]*Socket
-	closed           bool
-	baseCtx          context.Context
-	baseCancel       context.CancelFunc
-	connHandlers     []func(*Socket)
-	connErrHandlers  []func(*http.Request, *ProtocolError)
-	reqMiddlewares   []RequestMiddleware
-	httpMiddlewares  []HTTPMiddleware
-	initialHeaderFns []func(http.Header, *http.Request)
-	headerFns        []func(http.Header, *http.Request)
-	flushFns         []func(*Socket, []Packet)
-	drainFns         []func(*Socket)
-	ownedHTTPServer  *http.Server
+	allowUpgrades          bool
+	httpCompressionEnabled bool
+	httpCompressionThresh  int
+	destroyUpgrade         bool
+	addTrailingSlash       bool
+	pathVal                string
+	cookieCfg              *CookieConfig
+	corsCfg                *CORSConfig
+	logger                 *slog.Logger
 
-	wg sync.WaitGroup
+	mu           sync.RWMutex
+	clients      map[string]*Socket
+	clientsCount int
+	middlewares  []func(http.ResponseWriter, *http.Request) error
+	closed       bool
+	httpServer   *http.Server
+	httpListener func() // optional listener hook for ListenAndServe
+
+	// Callbacks (Go-idiomatic typed handlers, invoked outside mu).
+	OnConnection      func(*Socket)
+	OnConnectionError func(*ConnectionError)
+	OnFlush           func(*Socket, []Packet)
+	OnDrain           func(*Socket)
+	OnInitialHeaders  func(http.Header, *http.Request)
+	OnHeaders         func(http.Header, *http.Request)
+	AllowRequest      func(*http.Request) (allow bool, errMsg string)
+	GenerateID        func(*http.Request) (string, error)
 }
 
-// NewServer creates a new Engine.IO v4 server with the given configuration.
+// NewServer creates a new Engine.IO v4 Server with cfg (matching official new Server(opts)).
 func NewServer(cfg Config) *Server {
-	var initHdrs []func(http.Header, *http.Request)
-	if cfg.OnInitialHeaders != nil {
-		initHdrs = append(initHdrs, cfg.OnInitialHeaders)
+	if cfg.PingTimeout < 0 {
+		cfg.PingTimeout = 0
+	} else if cfg.PingTimeout == 0 {
+		cfg.PingTimeout = defaultPingTimeout
 	}
-	var hdrs []func(http.Header, *http.Request)
-	if cfg.OnHeaders != nil {
-		hdrs = append(hdrs, cfg.OnHeaders)
+	if cfg.PingInterval < 0 {
+		cfg.PingInterval = 0
+	} else if cfg.PingInterval == 0 {
+		cfg.PingInterval = defaultPingInterval
 	}
-	baseCtx, baseCancel := context.WithCancel(context.Background())
-	httpMws := append([]HTTPMiddleware(nil), cfg.HTTPMiddlewares...)
-	return &Server{
-		rc:               resolveConfig(cfg),
-		clients:          make(map[string]*Socket),
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
-		initialHeaderFns: initHdrs,
-		headerFns:        hdrs,
-		httpMiddlewares:  httpMws,
+	if cfg.UpgradeTimeout < 0 {
+		cfg.UpgradeTimeout = 0
+	} else if cfg.UpgradeTimeout == 0 {
+		cfg.UpgradeTimeout = defaultUpgradeTimeout
 	}
-}
+	if cfg.MaxHTTPBufferSize <= 0 {
+		cfg.MaxHTTPBufferSize = defaultMaxHTTPBufferSize
+	}
+	if cfg.MaxBufferedChunks <= 0 {
+		cfg.MaxBufferedChunks = defaultMaxBufferedChunks
+	}
+	if cfg.HTTPRequestBodyTimeout < 0 {
+		cfg.HTTPRequestBodyTimeout = 0
+	} else if cfg.HTTPRequestBodyTimeout == 0 {
+		cfg.HTTPRequestBodyTimeout = defaultHTTPRequestBodyTimeout
+	}
+	if len(cfg.Transports) == 0 {
+		cfg.Transports = []string{"polling", "websocket"}
+	} else {
+		cp := make([]string, len(cfg.Transports))
+		copy(cp, cfg.Transports)
+		cfg.Transports = cp
+	}
+	if cfg.DestroyUpgradeTimeout < 0 {
+		cfg.DestroyUpgradeTimeout = 0
+	} else if cfg.DestroyUpgradeTimeout == 0 {
+		cfg.DestroyUpgradeTimeout = defaultDestroyUpgradeTimeout
+	}
 
-// Context returns a context canceled when the server is shut down or closed.
-func (s *Server) Context() context.Context {
-	s.mu.RLock()
-	ctx := s.baseCtx
-	s.mu.RUnlock()
-	return ctx
-}
-
-func (s *Server) requestContext(r *http.Request) (context.Context, context.CancelFunc) {
-	base := s.Context()
-	if r == nil || r.Context() == nil {
-		return base, func() {}
+	thresh := cfg.HTTPCompressionThreshold
+	if thresh <= 0 {
+		thresh = defaultHTTPCompressionThresh
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	stop := context.AfterFunc(base, cancel)
-	return ctx, func() {
-		stop()
-		cancel()
-	}
-}
 
-// OnConnection registers a callback invoked for each newly established Engine.IO session.
-// Multiple callbacks may be registered.
-func (s *Server) OnConnection(fn func(socket *Socket)) {
-	if fn == nil {
-		return
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
 	}
-	s.mu.Lock()
-	s.connHandlers = append(s.connHandlers, fn)
-	s.mu.Unlock()
-}
 
-// OnConnectionError registers a listener invoked when a handshake or connection error occurs.
-// Multiple listeners may be registered and run after Config.OnConnectionError (if set).
-func (s *Server) OnConnectionError(fn func(r *http.Request, err *ProtocolError)) {
-	if fn == nil {
-		return
-	}
-	s.mu.Lock()
-	s.connErrHandlers = append(s.connErrHandlers, fn)
-	s.mu.Unlock()
-}
-
-// Use registers a request middleware executed before Engine.IO handshake/session handling
-// on both HTTP polling and WebSocket upgrade requests.
-func (s *Server) Use(mw RequestMiddleware) {
-	if mw == nil {
-		return
-	}
-	s.mu.Lock()
-	s.reqMiddlewares = append(s.reqMiddlewares, mw)
-	s.mu.Unlock()
-}
-
-// UseHTTP registers an HTTP middleware with access to http.ResponseWriter executed after CORS
-// and before RequestMiddleware/verify. Returning true halts request processing.
-func (s *Server) UseHTTP(mw HTTPMiddleware) {
-	if mw == nil {
-		return
-	}
-	s.mu.Lock()
-	s.httpMiddlewares = append(s.httpMiddlewares, mw)
-	s.mu.Unlock()
-}
-
-// RunHTTPMiddlewares executes all registered HTTPMiddleware callbacks in order.
-// It is intended for callers that handle custom HTTP routes before delegating to Server.ServeHTTP.
-// Returns true if a middleware handled the response.
-func (s *Server) RunHTTPMiddlewares(w http.ResponseWriter, r *http.Request) bool {
-	s.mu.RLock()
-	httpMws := append([]HTTPMiddleware(nil), s.httpMiddlewares...)
-	s.mu.RUnlock()
-	for _, mw := range httpMws {
-		if mw(w, r) {
-			return true
+	var cookieCfg *CookieConfig
+	if cfg.Cookie != nil {
+		c := *cfg.Cookie
+		if c.Name == "" {
+			c.Name = "io"
 		}
+		if c.Path == "" {
+			c.Path = "/"
+		}
+		if c.HTTPOnly == nil {
+			t := true
+			c.HTTPOnly = &t
+		}
+		if c.SameSite == 0 {
+			c.SameSite = http.SameSiteLaxMode
+		}
+		cookieCfg = &c
 	}
-	return false
+
+	var corsCfg *CORSConfig
+	if cfg.CORS != nil {
+		c := *cfg.CORS
+		corsCfg = &c
+	}
+
+	s := &Server{
+		opts:                   cfg,
+		allowUpgrades:          !cfg.DisableUpgrades,
+		httpCompressionEnabled: !cfg.DisableHTTPCompression,
+		httpCompressionThresh:  thresh,
+		destroyUpgrade:         !cfg.DisableDestroyUpgrade,
+		addTrailingSlash:       !cfg.DisableTrailingSlash,
+		cookieCfg:              cookieCfg,
+		corsCfg:                corsCfg,
+		logger:                 logger,
+		clients:                make(map[string]*Socket),
+	}
+	s.pathVal = computePath(cfg.Path, s.addTrailingSlash)
+	return s
 }
 
-func (s *Server) isClosed() bool {
+func computePath(rawPath string, addTrailingSlash bool) string {
+	if rawPath == "" {
+		rawPath = defaultPath
+	}
+	path := strings.TrimSuffix(rawPath, "/")
+	if addTrailingSlash {
+		path += "/"
+	}
+	return path
+}
+
+// Path returns the computed request path captured by this server.
+func (s *Server) Path() string {
 	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	return closed
+	defer s.mu.RUnlock()
+	return s.pathVal
 }
 
-// addWG increments s.wg under s.mu only while the server is open, preventing
-// WaitGroup Add/Wait races against concurrent Shutdown calls.
-func (s *Server) addWG() bool {
+// SetPath updates the request path captured by this server.
+func (s *Server) SetPath(path string) {
+	computed := computePath(path, s.addTrailingSlash)
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return false
-	}
-	s.wg.Add(1)
-	s.mu.Unlock()
-	return true
-}
-
-// Reset clears the closed flag after a prior Shutdown/Close so the Server handler can be reused.
-func (s *Server) Reset() {
-	s.mu.Lock()
-	s.closed = false
-	if s.baseCtx == nil || s.baseCtx.Err() != nil {
-		s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
-	}
+	s.pathVal = computed
 	s.mu.Unlock()
 }
 
-// OnInitialHeaders registers a callback invoked once per connection before initial response headers are written.
-func (s *Server) OnInitialHeaders(fn func(header http.Header, r *http.Request)) {
-	if fn == nil {
-		return
-	}
-	s.mu.Lock()
-	s.initialHeaderFns = append(s.initialHeaderFns, fn)
-	s.mu.Unlock()
-}
-
-// OnHeaders registers a callback invoked before writing response headers on all Engine.IO requests.
-func (s *Server) OnHeaders(fn func(header http.Header, r *http.Request)) {
-	if fn == nil {
-		return
-	}
-	s.mu.Lock()
-	s.headerFns = append(s.headerFns, fn)
-	s.mu.Unlock()
-}
-
-// OnFlush registers a callback invoked whenever any socket flushes buffered packets.
-func (s *Server) OnFlush(fn func(socket *Socket, writeBuffer []Packet)) {
-	if fn == nil {
-		return
-	}
-	s.mu.Lock()
-	s.flushFns = append(s.flushFns, fn)
-	s.mu.Unlock()
-}
-
-// OnDrain registers a callback invoked whenever any socket's write buffer drains.
-func (s *Server) OnDrain(fn func(socket *Socket)) {
-	if fn == nil {
-		return
-	}
-	s.mu.Lock()
-	s.drainFns = append(s.drainFns, fn)
-	s.mu.Unlock()
-}
-
-// ClientsCount returns the number of currently active sessions.
+// ClientsCount returns the number of currently connected Engine.IO sockets.
 func (s *Server) ClientsCount() int {
 	s.mu.RLock()
-	n := len(s.clients)
-	s.mu.RUnlock()
-	return n
+	defer s.mu.RUnlock()
+	return s.clientsCount
 }
 
-// GetClient returns the active Engine.IO session with the given sid.
-func (s *Server) GetClient(sid string) (*Socket, bool) {
-	return s.getClient(sid)
+// Client returns the active socket for sid, if present.
+func (s *Server) Client(sid string) (*Socket, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sock, ok := s.clients[sid]
+	return sock, ok
 }
 
-// Clients returns a snapshot slice of all currently connected Engine.IO sessions.
+// Clients returns a snapshot of all currently connected sockets.
 func (s *Server) Clients() []*Socket {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]*Socket, 0, len(s.clients))
-	for _, c := range s.clients {
-		out = append(out, c)
-	}
-	s.mu.RUnlock()
-	return out
-}
-
-// ClientIDs returns a snapshot slice of all active session IDs.
-func (s *Server) ClientIDs() []string {
-	s.mu.RLock()
-	out := make([]string, 0, len(s.clients))
-	for id := range s.clients {
-		out = append(out, id)
-	}
-	s.mu.RUnlock()
-	return out
-}
-
-// Upgrades returns the list of allowed upgrade target transport names for from.
-func (s *Server) Upgrades(from TransportName) []TransportName {
-	if from != TransportPolling {
-		return []TransportName{}
-	}
-	rc := s.configSnapshot()
-	if !rc.allowUpgrades {
-		return []TransportName{}
-	}
-	var out []TransportName
-	if rc.allowWebSocket {
-		out = append(out, TransportWebSocket)
+	for _, sock := range s.clients {
+		out = append(out, sock)
 	}
 	return out
 }
 
-func (s *Server) configSnapshot() resolvedConfig {
-	s.mu.RLock()
-	rc := s.rc
-	s.mu.RUnlock()
-	return rc
-}
-
-// queryParamLast returns the last value for key in q, matching official engine.io's
-// Object.fromEntries(url.searchParams.entries()) semantics for repeated query parameters.
-func queryParamLast(q url.Values, key string) string {
-	vals := q[key]
-	if len(vals) == 0 {
-		return ""
+// Upgrades returns available transport upgrades from transportName (matching official server.ts:282-285).
+func (s *Server) Upgrades(transportName string) []string {
+	if !s.allowUpgrades {
+		return []string{}
 	}
-	return vals[len(vals)-1]
-}
-
-func (s *Server) fireInitialHeaders(h http.Header, r *http.Request) {
-	// Config.OnInitialHeaders is already appended to s.initialHeaderFns in NewServer;
-	// invoke s.initialHeaderFns once so each callback fires exactly once per handshake.
-	s.mu.RLock()
-	fns := append([]func(http.Header, *http.Request){}, s.initialHeaderFns...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(h, r)
+	switch transportName {
+	case "polling":
+		if slices.Contains(s.opts.Transports, "websocket") {
+			return []string{"websocket"}
+		}
 	}
+	return []string{}
 }
 
-func (s *Server) fireHeaders(h http.Header, r *http.Request) {
-	// Config.OnHeaders is already appended to s.headerFns in NewServer;
-	// invoke s.headerFns once so each callback fires exactly once per response.
-	s.mu.RLock()
-	fns := append([]func(http.Header, *http.Request){}, s.headerFns...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(h, r)
-	}
-}
-
-func (s *Server) fireFlush(sock *Socket, pkts []Packet) {
-	s.mu.RLock()
-	fns := append([]func(*Socket, []Packet){}, s.flushFns...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(sock, pkts)
-	}
-}
-
-func (s *Server) fireDrain(sock *Socket) {
-	s.mu.RLock()
-	fns := append([]func(*Socket){}, s.drainFns...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(sock)
-	}
-}
-
-// ListenAndServe starts a standalone HTTP server serving Engine.IO on addr.
-func (s *Server) ListenAndServe(addr string) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	return s.Serve(ln)
-}
-
-// Serve starts a standalone HTTP server serving Engine.IO on ln.
-func (s *Server) Serve(ln net.Listener) error {
-	httpSrv := &http.Server{
-		Handler: s,
+// Use registers an HTTP middleware invoked before verify (matching official server.ts:393-395).
+func (s *Server) Use(mw func(http.ResponseWriter, *http.Request) error) {
+	if mw == nil {
+		return
 	}
 	s.mu.Lock()
-	s.ownedHTTPServer = httpSrv
+	s.middlewares = append(s.middlewares, mw)
 	s.mu.Unlock()
-
-	err := httpSrv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
 }
 
-// Shutdown gracefully closes the HTTP server (if owned) and all active Engine.IO sessions.
+// Close closes all open clients (discarded) and shuts down any HTTP server started by ListenAndServe
+// (matching official server.close(), engine.io/lib/server.ts:427-436).
+func (s *Server) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	clients := make([]*Socket, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	httpSrv := s.httpServer
+	s.mu.Unlock()
+
+	for _, c := range clients {
+		c.Close(true)
+	}
+
+	if httpSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := httpSrv.Shutdown(ctx)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// Shutdown gracefully closes all active Engine.IO sockets and shuts down any HTTP server with ctx.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
-	baseCancel := s.baseCancel
-	httpSrv := s.ownedHTTPServer
-	s.ownedHTTPServer = nil
-	sockets := make([]*Socket, 0, len(s.clients))
+	clients := make([]*Socket, 0, len(s.clients))
 	for _, c := range s.clients {
-		sockets = append(sockets, c)
+		clients = append(clients, c)
 	}
+	httpSrv := s.httpServer
 	s.mu.Unlock()
 
-	if baseCancel != nil {
-		baseCancel()
+	for _, c := range clients {
+		c.Close(true)
 	}
 
-	for _, sock := range sockets {
-		_ = sock.DisconnectWithReason(CloseReasonServerShutdown, true, nil)
-	}
-
-	var httpErr error
 	if httpSrv != nil {
-		httpErr = httpSrv.Shutdown(ctx)
-	}
-
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return httpErr
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Close immediately closes all active Engine.IO sessions.
-func (s *Server) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return s.Shutdown(ctx)
-}
-
-// Path returns the configured Engine.IO HTTP endpoint path.
-func (s *Server) Path() string {
-	s.mu.RLock()
-	p := s.rc.cfg.Path
-	if p == "" {
-		p = DefaultPath
-	}
-	s.mu.RUnlock()
-	return p
-}
-
-// SetPath dynamically updates the Engine.IO HTTP endpoint path (normalized with leading "/").
-func (s *Server) SetPath(p string) {
-	if p == "" {
-		p = DefaultPath
-	}
-	if p[0] != '/' {
-		p = "/" + p
-	}
-	s.mu.Lock()
-	cfg := s.rc.cfg
-	cfg.Path = p
-	s.rc = resolveConfig(cfg)
-	s.mu.Unlock()
-}
-
-// ServeHTTP handles Engine.IO v4 HTTP long-polling and WebSocket upgrade requests.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Capture an immutable config snapshot under RLock so concurrent SetPath calls are race-free.
-	rc := s.configSnapshot()
-	if !rc.PathMatches(r.URL.Path) {
-		if (r.Header.Get("Upgrade") != "" && rc.allowWebSocket && rc.destroyUpgrade) &&
-			(isWebSocketUpgrade(r) || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")) {
-			s.destroyUpgradeConnection(w, r, rc)
-			return
+		err := httpSrv.Shutdown(ctx)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
 		}
+		return err
+	}
+	return nil
+}
+
+// ServeHTTP implements http.Handler, dispatching HTTP polling and WebSocket upgrade requests
+// matching official Server.attach / handleRequest / handleUpgrade (engine.io/lib/server.ts:814-1037).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Apply CORS headers and handle OPTIONS preflight when configured (server.ts:245-247).
+	if applyCORS(w, r, s.corsCfg) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	// Path matching (server.ts:989-992): exact prefix check on RequestURI.
+	if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
 		http.NotFound(w, r)
 		return
 	}
 
-	// Validate Origin header syntax; if invalid, remove it and reject before preflight/handler execution,
-	// applying safe CORS headers first when configured (matching official engine.io/lib/server.ts:245-247,313-322).
-	origHeader := r.Header.Get("Origin")
-	invalidOrigin := isInvalidOriginHeader(origHeader)
-	if invalidOrigin {
-		r.Header.Del("Origin")
-	}
-
-	// Apply CORS headers BEFORE running user middlewares (matching official engine.io/lib/server.ts:245-247)
-	// so cross-origin responses rejected by middlewares still include Access-Control-Allow-Origin headers.
-	if cors.Apply(w, r, rc.corsCfg) && !invalidOrigin {
-		if rc.cfg.CheckOrigin != nil && !rc.cfg.CheckOrigin(r) {
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeForbidden, "Origin not allowed", map[string]any{"message": "Origin not allowed"}))
-			return
+	// Apply middlewares (server.ts:405-422).
+	if err := s.applyMiddlewares(w, r); err != nil {
+		isUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+		er := newEngineRequest(r)
+		s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+		if isUpgrade {
+			abortUpgrade(w, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
+		} else {
+			abortRequest(w, ErrCodeBadRequest, map[string]any{"name": "MIDDLEWARE_FAILURE"})
 		}
-		status := http.StatusNoContent
-		if rc.corsCfg != nil && rc.corsCfg.OptionsSuccessStatus > 0 {
-			status = rc.corsCfg.OptionsSuccessStatus
-		}
-		w.WriteHeader(status)
 		return
 	}
 
-	if invalidOrigin {
-		errCtx := map[string]any{"name": "INVALID_ORIGIN", "origin": origHeader}
-		if isWebSocketUpgrade(r) {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", errCtx)
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", errCtx))
-		return
-	}
+	er := newEngineRequest(r)
+	isUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 
-	// Run HTTP middlewares (with full access to ResponseWriter) after CORS and before RequestMiddleware/verify.
-	if s.RunHTTPMiddlewares(w, r) {
-		return
-	}
-
-	// Run registered request middlewares (matching official engine.use()).
-	s.mu.RLock()
-	mws := append([]RequestMiddleware(nil), s.reqMiddlewares...)
-	s.mu.RUnlock()
-	for _, mw := range mws {
-		if err := mw(r); err != nil {
-			msg := err.Error()
-			if msg == "" {
-				msg = defaultErrorMessages[ErrCodeBadRequest]
-			}
-			// Match official engine.io/lib/server.ts:851,903 (400 Bad request, code 3, MIDDLEWARE_FAILURE).
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, defaultErrorMessages[ErrCodeBadRequest], map[string]any{"name": "MIDDLEWARE_FAILURE", "message": msg})
-			if isWebSocketUpgrade(r) {
-				s.fireConnError(r, pe)
-				abortUpgrade(w, pe)
-				return
-			}
-			s.writeProtocolError(w, r, pe)
-			return
-		}
-	}
-
-	q := r.URL.Query()
-	sid := queryParamLast(q, "sid")
-	transportName := queryParamLast(q, "transport")
-	eioParam := queryParamLast(q, "EIO")
-
-	if isWebSocketUpgrade(r) {
-		s.handleWSRequest(w, r, sid, transportName, eioParam, rc)
-		return
-	}
-
-	// Matched-path requests with non-WebSocket Upgrade headers fall through to verify()
-	// (matching official engine.io/lib/server.ts:1001-1012) instead of being destroyed prematurely.
-	s.handlePollingRequest(w, r, sid, transportName, eioParam, rc)
-}
-
-func (s *Server) destroyUpgradeConnection(w http.ResponseWriter, r *http.Request, cfg ...resolvedConfig) {
-	rc := http.NewResponseController(w)
-	conn, _, err := rc.Hijack()
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	serverRC := s.configSnapshot()
-	if len(cfg) > 0 {
-		serverRC = cfg[0]
-	}
-	if !s.addWG() {
-		_ = conn.Close()
-		return
-	}
-	var closeOnce sync.Once
-	closeConn := func() {
-		closeOnce.Do(func() {
-			_ = conn.Close()
-		})
-	}
-	stopBase := context.AfterFunc(s.Context(), closeConn)
-	timer := time.AfterFunc(serverRC.destroyUpgradeTO, closeConn)
-	go func() {
-		defer s.wg.Done()
-		defer timer.Stop()
-		defer stopBase()
-		defer closeConn()
-		_ = conn.SetReadDeadline(time.Now().Add(serverRC.destroyUpgradeTO))
-		buf := make([]byte, 1)
-		_, _ = conn.Read(buf)
-	}()
-	_ = r
-}
-
-func (s *Server) handlePollingRequest(w http.ResponseWriter, r *http.Request, sid, transportName, eioParam string, cfg ...resolvedConfig) {
-	rc := s.configSnapshot()
-	if len(cfg) > 0 {
-		rc = cfg[0]
-	}
-	// Existing session checks: unknown sid (code 1) FIRST, then transport/protocol mismatch (matching official server.ts:302-352).
-	if sid != "" {
-		sock, ok := s.getClient(sid)
+	// Use verifyOK so ErrCodeUnknownTransport (0) is never confused with success.
+	s.verifyOK(er, isUpgrade, func(ok bool, code ErrorCode, errCtx map[string]any) {
 		if !ok {
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sid}))
+			s.emitConnectionError(er, code, errCtx)
+			if isUpgrade {
+				abortUpgrade(w, code, errCtx)
+			} else {
+				abortRequest(w, code, errCtx)
+			}
 			return
 		}
-		if transportName == string(TransportWebSocket) && rc.allowWebSocket {
-			prevTr := string(sock.Transport().Name())
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{
+
+		if isUpgrade {
+			s.handleUpgrade(w, er)
+		} else {
+			s.handleRequest(w, er)
+		}
+	})
+}
+
+type engineRequest struct {
+	req      *http.Request
+	query    map[string]string
+	protocol int
+}
+
+func newEngineRequest(r *http.Request) *engineRequest {
+	q := make(map[string]string)
+	if r.URL != nil {
+		q = objectFromEntries(r.URL.Query())
+	}
+	return &engineRequest{
+		req:      r,
+		query:    q,
+		protocol: computeProtocolRevision(q),
+	}
+}
+
+// applyMiddlewares translates official _applyMiddlewares (server.ts:405-422).
+func (s *Server) applyMiddlewares(w http.ResponseWriter, r *http.Request) error {
+	s.mu.RLock()
+	mws := make([]func(http.ResponseWriter, *http.Request) error, len(s.middlewares))
+	copy(mws, s.middlewares)
+	s.mu.RUnlock()
+
+	for _, mw := range mws {
+		if err := mw(w, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyOK translates official BaseServer.verify (engine.io/lib/server.ts:296-381).
+func (s *Server) verifyOK(er *engineRequest, upgrade bool, fn func(ok bool, code ErrorCode, errCtx map[string]any)) {
+	transportName := er.query["transport"]
+	if !slices.Contains(s.opts.Transports, transportName) || transportName == "webtransport" {
+		fn(false, ErrCodeUnknownTransport, map[string]any{"transport": transportName})
+		return
+	}
+
+	// 'Origin' header check (server.ts:313-322).
+	origin := er.req.Header.Get("Origin")
+	if checkInvalidHeaderChar(origin) {
+		er.req.Header.Del("Origin")
+		fn(false, ErrCodeBadRequest, map[string]any{
+			"name":   "INVALID_ORIGIN",
+			"origin": origin,
+		})
+		return
+	}
+
+	sid := er.query["sid"]
+	if sid != "" {
+		s.mu.RLock()
+		client, exists := s.clients[sid]
+		s.mu.RUnlock()
+		if !exists {
+			fn(false, ErrCodeUnknownSID, map[string]any{"sid": sid})
+			return
+		}
+		previousTransport := client.TransportName()
+		if !upgrade && previousTransport != transportName {
+			fn(false, ErrCodeBadRequest, map[string]any{
 				"name":              "TRANSPORT_MISMATCH",
 				"transport":         transportName,
-				"previousTransport": prevTr,
-			}))
+				"previousTransport": previousTransport,
+			})
 			return
 		}
-		if !rc.allowPolling || transportName != string(TransportPolling) {
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownTransport, "", map[string]any{"transport": transportName}))
-			return
-		}
-		if rc.cfg.CheckOrigin != nil && !rc.cfg.CheckOrigin(r) {
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeForbidden, "Origin not allowed", map[string]any{"message": "Origin not allowed"}))
-			return
-		}
-		if eioParam != "4" {
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{
+		if client.Protocol() != er.protocol {
+			fn(false, ErrCodeBadRequest, map[string]any{
 				"name":             "PROTOCOL_MISMATCH",
-				"protocol":         eioParam,
-				"previousProtocol": "4",
-			}))
+				"protocol":         er.protocol,
+				"previousProtocol": client.Protocol(),
+			})
 			return
 		}
-		switch r.Method {
-		case http.MethodGet:
-			s.servePollGet(w, r, sock, "", false, rc)
-		case http.MethodPost:
-			s.servePollPost(w, r, sock, rc)
-		default:
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"method": r.Method}))
-		}
+		fn(true, 0, nil)
 		return
 	}
 
-	// New handshake checks: transport -> CheckOrigin -> GET method (code 2) -> EIO version (code 5) -> AllowRequest.
-	if transportName == string(TransportWebSocket) && rc.allowWebSocket {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{
-			"transport": transportName,
-			"name":      "TRANSPORT_HANDSHAKE_ERROR",
-		}))
-		return
-	}
-	if !rc.allowPolling || transportName != string(TransportPolling) {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownTransport, "", map[string]any{"transport": transportName}))
-		return
-	}
-	if rc.cfg.CheckOrigin != nil && !rc.cfg.CheckOrigin(r) {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeForbidden, "Origin not allowed", map[string]any{"message": "Origin not allowed"}))
+	// Handshake is GET only (server.ts:355-359).
+	if er.req.Method != http.MethodGet {
+		fn(false, ErrCodeBadHandshakeMethod, map[string]any{"method": er.req.Method})
 		return
 	}
 
-	if r.Method != http.MethodGet {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadHandshakeMethod, "", map[string]any{"method": r.Method}))
-		return
-	}
-	if rc.cfg.AllowRequestWithContext != nil {
-		reqCtx, cancel := s.requestContext(r)
-		err := rc.cfg.AllowRequestWithContext(reqCtx, r)
-		reqErr := r.Context().Err()
-		cancel()
-		if err != nil {
-			if errors.Is(err, context.Canceled) && reqErr != nil && s.Context().Err() == nil {
-				return
-			}
-			msg := err.Error()
-			if msg == "" {
-				msg = "Forbidden"
-			}
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeForbidden, msg, map[string]any{"message": msg}))
-			return
-		}
-	}
-	if rc.cfg.AllowRequest != nil {
-		if err := rc.cfg.AllowRequest(r); err != nil {
-			msg := err.Error()
-			if msg == "" {
-				msg = "Forbidden"
-			}
-			s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeForbidden, msg, map[string]any{"message": msg}))
-			return
-		}
-	}
-	if eioParam != "4" {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam}))
+	if transportName == "websocket" && !upgrade {
+		fn(false, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR"})
 		return
 	}
 
-	sock, err := s.createPollingSocket(r, rc)
+	if s.AllowRequest == nil {
+		fn(true, 0, nil)
+		return
+	}
+
+	allow, msg := s.AllowRequest(er.req)
+	if !allow {
+		fn(false, ErrCodeForbidden, map[string]any{"message": msg})
+		return
+	}
+	fn(true, 0, nil)
+}
+
+// handleRequest translates official Server.handleRequest (server.ts:814-856).
+func (s *Server) handleRequest(w http.ResponseWriter, er *engineRequest) {
+	sid := er.query["sid"]
+	if sid != "" {
+		s.mu.RLock()
+		client := s.clients[sid]
+		s.mu.RUnlock()
+		if client == nil {
+			s.emitConnectionError(er, ErrCodeUnknownSID, map[string]any{"sid": sid})
+			abortRequest(w, ErrCodeUnknownSID, map[string]any{"sid": sid})
+			return
+		}
+		clientTrans := client.Transport()
+		if clientTrans == nil {
+			abortRequest(w, ErrCodeUnknownSID, map[string]any{"sid": sid})
+			return
+		}
+		clientTrans.OnRequest(w, er.req)
+		return
+	}
+
+	// Initial HTTP handshake.
+	s.handshakePolling(w, er)
+}
+
+func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
+	// Official server.ts:464-478: reject non-v4 (including missing EIO, EIO=abc, EIO=3).
+	if er.protocol != Protocol {
+		errCtx := map[string]any{"protocol": er.protocol}
+		s.emitConnectionError(er, ErrCodeUnsupportedProtocolVersion, errCtx)
+		abortRequest(w, ErrCodeUnsupportedProtocolVersion, errCtx)
+		return
+	}
+
+	id, err := s.generateSocketID(er.req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) && r.Context().Err() != nil && s.Context().Err() == nil {
-			return
-		}
-		if errors.Is(err, ErrClosed) {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
-			pe.Status = http.StatusServiceUnavailable
-			s.writeProtocolError(w, r, pe)
-			return
-		}
-		code := ErrCodeBadRequest
-		errName := "ID_GENERATION_ERROR"
-		if errors.Is(err, ErrDuplicateSID) {
-			errName = "DUPLICATE_SID"
-		}
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(code, "Bad request", map[string]any{"name": errName, "error": err.Error()}))
-		return
-	}
-	// Match official engine.io/lib/socket.ts:148-155: arm pingIntervalTimer on open
-	// before writing the initial open response so client sleep(PING_INTERVAL+PING_TIMEOUT)
-	// never races ahead of the server's ping timeout timer.
-	sock.startHeartbeat()
-	s.servePollGet(w, r, sock, sock.id, true, rc)
-}
-
-func (s *Server) servePollGet(w http.ResponseWriter, r *http.Request, sock *Socket, cookieSID string, isInitial bool, cfg ...resolvedConfig) {
-	if sock.ReadyState() == StateClosed {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sock.id}))
-		return
-	}
-	if sock.upgradedAt.Load() || sock.pollingDiscarded || sock.Transport().Name() != TransportPolling {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "TRANSPORT_MISMATCH"}))
+		errCtx := map[string]any{"name": "ID_GENERATION_ERROR", "error": err.Error()}
+		s.emitConnectionError(er, ErrCodeBadRequest, errCtx)
+		abortRequest(w, ErrCodeBadRequest, errCtx)
 		return
 	}
 
-	rc := s.configSnapshot()
-	if len(cfg) > 0 {
-		rc = cfg[0]
-	}
-	compressCapable := rc.httpCompEnabled
-	waiter := pollGetWaiter{
-		respCh:          make(chan pollGetResp, 1),
-		compressCapable: compressCapable,
-		cookieSID:       cookieSID,
-	}
+	opts := s.transportOpts()
+	pollTrans := newPollingTransport(er.query, opts)
 
-	select {
-	case sock.pollGetCh <- waiter:
-	case <-sock.Done():
-		if isInitial {
-			_ = sock.Disconnect(true)
-		}
-		s.writeRawError(w, http.StatusBadRequest, "")
-		return
-	case <-r.Context().Done():
-		if isInitial {
-			// Initial polling GET aborted before delivery: immediately close the newly created session
-			// so s.run(), s.dispatchLoop(), s.clients, and s.wg never leak.
-			_ = sock.Disconnect(true)
-		}
-		return
-	}
-
-	select {
-	case res := <-waiter.respCh:
-		if res.err != nil {
-			if isInitial {
-				_ = sock.Disconnect(true)
-			}
-			var pe *ProtocolError
-			if errors.As(res.err, &pe) {
-				s.writeProtocolErrorNoConnErr(w, pe)
-			} else {
-				s.writeRawError(w, http.StatusBadRequest, "")
-			}
-			return
-		}
-		if isInitial {
-			// Fire OnConnection BEFORE writing initial 0{...} response so OnMessage is registered
-			// before the client receives open; any sock.Send() inside OnConnection queues in writeBuffer
-			// without mutating res.data (already pre-encoded as immutable string) and flushes on next GET.
-			s.fireConnectionOnce(sock)
-		}
-		writeErr := s.writePollResponse(w, r, res.data, res.compressAllowed, cookieSID, isInitial || res.wasInitial)
-		if isInitial && writeErr != nil {
-			_ = sock.Disconnect(true)
-			return
-		}
-		if writeErr == nil {
-			sock.firePollPostWriteHooks(res.sentFns, true)
-		}
-		select {
-		case sock.pollDoneCh <- struct{}{}:
-		default:
-		}
-
-	case <-sock.Done():
-		select {
-		case res := <-waiter.respCh:
-			if res.err == nil {
-				if isInitial {
-					s.fireConnectionOnce(sock)
-				}
-				if s.writePollResponse(w, r, res.data, res.compressAllowed, cookieSID, isInitial || res.wasInitial) == nil {
-					sock.firePollPostWriteHooks(res.sentFns, true)
-				}
-				select {
-				case sock.pollDoneCh <- struct{}{}:
-				default:
-				}
-				return
-			}
-		default:
-		}
-		s.writeRawError(w, http.StatusBadRequest, "")
-
-	case <-r.Context().Done():
-		select {
-		case res := <-waiter.respCh:
-			if res.err == nil {
-				if isInitial {
-					s.fireConnectionOnce(sock)
-				}
-				writeErr := s.writePollResponse(w, r, res.data, res.compressAllowed, cookieSID, isInitial || res.wasInitial)
-				if isInitial && writeErr != nil {
-					_ = sock.Disconnect(true)
-					return
-				}
-				if writeErr == nil {
-					sock.firePollPostWriteHooks(res.sentFns, true)
-				}
-				select {
-				case sock.pollDoneCh <- struct{}{}:
-				default:
-				}
-				return
-			}
-		default:
-		}
-		if isInitial {
-			_ = sock.Disconnect(true)
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-		select {
-		case sock.pollAbortCh <- &waiter:
-		default:
-		}
-		s.writeRawError(w, http.StatusBadRequest, "")
-	}
-}
-
-func (s *Server) servePollPost(w http.ResponseWriter, r *http.Request, sock *Socket, cfg ...resolvedConfig) {
-	if sock.ReadyState() == StateClosed {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sock.id}))
-		return
-	}
-	if sock.upgradedAt.Load() || sock.Transport().Name() != TransportPolling {
-		s.writeProtocolError(w, r, NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "TRANSPORT_MISMATCH"}))
-		return
-	}
-	// Match official engine.io/lib/server.ts:325-342 & polling.ts:101-187:
-	// while a polling session is orderly closing (StateClosing), still accept matching-transport
-	// POST requests with HTTP 200 "ok" rather than returning a misleading TRANSPORT_MISMATCH.
-	if sock.ReadyState() == StateClosing {
-		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-		return
-	}
-
-	rcCfg := s.configSnapshot()
-	if len(cfg) > 0 {
-		rcCfg = cfg[0]
-	}
-
-	// Check POST overlap FIRST, then Content-Type, matching official polling.ts:101-115.
-	startResp := make(chan bool, 1)
-	select {
-	case sock.pollPostStartCh <- startResp:
-	case <-sock.Done():
-		s.writeRawError(w, http.StatusBadRequest, "")
-		return
-	case <-r.Context().Done():
-		return
-	}
-	select {
-	case ok := <-startResp:
-		if !ok {
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-	case <-sock.Done():
-		s.writeRawError(w, http.StatusBadRequest, "")
-		return
-	case <-r.Context().Done():
-		// Client aborted right after activePost was granted: reset activePost and close session
-		// (matching official polling.ts:140-143).
-		sock.resetActivePost()
-		if !sock.upgradedAt.Load() {
-			_ = sock.disconnectWithReason(CloseReasonTransportError, true, errors.New("data request connection closed prematurely"))
-		}
-		return
-	}
-
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		mediaType, _, err := mime.ParseMediaType(ct)
-		if (err == nil && strings.EqualFold(mediaType, "application/octet-stream")) ||
-			strings.EqualFold(strings.TrimSpace(ct), "application/octet-stream") {
-			_ = sock.disconnectWithReason(CloseReasonTransportError, true, ErrInvalidContent)
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-	}
-
-	// Enforce request body timeout with both SetReadDeadline (HTTP/1.x) and wall-clock timer fallback (HTTP/2 / custom ResponseWriter).
-	var bodyTimedOut atomic.Bool
-	rc := http.NewResponseController(w)
-	bodyTimeout := rcCfg.cfg.HTTPRequestBodyTimeout
-	if bodyTimeout > 0 {
-		var bodyTimerMu sync.Mutex
-		var bodyTimerDone bool
-		_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
-		timer := time.AfterFunc(bodyTimeout, func() {
-			bodyTimerMu.Lock()
-			if bodyTimerDone {
-				bodyTimerMu.Unlock()
-				return
-			}
-			bodyTimedOut.Store(true)
-			_ = rc.SetReadDeadline(time.Now())
-			_ = r.Body.Close()
-			bodyTimerMu.Unlock()
-		})
-		defer func() {
-			bodyTimerMu.Lock()
-			bodyTimerDone = true
-			timer.Stop()
-			_ = rc.SetReadDeadline(time.Time{})
-			bodyTimerMu.Unlock()
-		}()
-	}
-
-	// Cancel body read immediately if session closes OR upgrades to WebSocket while reading POST body.
-	postAbortCh, postCancel := sock.setActivePostBodyCancel(func() {
-		_ = r.Body.Close()
-		_ = rc.SetReadDeadline(time.Now())
-	})
-	cancelActivePost := func() {
-		if postCancel != nil {
-			postCancel()
-		}
-		_ = rc.SetReadDeadline(time.Time{})
-	}
-	defer cancelActivePost()
-	body, status, err := readLimitedBody(r, rcCfg.cfg.MaxHTTPBufferSize, rcCfg.cfg.MaxBufferedChunks, sock.Done(), postAbortCh)
-	// Unregister active POST abort immediately once body has been fully read so subsequent
-	// disconnectWithReason/finishCloseLocked cannot poison the HTTP/1.1 keep-alive connReader.
-	cancelActivePost()
-	if err != nil {
-		if sock.upgradedAt.Load() || (errors.Is(err, ErrTransportClosed) && sock.ReadyState() == StateClosed) {
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-		if bodyTimedOut.Load() {
-			status = http.StatusRequestTimeout
-			err = ErrHTTPRequestTimeout
-		}
-		_ = sock.disconnectWithReason(CloseReasonTransportError, true, err)
-		if status == http.StatusRequestEntityTooLarge {
-			s.writeRawError(w, http.StatusRequestEntityTooLarge, "")
-			return
-		}
-		if status == http.StatusRequestTimeout {
-			s.writeRawError(w, http.StatusRequestTimeout, "")
-			return
-		}
-		s.writeRawError(w, http.StatusBadRequest, "")
-		return
-	}
-
-	packets, decodeErr := DecodePayload(string(body))
-	if len(packets) > 0 {
-		dataResp := make(chan error, 1)
-		select {
-		case sock.pollPostDataCh <- pollPostDataReq{packets: packets, resp: dataResp}:
-		case <-sock.Done():
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-
-		var respErr error
-		select {
-		case respErr = <-dataResp:
-		default:
-			select {
-			case respErr = <-dataResp:
-			case <-sock.Done():
-				select {
-				case respErr = <-dataResp:
-				default:
-					s.writeRawError(w, http.StatusBadRequest, "")
-					return
-				}
-			}
-		}
-		if decodeErr != nil {
-			_ = sock.disconnectWithReason(CloseReasonParseError, true, ErrInvalidPacket)
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-		if respErr != nil {
-			s.writeRawError(w, http.StatusBadRequest, "")
-			return
-		}
-	} else if decodeErr != nil {
-		_ = sock.disconnectWithReason(CloseReasonParseError, true, ErrInvalidPacket)
-		s.writeRawError(w, http.StatusBadRequest, "")
-		return
-	}
-	h := w.Header()
-	h.Set("Cache-Control", "no-store")
-	if ua := r.UserAgent(); strings.Contains(ua, ";MSIE") || strings.Contains(ua, "Trident/") {
-		h.Set("X-XSS-Protection", "0")
-	}
-	h.Set("Content-Type", "text/html")
-	h.Set("Content-Length", "2")
-	s.fireHeaders(h, r)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok"))
-}
-
-func (s *Server) handleWSRequest(w http.ResponseWriter, r *http.Request, sid, transportName, eioParam string, cfg ...resolvedConfig) {
-	rc := s.configSnapshot()
-	if len(cfg) > 0 {
-		rc = cfg[0]
-	}
-	if !rc.allowWebSocket || transportName != string(TransportWebSocket) {
-		pe := NewProtocolErrorWithContext(ErrCodeUnknownTransport, "", map[string]any{"transport": transportName})
-		s.fireConnError(r, pe)
-		abortUpgrade(w, pe)
-		return
-	}
-	// Validate Origin header syntax for WS upgrades as well (matching official verify()).
-	if isInvalidOriginHeader(r.Header.Get("Origin")) {
-		orig := r.Header.Get("Origin")
-		r.Header.Del("Origin")
-		pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "INVALID_ORIGIN", "origin": orig})
-		s.fireConnError(r, pe)
-		abortUpgrade(w, pe)
-		return
-	}
-	if rc.cfg.CheckOrigin != nil && !rc.cfg.CheckOrigin(r) {
-		pe := NewProtocolErrorWithContext(ErrCodeForbidden, "Origin not allowed", map[string]any{"message": "Origin not allowed"})
-		s.fireConnError(r, pe)
-		abortUpgrade(w, pe)
-		return
-	}
-
-	// Match official engine.io/lib/transport.ts:109: supportsBinary = !(req._query && req._query.b64).
-	// Any non-empty b64 query parameter (including b64=0, b64=1, b64=false) disables native binary frames.
-	// Also respects official Object.fromEntries(url.searchParams.entries()) last-value-wins for repeated b64.
-	q := r.URL.Query()
-	b64Vals, hasB64 := q["b64"]
-	supportsBin := !hasB64 || len(b64Vals) == 0 || b64Vals[len(b64Vals)-1] == ""
-	validWSReq := r.Header.Get("Sec-WebSocket-Key") != ""
-
-	if sid == "" {
-		if s.isClosed() {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
-			pe.Status = http.StatusServiceUnavailable
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
-		if rc.cfg.AllowRequestWithContext != nil {
-			reqCtx, cancel := s.requestContext(r)
-			err := rc.cfg.AllowRequestWithContext(reqCtx, r)
-			reqErr := r.Context().Err()
-			cancel()
-			if err != nil {
-				if errors.Is(err, context.Canceled) && reqErr != nil && s.Context().Err() == nil {
-					return
-				}
-				msg := err.Error()
-				if msg == "" {
-					msg = "Forbidden"
-				}
-				pe := NewProtocolErrorWithContext(ErrCodeForbidden, msg, map[string]any{"message": msg})
-				s.fireConnError(r, pe)
-				abortUpgrade(w, pe)
-				return
-			}
-		}
-		if rc.cfg.AllowRequest != nil {
-			if err := rc.cfg.AllowRequest(r); err != nil {
-				msg := err.Error()
-				if msg == "" {
-					msg = "Forbidden"
-				}
-				pe := NewProtocolErrorWithContext(ErrCodeForbidden, msg, map[string]any{"message": msg})
-				s.fireConnError(r, pe)
-				abortUpgrade(w, pe)
-				return
-			}
-		}
-		if eioParam != "4" {
-			pe := NewProtocolErrorWithContext(ErrCodeUnsupportedProtocolVersion, "", map[string]any{"protocol": eioParam})
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
-
-		reqCtx, reqCancel := s.requestContext(r)
-		newSID, err := s.nextSID(reqCtx, r)
-		reqErr := r.Context().Err()
-		reqCancel()
-		if err != nil {
-			if errors.Is(err, context.Canceled) && reqErr != nil && s.Context().Err() == nil {
-				return
-			}
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "ID_GENERATION_ERROR", "error": err.Error()})
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
-
-		openPkt, err := EncodeOpenPacket(OpenPayload{
-			SID:          newSID,
-			Upgrades:     []string{},
-			PingInterval: rc.cfg.PingInterval.Milliseconds(),
-			PingTimeout:  rc.cfg.PingTimeout.Milliseconds(),
-			MaxPayload:   rc.maxPayloadWireValue(),
-		})
-		if err != nil {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Bad request", map[string]any{"name": "ID_GENERATION_ERROR", "error": err.Error()})
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
-
-		if validWSReq {
-			h := w.Header()
-			if rc.cfg.Cookie != nil {
-				if ck := s.buildSIDCookie(newSID); ck != nil {
-					if prio := rc.cfg.Cookie.Priority; prio != "" {
-						h.Add("Set-Cookie", ck.String()+"; Priority="+prio)
-					} else {
-						http.SetCookie(w, ck)
-					}
-				}
+	// Wire headers callback (server.ts:518-531).
+	pollTrans.setCallbacks(nil, nil, nil, nil, nil, func(h http.Header, r *http.Request) {
+		if r != nil && r.URL != nil && r.URL.Query().Get("sid") == "" {
+			if s.cookieCfg != nil {
+				s.setHandshakeCookie(h, id)
 			}
 			s.fireInitialHeaders(h, r)
-			s.fireHeaders(h, r)
 		}
+		s.fireHeaders(h, r)
+	})
 
-		if s.isClosed() {
-			pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "Server is closed", map[string]any{"name": "SERVER_SHUTDOWN"})
-			pe.Status = http.StatusServiceUnavailable
-			s.fireConnError(r, pe)
-			abortUpgrade(w, pe)
-			return
-		}
+	sock := newSocket(id, s, pollTrans, er.req, er.protocol)
 
-		conn, err := acceptWebSocket(w, r, rc)
-		if err != nil {
-			s.fireConnError(r, NewProtocolError(ErrCodeBadRequest, err.Error()))
-			return
-		}
-
-		var sockPtr atomic.Pointer[Socket]
-		wsTr := newWSTransport(conn, supportsBin, rc.cfg.MaxHTTPBufferSize, rc.maxPayloadUnlimited,
-			func(tr *wsTransport, pkt Packet) {
-				if sock := sockPtr.Load(); sock != nil {
-					select {
-					case sock.pollPacketCh <- wsInboundPacket{fromUpgrade: false, ws: tr, pkt: pkt}:
-					case <-sock.Done():
-					}
-				}
-			},
-			func(tr *wsTransport, err error) {
-				if sock := sockPtr.Load(); sock != nil {
-					select {
-					case sock.wsClosedCh <- wsClosedEvent{fromUpgrade: false, ws: tr, err: err}:
-					case <-sock.Done():
-					}
-				}
-			},
-			func(tr *wsTransport) {
-				if sock := sockPtr.Load(); sock != nil {
-					select {
-					case sock.wsWritableCh <- tr:
-					case <-sock.Done():
-					}
-				}
-			},
-		)
-
-		initPkts := initPktsForConfig(rc, openPkt)
-
-		sock := newSocket(newSID, s, r, wsTr, supportsBin, initPkts, true, rc)
-		sock.initialWSPending = true
-		sockPtr.Store(sock)
-
-		if regErr := s.registerClient(sock); regErr != nil {
-			_ = sock.Disconnect(true)
-			<-wsTr.done
-			s.fireConnError(r, NewProtocolError(ErrCodeBadRequest, regErr.Error()))
-			return
-		}
-		wsTr.startReader()
-		// Fire OnConnection while initialWSPending is true so handlers register lifecycle hooks
-		// and any SendMessage inside OnConnection queues strictly after openPkt in writeBuffer.
-		s.fireConnection(sock)
-		sock.enqueueDispatch(dispatchEvent{kind: dispatchOpen})
-		if err := sock.flushInitialWS(); err != nil {
-			_ = sock.Disconnect(true)
-			<-wsTr.done
-			return
-		}
-		sock.startHeartbeat()
-		<-wsTr.done
+	// Register client BEFORE writing the open response so immediate subsequent requests see sid.
+	if !s.registerClient(id, sock) {
+		sock.Close(true)
+		abortRequest(w, ErrCodeForbidden, map[string]any{"message": ErrClosed.Error()})
 		return
 	}
+	sock.setInternalOnClose(func(CloseReason, error) {
+		s.unregisterClient(id, sock)
+	})
+	s.fireConnection(sock)
 
-	// Upgrade WebSocket connection (sid != ""):
-	// Check unknown sid (code 1) FIRST, then EIO version (code 3) — matching official server.ts:326-352.
-	sock, ok := s.getClient(sid)
-	if !ok {
-		pe := NewProtocolErrorWithContext(ErrCodeUnknownSID, "", map[string]any{"sid": sid})
-		s.fireConnError(r, pe)
-		abortUpgrade(w, pe)
-		return
-	}
-	if eioParam != "4" {
-		pe := NewProtocolErrorWithContext(ErrCodeBadRequest, "", map[string]any{"name": "PROTOCOL_MISMATCH", "protocol": eioParam, "previousProtocol": "4"})
-		s.fireConnError(r, pe)
-		abortUpgrade(w, pe)
-		return
-	}
-
-	if validWSReq && !sock.upgradedAt.Load() {
-		s.fireHeaders(w.Header(), r)
-	}
-	conn, err := acceptWebSocket(w, r, rc)
-	if err != nil {
-		s.fireConnError(r, NewProtocolError(ErrCodeBadRequest, err.Error()))
-		return
-	}
-
-	if sock.upgradedAt.Load() {
-		// Duplicate WS for already-upgraded session: accept and close cleanly without disrupting active WS.
-		_ = conn.Close(websocket.StatusNormalClosure, "")
-		return
-	}
-
-	upgradeSupportsBin := sock.supportsBin && supportsBin
-	wsTr := newWSTransport(conn, upgradeSupportsBin, rc.cfg.MaxHTTPBufferSize, rc.maxPayloadUnlimited,
-		func(tr *wsTransport, pkt Packet) {
-			select {
-			case sock.pollPacketCh <- wsInboundPacket{fromUpgrade: true, ws: tr, pkt: pkt}:
-			case <-sock.Done():
-			}
-		},
-		func(tr *wsTransport, err error) {
-			select {
-			case sock.wsClosedCh <- wsClosedEvent{fromUpgrade: true, ws: tr, err: err}:
-			case <-sock.Done():
-			}
-		},
-		func(tr *wsTransport) {
-			select {
-			case sock.wsWritableCh <- tr:
-			case <-sock.Done():
-			}
-		},
-	)
-
-	attachResp := make(chan bool, 1)
-	select {
-	case sock.attachWSCh <- sockAttachUpgradeReq{ws: wsTr, resp: attachResp}:
-	case <-sock.Done():
-		_ = wsTr.Close(false)
-		<-wsTr.done
-		return
-	}
-
-	var accepted bool
-	select {
-	case accepted = <-attachResp:
-	case <-sock.Done():
-		_ = wsTr.Close(false)
-		<-wsTr.done
-		return
-	}
-
-	if !accepted {
-		_ = wsTr.Close(false)
-		<-wsTr.done
-		return
-	}
-
-	wsTr.startReader()
-	<-wsTr.done
+	// Deliver initial polling request (writes 0{...} and returns).
+	pollTrans.OnRequest(w, er.req)
 }
 
-func (s *Server) createPollingSocket(r *http.Request, cfg ...resolvedConfig) (*Socket, error) {
-	rc := s.configSnapshot()
-	if len(cfg) > 0 {
-		rc = cfg[0]
+// handleUpgrade translates official Server.handleUpgrade & onWebSocket (server.ts:861-977).
+func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
+	transportName := er.query["transport"]
+	if transportName != "websocket" {
+		// Official server.ts:925-932: transport doesn't handle upgraded requests.
+		conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err == nil {
+			_ = conn.CloseNow()
+		}
+		return
 	}
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
-		return nil, ErrClosed
+
+	sid := er.query["sid"]
+	if sid != "" {
+		s.mu.RLock()
+		client := s.clients[sid]
+		s.mu.RUnlock()
+		if client == nil {
+			// Official server.ts:941-951: accept upgrade and immediately close websocket
+			// so the client observes a clean close event instead of an HTTP 400 handshake error.
+			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err == nil {
+				done := make(chan struct{})
+				go func() {
+					_ = conn.Close(websocket.StatusNormalClosure, "")
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(200 * time.Millisecond):
+					_ = conn.CloseNow()
+					<-done
+				}
+			}
+			return
+		}
+		client.mu.Lock()
+		busy := client.upgrading || client.upgraded
+		client.mu.Unlock()
+		if busy {
+			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err == nil {
+				done := make(chan struct{})
+				go func() {
+					_ = conn.Close(websocket.StatusNormalClosure, "")
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(200 * time.Millisecond):
+					_ = conn.CloseNow()
+					<-done
+				}
+			}
+			return
+		}
+
+		// Apply CORS & upgrade headers before WebSocket 101 response (if configured; server.ts:758-763).
+		applyCORS(w, er.req, s.corsCfg)
+		s.fireHeaders(w.Header(), er.req)
+
+		conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+			CompressionMode:    websocket.CompressionDisabled,
+		})
+		if err != nil {
+			return
+		}
+		maxSize := s.opts.MaxHTTPBufferSize
+		if maxSize > 0 {
+			conn.SetReadLimit(maxSize)
+		}
+
+		wsTrans := newWebSocketTransport(conn, er.query)
+		client.maybeUpgrade(wsTrans)
+		wsTrans.enableRead()
+		return
 	}
-	reqCtx, reqCancel := s.requestContext(r)
-	sid, err := s.nextSID(reqCtx, r)
-	reqCancel()
+
+	// Direct WebSocket handshake (server.ts:963-971).
+	if er.protocol != Protocol {
+		errCtx := map[string]any{"protocol": er.protocol}
+		s.emitConnectionError(er, ErrCodeUnsupportedProtocolVersion, errCtx)
+		abortUpgrade(w, ErrCodeUnsupportedProtocolVersion, errCtx)
+		return
+	}
+
+	id, err := s.generateSocketID(er.req)
 	if err != nil {
-		return nil, err
+		errCtx := map[string]any{"name": "ID_GENERATION_ERROR", "error": err.Error()}
+		s.emitConnectionError(er, ErrCodeBadRequest, errCtx)
+		abortUpgrade(w, ErrCodeBadRequest, errCtx)
+		return
 	}
-	var upgrades []string
-	if rc.allowUpgrades && rc.allowWebSocket {
-		upgrades = []string{string(TransportWebSocket)}
-	} else {
-		upgrades = []string{}
+
+	// Apply CORS & custom handshake headers before WebSocket 101 Switching Protocols (server.ts:752-769).
+	applyCORS(w, er.req, s.corsCfg)
+	if s.cookieCfg != nil {
+		s.setHandshakeCookie(w.Header(), id)
 	}
-	openPkt, err := EncodeOpenPacket(OpenPayload{
-		SID:          sid,
-		Upgrades:     upgrades,
-		PingInterval: rc.cfg.PingInterval.Milliseconds(),
-		PingTimeout:  rc.cfg.PingTimeout.Milliseconds(),
-		MaxPayload:   rc.maxPayloadWireValue(),
+	s.fireInitialHeaders(w.Header(), er.req)
+	s.fireHeaders(w.Header(), er.req)
+
+	conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
 	})
 	if err != nil {
-		return nil, err
+		return
+	}
+	maxSize := s.opts.MaxHTTPBufferSize
+	if maxSize > 0 {
+		conn.SetReadLimit(maxSize)
 	}
 
-	pt := &pollingTransport{}
-	sock := newSocket(sid, s, r, pt, true, initPktsForConfig(rc, openPkt), false, rc)
-	pt.sock = sock
-	if regErr := s.registerClient(sock); regErr != nil {
-		_ = sock.Disconnect(true)
-		return nil, regErr
+	wsTrans := newWebSocketTransport(conn, er.query)
+	sock := newSocket(id, s, wsTrans, er.req, er.protocol)
+
+	if !s.registerClient(id, sock) {
+		sock.Close(true)
+		return
 	}
-	return sock, nil
+	sock.setInternalOnClose(func(CloseReason, error) {
+		s.unregisterClient(id, sock)
+	})
+	s.fireConnection(sock)
+	wsTrans.enableRead()
 }
 
-func initPktsForConfig(rc resolvedConfig, openPkt Packet) []Packet {
-	pkts := []Packet{openPkt}
-	if rc.cfg.InitialPacket != "" {
-		pkts = append(pkts, TextPacket(PacketMessage, rc.cfg.InitialPacket))
-	}
-	return pkts
-}
-
-func initPkts(s *Server, openPkt Packet) []Packet {
-	return initPktsForConfig(s.configSnapshot(), openPkt)
-}
-
-type pollingTransport struct {
-	state atomic.Int32
-	sock  *Socket
-}
-
-func (p *pollingTransport) Name() TransportName  { return TransportPolling }
-func (p *pollingTransport) SupportsBinary() bool { return false }
-func (p *pollingTransport) ReadyState() TransportState {
-	if p.sock != nil && p.state.Load() == int32(TransportOpen) && p.sock.ReadyState() == StateClosing {
-		return TransportClosing
-	}
-	return TransportState(p.state.Load())
-}
-func (p *pollingTransport) IsWritable() bool {
-	if p.sock != nil {
-		return p.sock.IsWritable()
-	}
-	return false
-}
-func (p *pollingTransport) Send([]Packet) error { return nil }
-func (p *pollingTransport) Close(bool) error {
-	p.state.Store(int32(TransportClosed))
-	return nil
-}
-
-func (s *Server) nextSID(ctx context.Context, r *http.Request) (string, error) {
-	rc := s.configSnapshot()
-	var sid string
-	var err error
-	if rc.cfg.GenerateIDWithContext != nil {
-		if ctx == nil {
-			var cancel context.CancelFunc
-			ctx, cancel = s.requestContext(r)
-			defer cancel()
-		}
-		sid, err = rc.cfg.GenerateIDWithContext(ctx, r)
-	} else if rc.cfg.GenerateID != nil {
-		sid, err = rc.cfg.GenerateID(r)
-	} else {
-		sid, err = idgen.NewID(), nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if sid == "" {
-		return "", errors.New("empty session id generated")
-	}
-	return sid, nil
-}
-
-func (s *Server) registerClient(sock *Socket) error {
+func (s *Server) registerClient(id string, sock *Socket) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
-		return ErrClosed
+		return false
 	}
-	if _, exists := s.clients[sock.id]; exists {
-		s.mu.Unlock()
-		return ErrDuplicateSID
-	}
-	s.clients[sock.id] = sock
-	sock.registered.Store(true)
-	s.mu.Unlock()
-	return nil
+	s.clients[id] = sock
+	s.clientsCount++
+	return true
 }
 
-func (s *Server) getClient(sid string) (*Socket, bool) {
-	s.mu.RLock()
-	sock, ok := s.clients[sid]
-	s.mu.RUnlock()
-	return sock, ok
-}
-
-func (s *Server) removeClient(sid string) {
+func (s *Server) unregisterClient(id string, sock *Socket) {
 	s.mu.Lock()
-	delete(s.clients, sid)
+	if cur, ok := s.clients[id]; ok && cur == sock {
+		delete(s.clients, id)
+		s.clientsCount--
+	}
 	s.mu.Unlock()
 }
 
-func (s *Server) fireConnectionOnce(sock *Socket) {
-	if sock.initialConnFired.CompareAndSwap(false, true) {
-		s.fireConnection(sock)
-		sock.enqueueDispatch(dispatchEvent{kind: dispatchOpen})
+func (s *Server) generateSocketID(r *http.Request) (string, error) {
+	if s.GenerateID != nil {
+		return s.GenerateID(r)
 	}
+	return generateID(), nil
+}
+
+func (s *Server) transportOpts() TransportOptions {
+	return TransportOptions{
+		MaxHTTPBufferSize:        s.opts.MaxHTTPBufferSize,
+		MaxBufferedChunks:        s.opts.MaxBufferedChunks,
+		HTTPRequestBodyTimeout:   int64(s.opts.HTTPRequestBodyTimeout),
+		DisableHTTPCompression:   !s.httpCompressionEnabled,
+		HTTPCompressionThreshold: s.httpCompressionThresh,
+	}
+}
+
+func (s *Server) pingInterval() time.Duration   { return s.opts.PingInterval }
+func (s *Server) pingTimeout() time.Duration    { return s.opts.PingTimeout }
+func (s *Server) upgradeTimeout() time.Duration { return s.opts.UpgradeTimeout }
+func (s *Server) pingIntervalMs() int64         { return s.opts.PingInterval.Milliseconds() }
+func (s *Server) pingTimeoutMs() int64          { return s.opts.PingTimeout.Milliseconds() }
+func (s *Server) maxHTTPBufferSize() int64      { return s.opts.MaxHTTPBufferSize }
+
+func (s *Server) emitConnectionError(er *engineRequest, code ErrorCode, errCtx map[string]any) {
+	if s.OnConnectionError == nil {
+		return
+	}
+	s.OnConnectionError(&ConnectionError{
+		Request: er.req,
+		Code:    code,
+		Message: errorMessages[code],
+		Context: errCtx,
+	})
 }
 
 func (s *Server) fireConnection(sock *Socket) {
-	s.mu.RLock()
-	fns := append([]func(*Socket){}, s.connHandlers...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(sock)
+	if s.OnConnection != nil {
+		s.OnConnection(sock)
 	}
 }
 
-func (s *Server) fireConnError(r *http.Request, err *ProtocolError) {
-	// Match official engine.io/lib/server.ts:823-828,874-880: connection_error carries
-	// the canonical protocol error message (defaultErrorMessages[code]) with custom detail in context.message.
-	evtErr := err
-	if err != nil {
-		if canonical, ok := defaultErrorMessages[err.Code]; ok && canonical != "" {
-			cp := *err
-			cp.Message = canonical
-			evtErr = &cp
+func (s *Server) fireInitialHeaders(h http.Header, r *http.Request) {
+	if s.OnInitialHeaders != nil {
+		s.OnInitialHeaders(h, r)
+	}
+}
+
+func (s *Server) fireHeaders(h http.Header, r *http.Request) {
+	if s.OnHeaders != nil {
+		s.OnHeaders(h, r)
+	}
+}
+
+func (s *Server) fireFlush(sock *Socket, buf []Packet) {
+	if s.OnFlush != nil {
+		s.OnFlush(sock, buf)
+	}
+}
+
+func (s *Server) fireDrain(sock *Socket) {
+	if s.OnDrain != nil {
+		s.OnDrain(sock)
+	}
+}
+
+func (s *Server) setHandshakeCookie(h http.Header, id string) {
+	c := s.cookieCfg
+	hc := &http.Cookie{
+		Name:     c.Name,
+		Value:    id,
+		Path:     c.Path,
+		Domain:   c.Domain,
+		MaxAge:   c.MaxAge,
+		Secure:   c.Secure,
+		HttpOnly: c.HTTPOnly != nil && *c.HTTPOnly,
+		SameSite: c.SameSite,
+	}
+	h.Add("Set-Cookie", hc.String())
+}
+
+// abortRequest translates official abortRequest (engine.io/lib/server.ts:1049-1076).
+func abortRequest(w http.ResponseWriter, code ErrorCode, errCtx map[string]any) {
+	statusCode := http.StatusBadRequest
+	if code == ErrCodeForbidden {
+		statusCode = http.StatusForbidden
+	}
+	msg := abortMessage(code, errCtx)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(abortRequestResponse{
+		Code:    code,
+		Message: msg,
+	})
+}
+
+// abortUpgrade translates official abortUpgrade (engine.io/lib/server.ts:1086-1106).
+func abortUpgrade(w http.ResponseWriter, code ErrorCode, errCtx map[string]any) {
+	msg := abortMessage(code, errCtx)
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("Content-Length", itoa(len(msg)))
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(msg))
+}
+
+func abortMessage(code ErrorCode, errCtx map[string]any) string {
+	if errCtx != nil {
+		if m, ok := errCtx["message"].(string); ok && m != "" {
+			return m
 		}
 	}
-	rc := s.configSnapshot()
-	if rc.cfg.OnConnectionError != nil {
-		rc.cfg.OnConnectionError(r, evtErr)
-	}
-	s.mu.RLock()
-	fns := append([]func(*http.Request, *ProtocolError){}, s.connErrHandlers...)
-	s.mu.RUnlock()
-	for _, fn := range fns {
-		fn(r, evtErr)
-	}
+	return errorMessages[code]
 }
 
-func (s *Server) buildSIDCookie(sid string, cfg ...resolvedConfig) *http.Cookie {
-	rc := s.configSnapshot()
-	if len(cfg) > 0 {
-		rc = cfg[0]
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
 	}
-	cc := rc.cfg.Cookie
-	name := cc.Name
-	if name == "" {
-		name = "io"
+	var digits [20]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
 	}
-	path := cc.Path
-	if path == "" && !cc.DisablePath {
-		path = "/"
-	}
-	httpOnly := true
-	if cc.HTTPOnly != nil {
-		httpOnly = *cc.HTTPOnly
-	}
-	sameSite := cc.SameSite
-	if sameSite == 0 && !cc.DisableSameSite {
-		sameSite = http.SameSiteLaxMode
-	}
-	return &http.Cookie{
-		Name:        name,
-		Value:       sid,
-		Path:        path,
-		Domain:      cc.Domain,
-		MaxAge:      cc.MaxAge,
-		Expires:     cc.Expires,
-		Secure:      cc.Secure,
-		HttpOnly:    httpOnly,
-		SameSite:    sameSite,
-		Partitioned: cc.Partitioned,
-	}
-}
-
-func (s *Server) writeProtocolErrorNoConnErr(w http.ResponseWriter, pe *ProtocolError) {
-	body, _ := json.Marshal(pe)
-	h := w.Header()
-	h.Set("Content-Type", "application/json")
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(pe.Status)
-	_, _ = w.Write(body)
-}
-
-func (s *Server) writeProtocolError(w http.ResponseWriter, r *http.Request, pe *ProtocolError) {
-	s.fireConnError(r, pe)
-	s.writeProtocolErrorNoConnErr(w, pe)
-}
-
-func (s *Server) writeRawError(w http.ResponseWriter, status int, msg string) {
-	if msg == "" {
-		w.WriteHeader(status)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(msg))
+	return string(digits[i:])
 }

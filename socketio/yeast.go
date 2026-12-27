@@ -1,49 +1,68 @@
 package socketio
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
 
+// Direct translation of socket.io/packages/socket.io-adapter/lib/contrib/yeast.ts.
+
 const yeastAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
 
-// Yeast generates compact, lexicographically increasing URL-safe offset IDs
-// compatible with official Socket.IO's `yeast` module.
-type Yeast struct {
-	mu   sync.Mutex
-	prev int64
-	seed int64
-}
+var (
+	yeastMu   sync.Mutex
+	yeastSeed uint64
+	yeastPrev string
+)
 
-// Next returns a unique, monotonically increasing offset string.
-func (y *Yeast) Next() string {
-	y.mu.Lock()
-	defer y.mu.Unlock()
+var yeastDecodeMap = func() [256]int {
+	var m [256]int
+	for i := 0; i < len(yeastAlphabet); i++ {
+		m[yeastAlphabet[i]] = i
+	}
+	return m
+}()
 
-	nowMs := time.Now().UnixMilli()
-	if nowMs < 0 {
-		nowMs = 0
-	}
-	if y.prev != 0 && nowMs <= y.prev {
-		s := y.seed
-		y.seed++
-		return encodeYeast(y.prev) + "." + encodeYeast(s)
-	}
-	y.prev = nowMs
-	y.seed = 0
-	return encodeYeast(nowMs)
-}
-
-func encodeYeast(num int64) string {
-	if num == 0 {
-		return "0"
-	}
+// yeastEncode translates yeast.ts:21-30.
+func yeastEncode(num uint64) string {
 	var buf [16]byte
 	i := len(buf)
-	for num > 0 {
+	for {
 		i--
 		buf[i] = yeastAlphabet[num%64]
 		num /= 64
+		if num == 0 {
+			break
+		}
 	}
 	return string(buf[i:])
+}
+
+// yeastDecode translates yeast.ts:39-47.
+func yeastDecode(str string) uint64 {
+	var decoded uint64
+	for i := 0; i < len(str); i++ {
+		decoded = decoded*64 + uint64(yeastDecodeMap[str[i]])
+	}
+	return decoded
+}
+
+// yeastID translates yeast.ts:55-60.
+func yeastID() string {
+	now := yeastEncode(uint64(time.Now().UnixMilli()))
+	yeastMu.Lock()
+	defer yeastMu.Unlock()
+	if now != yeastPrev {
+		yeastSeed = 0
+		yeastPrev = now
+		return now
+	}
+	seed := yeastSeed
+	yeastSeed++
+	var b strings.Builder
+	b.WriteString(now)
+	b.WriteByte('.')
+	b.WriteString(yeastEncode(seed))
+	return b.String()
 }

@@ -1,5 +1,6 @@
 socket.io/
 .mimocode/
+tmp/
 test/interop/node_modules/
 test/interop/package-lock.json
 *.exe

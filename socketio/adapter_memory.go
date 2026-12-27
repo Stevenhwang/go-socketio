@@ -1,0 +1,667 @@
+package socketio
+
+import (
+	"context"
+	"reflect"
+	"sync"
+	"time"
+)
+
+// Direct translation of socket.io/packages/socket.io-adapter/lib/in-memory-adapter.ts.
+
+// SocketID is a public Socket.IO session identifier (matching in-memory-adapter.ts:11).
+type SocketID = string
+
+// PrivateSessionID is a private session identifier used for connection state recovery
+// (matching in-memory-adapter.ts:16).
+type PrivateSessionID = string
+
+// Room is a Socket.IO room name (matching in-memory-adapter.ts:20).
+type Room = string
+
+// BroadcastFlags translates official BroadcastFlags (in-memory-adapter.ts:22-29).
+type BroadcastFlags struct {
+	Volatile  bool
+	Compress  *bool
+	Local     bool
+	Broadcast bool
+	Binary    bool
+	Timeout   *time.Duration
+}
+
+// BroadcastOptions translates official BroadcastOptions (in-memory-adapter.ts:31-35).
+type BroadcastOptions struct {
+	Rooms  map[string]struct{}
+	Except map[string]struct{}
+	Flags  BroadcastFlags
+}
+
+// SessionToPersist translates official SessionToPersist (in-memory-adapter.ts:37-42).
+type SessionToPersist struct {
+	SID   string
+	PID   string
+	Rooms []string
+	Data  any
+}
+
+// Session translates official Session (in-memory-adapter.ts:44).
+type Session struct {
+	SID           string
+	PID           string
+	Rooms         []string
+	Data          any
+	MissedPackets [][]any
+}
+
+// SocketDetails translates official SocketDetails (broadcast-operator.ts:481-486).
+type SocketDetails struct {
+	ID        string
+	Handshake Handshake
+	Rooms     []string
+	Data      any
+}
+
+// Adapter is the Socket.IO namespace adapter interface matching official Adapter
+// (socket.io-adapter/lib/in-memory-adapter.ts:46-398).
+type Adapter interface {
+	Init() error
+	Close() error
+	ServerCount(ctx context.Context) (int, error)
+	AddAll(id SocketID, rooms map[Room]struct{}) error
+	Del(id SocketID, room Room) error
+	DelAll(id SocketID) error
+	Broadcast(packet *Packet, opts BroadcastOptions) error
+	BroadcastWithAck(packet *Packet, opts BroadcastOptions, clientCountCallback func(int), ack func([]any)) error
+	Sockets(rooms map[Room]struct{}) (map[SocketID]struct{}, error)
+	SocketRooms(id SocketID) []Room
+	FetchSockets(opts BroadcastOptions) ([]SocketDetails, error)
+	AddSockets(opts BroadcastOptions, rooms []Room) error
+	DelSockets(opts BroadcastOptions, rooms []Room) error
+	DisconnectSockets(opts BroadcastOptions, close bool) error
+	ServerSideEmit(packet []any) error
+	PersistSession(session SessionToPersist) error
+	RestoreSession(ctx context.Context, pid PrivateSessionID, offset string) (*Session, error)
+}
+
+// namespaceAdapterHost is implemented by *Namespace so adapters can access local sockets and packet IDs.
+type namespaceAdapterHost interface {
+	nspName() string
+	nspNextID() int
+	nspGetSocket(id string) *Socket
+}
+
+// MemoryAdapter translates official Adapter (in-memory-adapter.ts:46-398).
+type MemoryAdapter struct {
+	nsp namespaceAdapterHost
+
+	mu    sync.RWMutex
+	rooms map[Room]map[SocketID]struct{}
+	sids  map[SocketID]map[Room]struct{}
+
+	// Optional room lifecycle hooks (Go-idiomatic counterparts to emit("create-room") etc.).
+	OnCreateRoom func(room Room)
+	OnDeleteRoom func(room Room)
+	OnJoinRoom   func(room Room, id SocketID)
+	OnLeaveRoom  func(room Room, id SocketID)
+}
+
+// NewMemoryAdapter creates an in-memory Adapter bound to nsp.
+func NewMemoryAdapter(nsp namespaceAdapterHost) *MemoryAdapter {
+	return &MemoryAdapter{
+		nsp:   nsp,
+		rooms: make(map[Room]map[SocketID]struct{}),
+		sids:  make(map[SocketID]map[Room]struct{}),
+	}
+}
+
+func (a *MemoryAdapter) Init() error  { return nil }
+func (a *MemoryAdapter) Close() error { return nil }
+
+func (a *MemoryAdapter) ServerCount(ctx context.Context) (int, error) {
+	return 1, nil
+}
+
+// AddAll translates official Adapter.addAll (in-memory-adapter.ts:87-104).
+func (a *MemoryAdapter) AddAll(id SocketID, rooms map[Room]struct{}) error {
+	if len(rooms) == 0 {
+		return nil
+	}
+	var created, joined []Room
+
+	a.mu.Lock()
+	sidRooms, ok := a.sids[id]
+	if !ok {
+		sidRooms = make(map[Room]struct{})
+		a.sids[id] = sidRooms
+	}
+	for room := range rooms {
+		sidRooms[room] = struct{}{}
+		rSet, exists := a.rooms[room]
+		if !exists {
+			rSet = make(map[SocketID]struct{})
+			a.rooms[room] = rSet
+			created = append(created, room)
+		}
+		if _, inRoom := rSet[id]; !inRoom {
+			rSet[id] = struct{}{}
+			joined = append(joined, room)
+		}
+	}
+	a.mu.Unlock()
+
+	if a.OnCreateRoom != nil {
+		for _, r := range created {
+			a.OnCreateRoom(r)
+		}
+	}
+	if a.OnJoinRoom != nil {
+		for _, r := range joined {
+			a.OnJoinRoom(r, id)
+		}
+	}
+	return nil
+}
+
+// Del translates official Adapter.del (in-memory-adapter.ts:112-131).
+func (a *MemoryAdapter) Del(id SocketID, room Room) error {
+	var left, deleted bool
+	a.mu.Lock()
+	if sidRooms, ok := a.sids[id]; ok {
+		delete(sidRooms, room)
+	}
+	left, deleted = a.delLocked(room, id)
+	a.mu.Unlock()
+
+	if left && a.OnLeaveRoom != nil {
+		a.OnLeaveRoom(room, id)
+	}
+	if deleted && a.OnDeleteRoom != nil {
+		a.OnDeleteRoom(room)
+	}
+	return nil
+}
+
+func (a *MemoryAdapter) delLocked(room Room, id SocketID) (left bool, deleted bool) {
+	rSet, ok := a.rooms[room]
+	if !ok {
+		return false, false
+	}
+	if _, exists := rSet[id]; exists {
+		delete(rSet, id)
+		left = true
+	}
+	if len(rSet) == 0 {
+		delete(a.rooms, room)
+		deleted = true
+	}
+	return left, deleted
+}
+
+// DelAll translates official Adapter.delAll (in-memory-adapter.ts:138-148).
+func (a *MemoryAdapter) DelAll(id SocketID) error {
+	type roomEvt struct {
+		room    Room
+		left    bool
+		deleted bool
+	}
+	var evts []roomEvt
+
+	a.mu.Lock()
+	sidRooms, ok := a.sids[id]
+	if !ok {
+		a.mu.Unlock()
+		return nil
+	}
+	for room := range sidRooms {
+		left, deleted := a.delLocked(room, id)
+		evts = append(evts, roomEvt{room: room, left: left, deleted: deleted})
+	}
+	delete(a.sids, id)
+	a.mu.Unlock()
+
+	for _, e := range evts {
+		if e.left && a.OnLeaveRoom != nil {
+			a.OnLeaveRoom(e.room, id)
+		}
+		if e.deleted && a.OnDeleteRoom != nil {
+			a.OnDeleteRoom(e.room)
+		}
+	}
+	return nil
+}
+
+// Broadcast translates official Adapter.broadcast (in-memory-adapter.ts:162-180).
+func (a *MemoryAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	pktCopy := *packet
+	if pktCopy.NSP == "" && a.nsp != nil {
+		pktCopy.NSP = a.nsp.nspName()
+	}
+	var enc Encoder
+	encoded, err := enc.Encode(pktCopy)
+	if err != nil {
+		return err
+	}
+	wOpts := writeOptionsFromFlags(opts.Flags)
+
+	a.apply(opts, func(sock *Socket) {
+		sock.notifyOutgoingListeners(&pktCopy)
+		sock.client.writeToEngine(encoded, wOpts)
+	})
+	return nil
+}
+
+// BroadcastWithAck translates official Adapter.broadcastWithAck (in-memory-adapter.ts:197-232).
+func (a *MemoryAdapter) BroadcastWithAck(
+	packet *Packet,
+	opts BroadcastOptions,
+	clientCountCallback func(int),
+	ack func([]any),
+) error {
+	pktCopy := *packet
+	if pktCopy.NSP == "" && a.nsp != nil {
+		pktCopy.NSP = a.nsp.nspName()
+	}
+	id := a.nsp.nspNextID()
+	pktCopy.ID = &id
+	if packet != nil {
+		packet.ID = &id
+	}
+
+	var enc Encoder
+	encoded, err := enc.Encode(pktCopy)
+	if err != nil {
+		return err
+	}
+	wOpts := writeOptionsFromFlags(opts.Flags)
+
+	clientCount := 0
+	a.apply(opts, func(sock *Socket) {
+		clientCount++
+		sock.registerAckCallback(id, ack, nil)
+		sock.notifyOutgoingListeners(&pktCopy)
+		sock.client.writeToEngine(encoded, wOpts)
+	})
+
+	if clientCountCallback != nil {
+		clientCountCallback(clientCount)
+	}
+	return nil
+}
+
+// Sockets translates official Adapter.sockets (in-memory-adapter.ts:263-271).
+func (a *MemoryAdapter) Sockets(rooms map[Room]struct{}) (map[SocketID]struct{}, error) {
+	sids := make(map[SocketID]struct{})
+	a.apply(BroadcastOptions{Rooms: rooms}, func(sock *Socket) {
+		sids[sock.id] = struct{}{}
+	})
+	return sids, nil
+}
+
+// SocketRooms translates official Adapter.socketRooms (in-memory-adapter.ts:278-280).
+func (a *MemoryAdapter) SocketRooms(id SocketID) []Room {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	rSet, ok := a.sids[id]
+	if !ok {
+		return nil
+	}
+	out := make([]Room, 0, len(rSet))
+	for r := range rSet {
+		out = append(out, r)
+	}
+	return out
+}
+
+// FetchSockets translates official Adapter.fetchSockets (in-memory-adapter.ts:287-295).
+func (a *MemoryAdapter) FetchSockets(opts BroadcastOptions) ([]SocketDetails, error) {
+	var list []SocketDetails
+	a.apply(opts, func(sock *Socket) {
+		list = append(list, sock.details())
+	})
+	return list, nil
+}
+
+// AddSockets translates official Adapter.addSockets (in-memory-adapter.ts:303-307).
+func (a *MemoryAdapter) AddSockets(opts BroadcastOptions, rooms []Room) error {
+	a.apply(opts, func(sock *Socket) {
+		_ = sock.Join(rooms...)
+	})
+	return nil
+}
+
+// DelSockets translates official Adapter.delSockets (in-memory-adapter.ts:315-319).
+func (a *MemoryAdapter) DelSockets(opts BroadcastOptions, rooms []Room) error {
+	a.apply(opts, func(sock *Socket) {
+		for _, r := range rooms {
+			_ = sock.Leave(r)
+		}
+	})
+	return nil
+}
+
+// DisconnectSockets translates official Adapter.disconnectSockets (in-memory-adapter.ts:327-331).
+func (a *MemoryAdapter) DisconnectSockets(opts BroadcastOptions, closeConn bool) error {
+	a.apply(opts, func(sock *Socket) {
+		sock.Disconnect(closeConn)
+	})
+	return nil
+}
+
+// ServerSideEmit mirrors official Adapter.serverSideEmit (in-memory-adapter.ts:376-380).
+func (a *MemoryAdapter) ServerSideEmit(packet []any) error {
+	return ErrUnsupported
+}
+
+func (a *MemoryAdapter) PersistSession(session SessionToPersist) error {
+	return nil
+}
+
+func (a *MemoryAdapter) RestoreSession(ctx context.Context, pid PrivateSessionID, offset string) (*Session, error) {
+	return nil, nil
+}
+
+// apply translates official Adapter.apply (in-memory-adapter.ts:333-358) while invoking callbacks outside a.mu.
+func (a *MemoryAdapter) apply(opts BroadcastOptions, callback func(*Socket)) {
+	if a.nsp == nil {
+		return
+	}
+	a.mu.RLock()
+	exceptSids := a.computeExceptSidsLocked(opts.Except)
+	var targetIDs []SocketID
+	if len(opts.Rooms) > 0 {
+		seen := make(map[SocketID]struct{})
+		for room := range opts.Rooms {
+			rSet, ok := a.rooms[room]
+			if !ok {
+				continue
+			}
+			for id := range rSet {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				if _, excl := exceptSids[id]; excl {
+					continue
+				}
+				seen[id] = struct{}{}
+				targetIDs = append(targetIDs, id)
+			}
+		}
+	} else {
+		for id := range a.sids {
+			if _, excl := exceptSids[id]; excl {
+				continue
+			}
+			targetIDs = append(targetIDs, id)
+		}
+	}
+	a.mu.RUnlock()
+
+	for _, id := range targetIDs {
+		if sock := a.nsp.nspGetSocket(id); sock != nil {
+			callback(sock)
+		}
+	}
+}
+
+func (a *MemoryAdapter) computeExceptSidsLocked(exceptRooms map[Room]struct{}) map[SocketID]struct{} {
+	exceptSids := make(map[SocketID]struct{})
+	for room := range exceptRooms {
+		if rSet, ok := a.rooms[room]; ok {
+			for sid := range rSet {
+				exceptSids[sid] = struct{}{}
+			}
+		}
+	}
+	return exceptSids
+}
+
+// SessionAwareAdapter translates official SessionAwareAdapter (in-memory-adapter.ts:409-509).
+type SessionAwareAdapter struct {
+	*MemoryAdapter
+
+	maxDisconnectionDuration time.Duration
+
+	recMu    sync.Mutex
+	sessions map[PrivateSessionID]sessionWithTimestamp
+	packets  []persistedPacket
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	started  bool
+}
+
+type persistedPacket struct {
+	id        string
+	emittedAt time.Time
+	data      []any
+	opts      BroadcastOptions
+}
+
+type sessionWithTimestamp struct {
+	Session
+	disconnectedAt time.Time
+}
+
+// NewSessionAwareAdapter creates an in-memory adapter with Connection State Recovery
+// matching in-memory-adapter.ts:415-438.
+func NewSessionAwareAdapter(nsp namespaceAdapterHost, maxDisconnectionDuration time.Duration) *SessionAwareAdapter {
+	if maxDisconnectionDuration <= 0 {
+		maxDisconnectionDuration = 2 * time.Minute
+	}
+	return &SessionAwareAdapter{
+		MemoryAdapter:            NewMemoryAdapter(nsp),
+		maxDisconnectionDuration: maxDisconnectionDuration,
+		sessions:                 make(map[PrivateSessionID]sessionWithTimestamp),
+		stopCh:                   make(chan struct{}),
+	}
+}
+
+func (a *SessionAwareAdapter) Init() error {
+	a.recMu.Lock()
+	if a.started {
+		a.recMu.Unlock()
+		return nil
+	}
+	a.started = true
+	if a.stopCh == nil {
+		a.stopCh = make(chan struct{})
+		a.stopOnce = sync.Once{}
+	}
+	stop := a.stopCh
+	a.recMu.Unlock()
+
+	go a.evictionLoop(stop)
+	return nil
+}
+
+func (a *SessionAwareAdapter) Close() error {
+	a.recMu.Lock()
+	a.started = false
+	stop := a.stopCh
+	a.stopCh = nil
+	a.stopOnce = sync.Once{}
+	a.recMu.Unlock()
+	a.stopOnce.Do(func() {
+		if stop != nil {
+			close(stop)
+		}
+	})
+	return a.MemoryAdapter.Close()
+}
+
+func (a *SessionAwareAdapter) evictionLoop(stop <-chan struct{}) {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			threshold := time.Now().Add(-a.maxDisconnectionDuration)
+			a.recMu.Lock()
+			for pid, sess := range a.sessions {
+				if sess.disconnectedAt.Before(threshold) {
+					delete(a.sessions, pid)
+				}
+			}
+			for i := len(a.packets) - 1; i >= 0; i-- {
+				if a.packets[i].emittedAt.Before(threshold) {
+					a.packets = append([]persistedPacket(nil), a.packets[i+1:]...)
+					break
+				}
+			}
+			a.recMu.Unlock()
+		case <-stop:
+			return
+		}
+	}
+}
+
+// PersistSession translates official SessionAwareAdapter.persistSession (in-memory-adapter.ts:440-443).
+func (a *SessionAwareAdapter) PersistSession(session SessionToPersist) error {
+	rooms := make([]string, len(session.Rooms))
+	copy(rooms, session.Rooms)
+	a.recMu.Lock()
+	a.sessions[session.PID] = sessionWithTimestamp{
+		Session: Session{
+			SID:   session.SID,
+			PID:   session.PID,
+			Rooms: rooms,
+			Data:  session.Data,
+		},
+		disconnectedAt: time.Now(),
+	}
+	a.recMu.Unlock()
+	return nil
+}
+
+// RestoreSession translates official SessionAwareAdapter.restoreSession (in-memory-adapter.ts:445-477).
+func (a *SessionAwareAdapter) RestoreSession(ctx context.Context, pid PrivateSessionID, offset string) (*Session, error) {
+	a.recMu.Lock()
+	defer a.recMu.Unlock()
+
+	sess, ok := a.sessions[pid]
+	if !ok {
+		return nil, nil
+	}
+	if sess.disconnectedAt.Add(a.maxDisconnectionDuration).Before(time.Now()) {
+		delete(a.sessions, pid)
+		return nil, nil
+	}
+	index := -1
+	for i, pkt := range a.packets {
+		if pkt.id == offset {
+			index = i
+			break
+		}
+	}
+	if index == -1 {
+		return nil, nil
+	}
+
+	roomsCopy := make([]string, len(sess.Rooms))
+	copy(roomsCopy, sess.Rooms)
+	missed := make([][]any, 0)
+	for i := index + 1; i < len(a.packets); i++ {
+		pkt := a.packets[i]
+		if shouldIncludePacket(roomsCopy, pkt.opts) {
+			cp := make([]any, len(pkt.data))
+			copy(cp, pkt.data)
+			missed = append(missed, cp)
+		}
+	}
+	return &Session{
+		SID:           sess.SID,
+		PID:           sess.PID,
+		Rooms:         roomsCopy,
+		Data:          sess.Data,
+		MissedPackets: missed,
+	}, nil
+}
+
+// Broadcast translates official SessionAwareAdapter.broadcast (in-memory-adapter.ts:479-498).
+func (a *SessionAwareAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	isEventPacket := packet.Type == PacketEvent
+	withoutAck := packet.ID == nil
+	notVolatile := !opts.Flags.Volatile
+	if isEventPacket && withoutAck && notVolatile {
+		id := yeastID()
+		dataSlice, ok := toEventArgsSlice(packet.Data)
+		if ok {
+			// Official in-memory-adapter.ts:489: append yeast offset at the end of data array.
+			dataWithOffset := append(append([]any(nil), dataSlice...), id)
+			pktCopy := *packet
+			pktCopy.Data = dataWithOffset
+			a.RecordPacketWithOffset(id, dataWithOffset, opts)
+			return a.broadcastDirect(&pktCopy, opts)
+		}
+	}
+	return a.broadcastDirect(packet, opts)
+}
+
+func (a *SessionAwareAdapter) broadcastDirect(packet *Packet, opts BroadcastOptions) error {
+	return a.MemoryAdapter.Broadcast(packet, opts)
+}
+
+// RecordPacketWithOffset stores a broadcast packet under an explicit offset so RestoreSession can replay it.
+func (a *SessionAwareAdapter) RecordPacketWithOffset(id string, data []any, opts BroadcastOptions) {
+	storedOpts := BroadcastOptions{
+		Rooms:  cloneStringSet(opts.Rooms),
+		Except: cloneStringSet(opts.Except),
+		Flags:  opts.Flags,
+	}
+	cp := make([]any, len(data))
+	copy(cp, data)
+	a.recMu.Lock()
+	a.packets = append(a.packets, persistedPacket{
+		id:        id,
+		emittedAt: time.Now(),
+		data:      cp,
+		opts:      storedOpts,
+	})
+	a.recMu.Unlock()
+}
+
+// shouldIncludePacket translates official in-memory-adapter.ts:501-509.
+func shouldIncludePacket(sessionRooms []Room, opts BroadcastOptions) bool {
+	included := len(opts.Rooms) == 0
+	if !included {
+		for _, r := range sessionRooms {
+			if _, ok := opts.Rooms[r]; ok {
+				included = true
+				break
+			}
+		}
+	}
+	notExcluded := true
+	for _, r := range sessionRooms {
+		if _, ok := opts.Except[r]; ok {
+			notExcluded = false
+			break
+		}
+	}
+	return included && notExcluded
+}
+
+func toEventArgsSlice(data any) ([]any, bool) {
+	if data == nil {
+		return nil, false
+	}
+	if s, ok := data.([]any); ok {
+		return s, true
+	}
+	rv := reflect.ValueOf(data)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil, false
+	}
+	out := make([]any, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out, true
+}
+
+func cloneStringSet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for k := range in {
+		out[k] = struct{}{}
+	}
+	return out
+}
