@@ -3,6 +3,7 @@ package socketio
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,12 +30,14 @@ const (
 )
 
 var (
-	ErrUnknownPacketType  = errors.New("socketio-parser: unknown packet type")
-	ErrInvalidAttachments = errors.New("socketio-parser: Illegal attachments")
-	ErrTooManyAttachments = errors.New("socketio-parser: too many attachments")
-	ErrInvalidPayload     = errors.New("socketio-parser: invalid payload")
-	ErrPlaintextDuringBin = errors.New("socketio-parser: got plaintext data when reconstructing a packet")
-	ErrBinaryWithoutRecon = errors.New("socketio-parser: got binary data when not reconstructing a packet")
+	ErrUnknownPacketType      = errors.New("socketio-parser: unknown packet type")
+	ErrInvalidAttachments     = errors.New("socketio-parser: Illegal attachments")
+	ErrTooManyAttachments     = errors.New("socketio-parser: too many attachments")
+	ErrInvalidPayload         = errors.New("socketio-parser: invalid payload")
+	ErrPlaintextDuringBin     = errors.New("socketio-parser: got plaintext data when reconstructing a packet")
+	ErrBinaryWithoutRecon     = errors.New("socketio-parser: got binary data when not reconstructing a packet")
+	ErrMaxBinaryDepthExceeded = errors.New("socketio-parser: maximum nesting depth exceeded")
+	ErrCyclicValue            = errors.New("socketio-parser: cyclic value detected")
 )
 
 // EncodedItem is a single unit returned by Encoder.Encode: either plaintext string OR raw binary []byte.
@@ -51,7 +54,11 @@ type Encoder struct{}
 // (matching official Encoder.encode, index.ts:60-77).
 func (e *Encoder) Encode(obj Packet) ([]EncodedItem, error) {
 	if obj.Type == PacketEvent || obj.Type == PacketAck {
-		if hasBinary(obj.Data, false) {
+		bin, err := hasBinaryChecked(obj.Data)
+		if err != nil {
+			return nil, err
+		}
+		if bin {
 			binType := PacketBinaryEvent
 			if obj.Type == PacketAck {
 				binType = PacketBinaryAck
@@ -69,6 +76,18 @@ func (e *Encoder) Encode(obj Packet) ([]EncodedItem, error) {
 		return nil, err
 	}
 	return []EncodedItem{{Text: s}}, nil
+}
+
+func isNilAny(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
 }
 
 func (e *Encoder) encodeAsString(obj Packet) (string, error) {
@@ -89,7 +108,7 @@ func (e *Encoder) encodeAsString(obj Packet) (string, error) {
 		b.WriteString(strconv.Itoa(*obj.ID))
 	}
 
-	if obj.Data != nil {
+	if !isNilAny(obj.Data) {
 		raw, err := json.Marshal(obj.Data)
 		if err != nil {
 			return "", err
@@ -101,7 +120,10 @@ func (e *Encoder) encodeAsString(obj Packet) (string, error) {
 }
 
 func (e *Encoder) encodeAsBinary(obj Packet) ([]EncodedItem, error) {
-	decon := deconstructPacket(obj)
+	decon, err := deconstructPacket(obj)
+	if err != nil {
+		return nil, err
+	}
 	header, err := e.encodeAsString(decon.packet)
 	if err != nil {
 		return nil, err
@@ -123,6 +145,7 @@ type DecoderOptions struct {
 
 // Decoder translates official socket.io-parser Decoder (socket.io-parser/lib/index.ts:164-400).
 type Decoder struct {
+	mu            sync.Mutex
 	opts          DecoderOptions
 	reconstructor *binaryReconstructor
 	cbMu          sync.RWMutex
@@ -162,11 +185,14 @@ func NewDecoder(opts DecoderOptions) *Decoder {
 // AddString decodes an incoming plaintext Engine.IO message into a Socket.IO packet
 // (matching official Decoder.add for typeof obj === "string", index.ts:193-206).
 func (d *Decoder) AddString(str string) error {
+	d.mu.Lock()
 	if d.reconstructor != nil {
+		d.mu.Unlock()
 		return ErrPlaintextDuringBin
 	}
 	pkt, err := d.decodeString(str)
 	if err != nil {
+		d.mu.Unlock()
 		return err
 	}
 	if pkt.Type == PacketBinaryEvent || pkt.Type == PacketBinaryAck {
@@ -179,8 +205,10 @@ func (d *Decoder) AddString(str string) error {
 			reconPack: pkt,
 			opts:      d.opts,
 		}
+		d.mu.Unlock()
 		return nil
 	}
+	d.mu.Unlock()
 	d.emitDecoded(pkt)
 	return nil
 }
@@ -188,27 +216,35 @@ func (d *Decoder) AddString(str string) error {
 // AddBinary decodes an incoming binary Engine.IO message when reconstructing a binary packet
 // (matching official Decoder.add for isBinary(obj), index.ts:207-219).
 func (d *Decoder) AddBinary(data []byte) error {
+	d.mu.Lock()
 	if d.reconstructor == nil {
+		d.mu.Unlock()
 		return ErrBinaryWithoutRecon
 	}
 	pkt, done, err := d.reconstructor.takeBinaryData(data)
 	if err != nil {
 		d.reconstructor = nil
+		d.mu.Unlock()
 		return err
 	}
 	if done {
 		d.reconstructor = nil
+		d.mu.Unlock()
 		d.emitDecoded(pkt)
+		return nil
 	}
+	d.mu.Unlock()
 	return nil
 }
 
 // Destroy releases any in-progress binary reconstruction state (matching index.ts:343-348).
 func (d *Decoder) Destroy() {
+	d.mu.Lock()
 	if d.reconstructor != nil {
 		d.reconstructor.finishedReconstruction()
 		d.reconstructor = nil
 	}
+	d.mu.Unlock()
 }
 
 func (d *Decoder) decodeString(str string) (Packet, error) {
@@ -280,17 +316,22 @@ func (d *Decoder) decodeString(str string) (Packet, error) {
 
 	// Look up json data (index.ts:292-295).
 	i++
-	rawData := ""
+	hasData := false
+	isJSONNull := false
 	if i < len(str) {
-		rawData = str[i:]
+		hasData = true
+		rawData := str[i:]
 		var parsed any
 		if err := json.Unmarshal([]byte(rawData), &parsed); err == nil {
 			p.Data = parsed
+			if parsed == nil {
+				isJSONNull = true
+			}
 		}
 	}
 
-	// Official index.ts:319-322 rejects literal JSON null for CONNECT and DISCONNECT.
-	if rawData == "null" && (p.Type == PacketConnect || p.Type == PacketDisconnect) {
+	// Official index.ts:319-322 rejects literal JSON null (including whitespace) for CONNECT and DISCONNECT.
+	if hasData && isJSONNull && (p.Type == PacketConnect || p.Type == PacketDisconnect) {
 		return Packet{}, ErrInvalidPayload
 	}
 
@@ -298,6 +339,17 @@ func (d *Decoder) decodeString(str string) (Packet, error) {
 		return Packet{}, ErrInvalidPayload
 	}
 	return p, nil
+}
+
+func isNumericEventName(v any) bool {
+	switch v.(type) {
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return true
+	default:
+		return false
+	}
 }
 
 func isPayloadValid(pt PacketType, payload any, maxPayloadElements int) bool {
@@ -317,20 +369,19 @@ func isPayloadValid(pt PacketType, payload any, maxPayloadElements int) bool {
 		_, ok := payload.(map[string]any)
 		return ok
 	case PacketEvent, PacketBinaryEvent:
-		arr, ok := payload.([]any)
+		arr, ok := toEventArgsSlice(payload)
 		if !ok || len(arr) == 0 || len(arr) > maxPayloadElements {
 			return false
 		}
-		switch first := arr[0].(type) {
-		case float64:
+		if isNumericEventName(arr[0]) {
 			return true
-		case string:
-			return !isReservedEvent(first)
-		default:
-			return false
 		}
+		if first, ok := arr[0].(string); ok {
+			return !isReservedEvent(first)
+		}
+		return false
 	case PacketAck, PacketBinaryAck:
-		arr, ok := payload.([]any)
+		arr, ok := toEventArgsSlice(payload)
 		return ok && len(arr) <= maxPayloadElements
 	default:
 		return false

@@ -16,6 +16,82 @@ type writeOptions struct {
 	OnSent   func(engineio.Transport)
 }
 
+// dispatchQueue executes per-client Socket.IO packets in strict FIFO order on a dedicated goroutine,
+// preserving per-socket event ordering while keeping Engine.IO's transport dispatchLoop completely unblocked.
+type dispatchQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []func()
+	head   int
+	closed bool
+}
+
+func newDispatchQueue() *dispatchQueue {
+	q := &dispatchQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *dispatchQueue) enqueue(fn func()) {
+	if fn == nil {
+		return
+	}
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, fn)
+		q.cond.Signal()
+	}
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) enqueueAndClose(fn func()) {
+	q.mu.Lock()
+	if !q.closed {
+		if fn != nil {
+			q.items = append(q.items, fn)
+		}
+		q.closed = true
+		q.cond.Signal()
+	}
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) closeNow() {
+	q.mu.Lock()
+	q.closed = true
+	q.items = nil
+	q.head = 0
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) run() {
+	for {
+		q.mu.Lock()
+		for q.head >= len(q.items) && !q.closed {
+			q.cond.Wait()
+		}
+		if q.head >= len(q.items) {
+			q.mu.Unlock()
+			return
+		}
+		fn := q.items[q.head]
+		q.items[q.head] = nil
+		q.head++
+		if q.head == len(q.items) {
+			q.items = q.items[:0]
+			q.head = 0
+		} else if q.head > 64 && q.head*2 >= len(q.items) {
+			n := copy(q.items, q.items[q.head:])
+			clear(q.items[n:])
+			q.items = q.items[:n]
+			q.head = 0
+		}
+		q.mu.Unlock()
+		fn()
+	}
+}
+
 // Client translates official Client (socket.io/packages/socket.io/lib/client.ts:38-367).
 type Client struct {
 	conn    *engineio.Socket
@@ -23,25 +99,30 @@ type Client struct {
 	server  *Server
 	encoder *Encoder
 	decoder *Decoder
+	queue   *dispatchQueue
 
-	mu           sync.Mutex
-	sockets      map[SocketID]*Socket
-	nsps         map[string]*Socket
-	connectTimer *time.Timer
-	closed       bool
-	destroyed    bool
+	mu             sync.Mutex
+	sockets        map[SocketID]*Socket
+	nsps           map[string]*Socket
+	connectingNsps map[string]struct{}
+	connectTimer   *time.Timer
+	closed         bool
+	destroyed      bool
 }
 
 func newClient(server *Server, conn *engineio.Socket) *Client {
 	c := &Client{
-		conn:    conn,
-		id:      conn.ID(),
-		server:  server,
-		encoder: &Encoder{},
-		decoder: NewDecoder(DecoderOptions{}),
-		sockets: make(map[SocketID]*Socket),
-		nsps:    make(map[string]*Socket),
+		conn:           conn,
+		id:             conn.ID(),
+		server:         server,
+		encoder:        &Encoder{},
+		decoder:        NewDecoder(DecoderOptions{}),
+		queue:          newDispatchQueue(),
+		sockets:        make(map[SocketID]*Socket),
+		nsps:           make(map[string]*Socket),
+		connectingNsps: make(map[string]struct{}),
 	}
+	go c.queue.run()
 	c.setup()
 	return c
 }
@@ -61,20 +142,26 @@ func (c *Client) setup() {
 
 	timeout := c.server.getConnectTimeout()
 	// Official client.ts:111-118: arm connectTimeout (<=0 closes immediately if unconnected).
-	if timeout <= 0 {
-		c.connectTimer = time.AfterFunc(0, c.onConnectTimeout)
-	} else {
-		c.connectTimer = time.AfterFunc(timeout, c.onConnectTimeout)
+	c.mu.Lock()
+	if !c.closed && !c.destroyed {
+		if timeout <= 0 {
+			c.connectTimer = time.AfterFunc(0, c.onConnectTimeout)
+		} else {
+			c.connectTimer = time.AfterFunc(timeout, c.onConnectTimeout)
+		}
 	}
+	c.mu.Unlock()
 }
 
 func (c *Client) onConnectTimeout() {
 	c.mu.Lock()
-	hasNsp := len(c.nsps) > 0
-	c.mu.Unlock()
-	if !hasNsp {
-		c.close()
+	if c.closed || len(c.nsps) > 0 || len(c.connectingNsps) > 0 {
+		c.mu.Unlock()
+		return
 	}
+	c.connectTimer = nil
+	c.mu.Unlock()
+	c.close()
 }
 
 func (c *Client) connect(name string, auth map[string]any) {
@@ -99,22 +186,49 @@ func (c *Client) connect(name string, auth map[string]any) {
 	}, writeOptions{})
 }
 
+func (c *Client) clearConnectingNsp(name string) {
+	c.mu.Lock()
+	delete(c.connectingNsps, name)
+	c.mu.Unlock()
+}
+
 func (c *Client) doConnect(name string, auth map[string]any) {
-	nsp := c.server.Of(name)
-	nsp.add(c, auth, func(sock *Socket) {
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			return
-		}
-		c.sockets[sock.id] = sock
-		c.nsps[nsp.name] = sock
-		if c.connectTimer != nil {
-			c.connectTimer.Stop()
-			c.connectTimer = nil
-		}
+	c.mu.Lock()
+	if c.closed {
 		c.mu.Unlock()
-	})
+		return
+	}
+	if _, pending := c.connectingNsps[name]; pending {
+		c.mu.Unlock()
+		return
+	}
+	c.connectingNsps[name] = struct{}{}
+	c.mu.Unlock()
+
+	nsp := c.server.Of(name)
+	nsp.add(
+		c,
+		auth,
+		func(sock *Socket) bool {
+			c.mu.Lock()
+			delete(c.connectingNsps, name)
+			if c.closed {
+				c.mu.Unlock()
+				return false
+			}
+			c.sockets[sock.id] = sock
+			c.nsps[nsp.name] = sock
+			if c.connectTimer != nil {
+				c.connectTimer.Stop()
+				c.connectTimer = nil
+			}
+			c.mu.Unlock()
+			return true
+		},
+		func() {
+			c.clearConnectingNsp(name)
+		},
+	)
 }
 
 func (c *Client) disconnect() {
@@ -123,33 +237,42 @@ func (c *Client) disconnect() {
 	for _, s := range c.sockets {
 		socks = append(socks, s)
 	}
+	c.sockets = make(map[SocketID]*Socket)
+	c.nsps = make(map[string]*Socket)
+	c.connectingNsps = make(map[string]struct{})
 	c.mu.Unlock()
 
 	for _, s := range socks {
 		s.Disconnect()
 	}
-	c.mu.Lock()
-	c.sockets = make(map[SocketID]*Socket)
-	c.nsps = make(map[string]*Socket)
-	c.mu.Unlock()
-	c.close()
+	c.queue.closeNow()
+	if c.conn != nil && c.conn.ReadyState() == engineio.SocketReadyOpen {
+		c.destroy()
+		c.conn.Close(false)
+	}
 }
 
 func (c *Client) remove(sock *Socket) {
 	c.mu.Lock()
 	if existing, ok := c.sockets[sock.id]; ok && existing == sock {
 		delete(c.sockets, sock.id)
-		delete(c.nsps, sock.nsp.name)
+		if sock.nsp != nil {
+			if cur, ok := c.nsps[sock.nsp.name]; ok && cur == sock {
+				delete(c.nsps, sock.nsp.name)
+			}
+		}
 	}
 	c.mu.Unlock()
 }
 
 func (c *Client) close() {
-	// Official client.ts:216-220: force transport close and disconnect sockets with "forced server close".
-	c.onClose(engineio.CloseReasonForcedServerClose, nil)
-	if c.conn != nil && c.conn.ReadyState() == engineio.SocketReadyOpen {
-		c.conn.Close(false)
+	// Official client.ts:216-220: only force close and emit "forced server close" when transport is open.
+	if c.conn == nil || c.conn.ReadyState() != engineio.SocketReadyOpen {
+		return
 	}
+	c.destroy()
+	c.conn.Close(false)
+	c.onClose(engineio.CloseReasonForcedServerClose, nil)
 }
 
 func (c *Client) packet(pkt Packet, opts writeOptions) {
@@ -173,15 +296,17 @@ func (c *Client) writeToEngine(items []EncodedItem, opts writeOptions) {
 			return
 		}
 	}
-	sendOpts := engineio.SendOptions{
-		Compress: opts.Compress,
-		OnSent:   opts.OnSent,
-	}
-	for _, item := range items {
+	for i, item := range items {
+		itemOpts := engineio.SendOptions{
+			Compress: opts.Compress,
+		}
+		if i == len(items)-1 {
+			itemOpts.OnSent = opts.OnSent
+		}
 		if item.IsBinary {
-			c.conn.SendBinary(item.Binary, sendOpts)
+			c.conn.SendBinary(item.Binary, itemOpts)
 		} else {
-			c.conn.SendText(item.Text, sendOpts)
+			c.conn.SendText(item.Text, itemOpts)
 		}
 	}
 }
@@ -199,12 +324,23 @@ func (c *Client) onData(msg engineio.Message) {
 }
 
 func (c *Client) onDecoded(pkt Packet) {
+	// Enqueue onto the per-client FIFO dispatch goroutine so Engine.IO's dispatchLoop never blocks
+	// and packets on this client are delivered strictly in arrival order.
+	c.queue.enqueue(func() {
+		c.handleDecoded(pkt)
+	})
+}
+
+func (c *Client) handleDecoded(pkt Packet) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	nspName := pkt.NSP
 	if nspName == "" {
 		nspName = "/"
 	}
-
-	c.mu.Lock()
 	sock := c.nsps[nspName]
 	c.mu.Unlock()
 
@@ -217,14 +353,7 @@ func (c *Client) onDecoded(pkt Packet) {
 		return
 	}
 	if sock != nil && pkt.Type != PacketConnect && pkt.Type != PacketConnectError {
-		// Dispatch user event handlers asynchronously (mirroring official client.ts:290-292 nextTick)
-		// so blocking user callbacks (such as Socket.EmitWithAck) never stall dispatchLoop from delivering
-		// ACKs, heartbeats, or disconnect packets.
-		if pkt.Type == PacketEvent || pkt.Type == PacketBinaryEvent {
-			go sock.onPacket(pkt)
-		} else {
-			sock.onPacket(pkt)
-		}
+		sock.onPacket(pkt)
 		return
 	}
 	c.close()
@@ -232,6 +361,10 @@ func (c *Client) onDecoded(pkt Packet) {
 
 func (c *Client) onError(err error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	socks := make([]*Socket, 0, len(c.sockets))
 	for _, s := range c.sockets {
 		socks = append(socks, s)
@@ -242,7 +375,11 @@ func (c *Client) onError(err error) {
 		s.fireError(err)
 	}
 	if c.conn != nil {
-		c.conn.Close(false)
+		if c.conn.ReadyState() == engineio.SocketReadyOpen || c.conn.ReadyState() == engineio.SocketReadyClosing {
+			c.destroy()
+			c.conn.Close(true)
+			c.onClose(engineio.CloseReasonParseError, err)
+		}
 	}
 }
 
@@ -261,13 +398,20 @@ func (c *Client) onClose(reason engineio.CloseReason, err error) {
 	}
 	c.sockets = make(map[SocketID]*Socket)
 	c.nsps = make(map[string]*Socket)
+	c.connectingNsps = make(map[string]struct{})
 	c.mu.Unlock()
 
-	dReason := mapEngineCloseReason(reason)
-	for _, s := range socks {
-		s.onClose(dReason, err)
-	}
 	c.decoder.Destroy()
+	if c.server != nil {
+		c.server.cleanupPreConnectForClient(c)
+	}
+
+	dReason := mapEngineCloseReason(reason)
+	c.queue.enqueueAndClose(func() {
+		for _, s := range socks {
+			s.onClose(dReason, err)
+		}
+	})
 }
 
 func (c *Client) destroy() {

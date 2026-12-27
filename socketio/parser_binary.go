@@ -17,17 +17,25 @@ type deconstructedPacket struct {
 
 // deconstructPacket replaces every binary payload in packet with {"_placeholder":true,"num":i}
 // and collects the raw byte slices (matching official binary.ts:12-51).
-func deconstructPacket(packet Packet) deconstructedPacket {
+func deconstructPacket(packet Packet) (deconstructedPacket, error) {
 	var buffers [][]byte
 	pack := packet
-	pack.Data = deconstructValue(packet.Data, &buffers, false)
+	visited := make(map[uintptr]bool)
+	data, err := deconstructValue(packet.Data, &buffers, false, visited, 0)
+	if err != nil {
+		return deconstructedPacket{}, err
+	}
+	pack.Data = data
 	pack.Attachments = len(buffers)
-	return deconstructedPacket{packet: pack, buffers: buffers}
+	return deconstructedPacket{packet: pack, buffers: buffers}, nil
 }
 
-func deconstructValue(data any, buffers *[][]byte, marshaled bool) any {
+func deconstructValue(data any, buffers *[][]byte, marshaled bool, visited map[uintptr]bool, depth int) (any, error) {
 	if data == nil {
-		return nil
+		return nil, nil
+	}
+	if depth > maxEncodeBinaryDepth {
+		return nil, ErrMaxBinaryDepthExceeded
 	}
 	if b, ok := extractBinaryBytes(reflect.ValueOf(data)); ok {
 		cp := make([]byte, len(b))
@@ -37,25 +45,28 @@ func deconstructValue(data any, buffers *[][]byte, marshaled bool) any {
 		return map[string]any{
 			"_placeholder": true,
 			"num":          idx,
-		}
+		}, nil
 	}
 	rv := reflect.ValueOf(data)
-	return deconstructReflect(rv, buffers, marshaled)
+	return deconstructReflect(rv, buffers, marshaled, visited, depth)
 }
 
-func deconstructReflect(rv reflect.Value, buffers *[][]byte, marshaled bool) any {
+func deconstructReflect(rv reflect.Value, buffers *[][]byte, marshaled bool, visited map[uintptr]bool, depth int) (any, error) {
 	if !rv.IsValid() {
-		return nil
+		return nil, nil
+	}
+	if depth > maxEncodeBinaryDepth {
+		return nil, ErrMaxBinaryDepthExceeded
 	}
 	if rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
-		return deconstructReflect(rv.Elem(), buffers, marshaled)
+		return deconstructReflect(rv.Elem(), buffers, marshaled, visited, depth+1)
 	}
 	if !marshaled && canMarshalToJSON(rv) {
 		if m, ok := marshalValueToAny(rv); ok {
-			return deconstructValue(m, buffers, true)
+			return deconstructValue(m, buffers, true, visited, depth+1)
 		}
 	}
 	if b, ok := extractBinaryBytes(rv); ok {
@@ -66,47 +77,147 @@ func deconstructReflect(rv reflect.Value, buffers *[][]byte, marshaled bool) any
 		return map[string]any{
 			"_placeholder": true,
 			"num":          idx,
-		}
+		}, nil
 	}
 
 	switch rv.Kind() {
 	case reflect.Pointer:
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
-		return deconstructReflect(rv.Elem(), buffers, marshaled)
-	case reflect.Slice, reflect.Array:
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return nil, ErrCyclicValue
+		}
+		visited[ptr] = true
+		val, err := deconstructReflect(rv.Elem(), buffers, marshaled, visited, depth+1)
+		delete(visited, ptr)
+		return val, err
+	case reflect.Slice:
+		if rv.IsNil() {
+			return nil, nil
+		}
+		if rv.Len() > 0 {
+			ptr := rv.Pointer()
+			if visited[ptr] {
+				return nil, ErrCyclicValue
+			}
+			visited[ptr] = true
+			defer delete(visited, ptr)
+		}
 		n := rv.Len()
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			out[i] = deconstructReflect(rv.Index(i), buffers, marshaled)
+			elem, err := deconstructReflect(rv.Index(i), buffers, marshaled, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = elem
 		}
-		return out
+		return out, nil
+	case reflect.Array:
+		n := rv.Len()
+		out := make([]any, n)
+		for i := 0; i < n; i++ {
+			elem, err := deconstructReflect(rv.Index(i), buffers, marshaled, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = elem
+		}
+		return out, nil
 	case reflect.Map:
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return nil, ErrCyclicValue
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
 		out := make(map[string]any, rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
 			key := mapKeyToString(iter.Key())
-			out[key] = deconstructReflect(iter.Value(), buffers, marshaled)
+			val, err := deconstructReflect(iter.Value(), buffers, marshaled, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = val
 		}
-		return out
+		return out, nil
 	case reflect.Struct:
 		t := rv.Type()
 		out := make(map[string]any)
-		collectStructFields(rv, t, out, buffers, marshaled)
-		return out
+		if err := collectStructFields(rv, t, out, buffers, marshaled, visited, depth+1); err != nil {
+			return nil, err
+		}
+		return out, nil
 	default:
-		return rv.Interface()
+		if !rv.CanInterface() {
+			return nil, nil
+		}
+		return rv.Interface(), nil
 	}
 }
 
-func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, buffers *[][]byte, marshaled bool) {
+func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, buffers *[][]byte, marshaled bool, visited map[uintptr]bool, depth int) error {
+	if depth > maxEncodeBinaryDepth {
+		return ErrMaxBinaryDepthExceeded
+	}
+	// Pass 1: direct non-anonymous exported fields (so outer fields always shadow embedded fields).
 	for i := 0; i < rv.NumField(); i++ {
 		sf := t.Field(i)
+		if sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
 		if !sf.IsExported() {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		name := parts[0]
+		omitempty := false
+		stringOpt := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitempty = true
+			} else if opt == "string" {
+				stringOpt = true
+			}
+		}
+		fv := rv.Field(i)
+		if !fv.CanInterface() {
+			continue
+		}
+		if omitempty && isEmptyJSONValue(fv) {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if name == "" {
+			continue
+		}
+		val, err := deconstructReflect(fv, buffers, marshaled, visited, depth+1)
+		if err != nil {
+			return err
+		}
+		if stringOpt && val != nil {
+			if s, ok := formatJSONStringOption(val); ok {
+				val = s
+			}
+		}
+		out[name] = val
+	}
+	// Pass 2: anonymous embedded structs (including unexported embedded structs, matching encoding/json).
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.Anonymous {
 			continue
 		}
 		tag := sf.Tag.Get("json")
@@ -125,20 +236,41 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 			}
 		}
 		fv := rv.Field(i)
-		if sf.Anonymous && name == "" {
+		if name == "" {
 			ft := sf.Type
 			fval := fv
 			if fval.Kind() == reflect.Pointer {
 				if fval.IsNil() {
 					continue
 				}
+				ptr := fval.Pointer()
+				if visited[ptr] {
+					return ErrCyclicValue
+				}
+				visited[ptr] = true
+				ft = fval.Type().Elem()
 				fval = fval.Elem()
-				ft = fval.Type()
-			}
-			if ft.Kind() == reflect.Struct {
-				collectStructFields(fval, ft, out, buffers, marshaled)
+				if ft.Kind() == reflect.Struct {
+					err := collectStructFields(fval, ft, out, buffers, marshaled, visited, depth+1)
+					delete(visited, ptr)
+					if err != nil {
+						return err
+					}
+					continue
+				}
+				delete(visited, ptr)
+				if !sf.IsExported() || !fv.CanInterface() {
+					continue
+				}
+			} else if ft.Kind() == reflect.Struct {
+				if err := collectStructFields(fval, ft, out, buffers, marshaled, visited, depth+1); err != nil {
+					return err
+				}
 				continue
 			}
+		}
+		if !sf.IsExported() || !fv.CanInterface() {
+			continue
 		}
 		if omitempty && isEmptyJSONValue(fv) {
 			continue
@@ -149,11 +281,13 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 		if name == "" {
 			continue
 		}
-		// Respect outer shadowing over embedded fields.
-		if _, exists := out[name]; exists && sf.Anonymous {
+		if _, exists := out[name]; exists {
 			continue
 		}
-		val := deconstructReflect(fv, buffers, marshaled)
+		val, err := deconstructReflect(fv, buffers, marshaled, visited, depth+1)
+		if err != nil {
+			return err
+		}
 		if stringOpt && val != nil {
 			if s, ok := formatJSONStringOption(val); ok {
 				val = s
@@ -161,6 +295,7 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 		}
 		out[name] = val
 	}
+	return nil
 }
 
 func formatJSONStringOption(v any) (string, bool) {

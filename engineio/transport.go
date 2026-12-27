@@ -206,16 +206,15 @@ func (b *transportBase) emitHeaders(h http.Header, r *http.Request) {
 }
 
 // emitClose mirrors official Transport.onClose() (transport.ts:186-189) with once semantics.
-// Returns true if this call actually transitioned the transport to closed.
+// Returns true if this call actually transitioned an open transport to closed and should notify onClose.
+// If the transport was already transitioned to closing via Close(fn) (or Discard), the onClose callback
+// is not stolen so that Close(fn)'s completion callback determines the close reason (e.g. "forced close").
 func (b *transportBase) markClosedAndTakeCallback() (func(), bool) {
 	b.mu.Lock()
-	if b.readyState == TransportReadyClosed {
-		b.mu.Unlock()
-		return nil, false
-	}
+	wasOpen := b.readyState == TransportReadyOpen
 	b.readyState = TransportReadyClosed
 	b.writable = false
-	if b.closedNotified {
+	if !wasOpen || b.closedNotified {
 		b.mu.Unlock()
 		return nil, false
 	}

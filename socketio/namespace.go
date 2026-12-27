@@ -100,6 +100,29 @@ func (n *Namespace) nspGetSocket(id string) *Socket {
 	return n.sockets[id]
 }
 
+func (n *Namespace) clearAck(id int) {
+	for _, sock := range n.allSockets() {
+		sock.deleteAck(id)
+	}
+}
+
+func (n *Namespace) cleanupPreConnectForClient(client *Client) {
+	if client == nil {
+		return
+	}
+	n.mu.RLock()
+	var toClean []*Socket
+	for _, s := range n.preConnectSockets {
+		if s.client == client {
+			toClean = append(toClean, s)
+		}
+	}
+	n.mu.RUnlock()
+	for _, s := range toClean {
+		s.cleanup()
+	}
+}
+
 // Sockets returns a snapshot map of currently connected sockets in this namespace.
 func (n *Namespace) Sockets() map[SocketID]*Socket {
 	n.mu.RLock()
@@ -293,7 +316,9 @@ func (n *Namespace) DisconnectSockets(closeConn ...bool) error {
 }
 
 // add translates official Namespace._add & _createSocket (namespace.ts:335-406).
-func (n *Namespace) add(client *Client, auth map[string]any, fn func(*Socket)) {
+// onRegistered registers the socket on Client BEFORE writing the CONNECT packet (returns false if client closed);
+// onFinish is invoked whenever add finishes or aborts.
+func (n *Namespace) add(client *Client, auth map[string]any, onRegistered func(*Socket) bool, onFinish func()) {
 	sock := n.createSocket(client, auth)
 
 	n.mu.Lock()
@@ -307,8 +332,15 @@ func (n *Namespace) add(client *Client, auth map[string]any, fn func(*Socket)) {
 	copy(fns, n.fns)
 	n.mu.Unlock()
 
+	finish := func() {
+		if onFinish != nil {
+			onFinish()
+		}
+	}
+
 	if skipMiddlewares {
-		n.doConnect(sock, fn)
+		n.doConnect(sock, onRegistered)
+		finish()
 		return
 	}
 
@@ -316,21 +348,27 @@ func (n *Namespace) add(client *Client, auth map[string]any, fn func(*Socket)) {
 	runNext = func(i int, err error) {
 		if client.conn.ReadyState() != engineio.SocketReadyOpen {
 			sock.cleanup()
+			finish()
 			return
 		}
 		if err != nil {
 			sock.cleanup()
 			payload := buildConnectErrorPayload(err)
 			sock.sendErrorPacket(payload)
+			finish()
 			return
 		}
 		if i < len(fns) {
+			var once sync.Once
 			fns[i](sock, func(nextErr error) {
-				runNext(i+1, nextErr)
+				once.Do(func() {
+					runNext(i+1, nextErr)
+				})
 			})
 			return
 		}
-		n.doConnect(sock, fn)
+		n.doConnect(sock, onRegistered)
+		finish()
 	}
 
 	runNext(0, nil)
@@ -353,7 +391,15 @@ func (n *Namespace) createSocket(client *Client, auth map[string]any) *Socket {
 	return newSocket(n, client, auth, nil)
 }
 
-func (n *Namespace) doConnect(sock *Socket, fn func(*Socket)) {
+func (n *Namespace) doConnect(sock *Socket, onRegistered func(*Socket) bool) {
+	// Mark connected and join own room first, then register in Client BEFORE writing the CONNECT packet
+	// so any immediate client reply packet finds c.nsps[nsp.name] already populated.
+	sock.prepareConnect()
+	if onRegistered != nil && !onRegistered(sock) {
+		sock.cleanup()
+		return
+	}
+
 	n.mu.Lock()
 	delete(n.preConnectSockets, sock.id)
 	n.sockets[sock.id] = sock
@@ -362,9 +408,9 @@ func (n *Namespace) doConnect(sock *Socket, fn func(*Socket)) {
 	n.mu.Unlock()
 
 	// Official namespace.ts:421: internal onconnect runs before user connection handlers.
-	sock.onConnect()
-	if fn != nil {
-		fn(sock)
+	sock.sendConnectPacket()
+	if !sock.Connected() {
+		return
 	}
 	for _, cb := range connFns {
 		cb(sock)

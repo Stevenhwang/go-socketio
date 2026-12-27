@@ -582,10 +582,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			}
 			return
 		}
-		client.mu.Lock()
-		busy := client.upgrading || client.upgraded
-		client.mu.Unlock()
-		if busy {
+		if !client.tryStartUpgrading() {
 			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err == nil {
 				done := make(chan struct{})
@@ -612,6 +609,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			CompressionMode:    websocket.CompressionDisabled,
 		})
 		if err != nil {
+			client.cancelUpgrading()
 			return
 		}
 		maxSize := s.opts.MaxHTTPBufferSize
@@ -671,8 +669,10 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	sock.setInternalOnClose(func(CloseReason, error) {
 		s.unregisterClient(id, sock)
 	})
-	s.fireConnection(sock)
+	sock.beginDeferMessages()
 	wsTrans.enableRead()
+	s.fireConnection(sock)
+	sock.endDeferMessages()
 }
 
 func (s *Server) registerClient(id string, sock *Socket) bool {

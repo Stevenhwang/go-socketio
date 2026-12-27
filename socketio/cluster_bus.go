@@ -19,6 +19,7 @@ type ClusterBus interface {
 
 type busSubscriber struct {
 	id         uint64
+	uid        ServerID
 	onMessage  func(msg ClusterMessage, offset string)
 	onResponse func(resp ClusterResponse)
 }
@@ -39,6 +40,22 @@ func NewInMemoryClusterBus() *InMemoryClusterBus {
 	}
 }
 
+func (b *InMemoryClusterBus) nextOffset() string {
+	b.mu.RLock()
+	gen := b.offsetGen
+	b.mu.RUnlock()
+	if gen != nil {
+		return gen.Next()
+	}
+	b.mu.Lock()
+	if b.offsetGen == nil {
+		b.offsetGen = NewOffsetGenerator()
+	}
+	gen = b.offsetGen
+	b.mu.Unlock()
+	return gen.Next()
+}
+
 // Publish implements ClusterBus.
 func (b *InMemoryClusterBus) Publish(ctx context.Context, msg ClusterMessage) (string, error) {
 	if ctx != nil {
@@ -48,7 +65,7 @@ func (b *InMemoryClusterBus) Publish(ctx context.Context, msg ClusterMessage) (s
 	}
 	var offset string
 	if msg.Type == MessageTypeBroadcast {
-		offset = b.offsetGen.Next()
+		offset = b.nextOffset()
 	}
 
 	b.mu.RLock()
@@ -66,11 +83,17 @@ func (b *InMemoryClusterBus) Publish(ctx context.Context, msg ClusterMessage) (s
 }
 
 // PublishResponse implements ClusterBus.
+// When resp.RequesterUID is set and subscribers were registered with SubscribeNode, delivery is routed directly
+// to the requesting node rather than broadcast to all subscribers.
 func (b *InMemoryClusterBus) PublishResponse(ctx context.Context, requesterUID ServerID, resp ClusterResponse) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	target := resp.RequesterUID
+	if target == "" {
+		target = requesterUID
 	}
 	b.mu.RLock()
 	subs := make([]busSubscriber, len(b.subscribers))
@@ -78,9 +101,13 @@ func (b *InMemoryClusterBus) PublishResponse(ctx context.Context, requesterUID S
 	b.mu.RUnlock()
 
 	for _, sub := range subs {
-		if sub.onResponse != nil {
-			sub.onResponse(resp)
+		if sub.onResponse == nil {
+			continue
 		}
+		if target != "" && sub.uid != "" && sub.uid != target {
+			continue
+		}
+		sub.onResponse(resp)
 	}
 	return nil
 }
@@ -90,11 +117,21 @@ func (b *InMemoryClusterBus) Subscribe(
 	onMessage func(msg ClusterMessage, offset string),
 	onResponse func(resp ClusterResponse),
 ) (func(), error) {
+	return b.SubscribeNode("", onMessage, onResponse)
+}
+
+// SubscribeNode registers handlers bound to a specific cluster node UID so PublishResponse routes directly.
+func (b *InMemoryClusterBus) SubscribeNode(
+	uid ServerID,
+	onMessage func(msg ClusterMessage, offset string),
+	onResponse func(resp ClusterResponse),
+) (func(), error) {
 	b.mu.Lock()
 	b.nextID++
 	id := b.nextID
 	b.subscribers = append(b.subscribers, busSubscriber{
 		id:         id,
+		uid:        uid,
 		onMessage:  onMessage,
 		onResponse: onResponse,
 	})

@@ -2,6 +2,8 @@ package socketio
 
 import (
 	"context"
+	"errors"
+	"strings"
 )
 
 // Direct translation of socket.io/packages/socket.io-redis-streams-emitter/lib/index.ts
@@ -14,11 +16,21 @@ type ClusterEmitter struct {
 	nsp string
 }
 
+func normalizeEmitterNsp(name string) string {
+	if name == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(name, "/") {
+		return "/" + name
+	}
+	return name
+}
+
 // NewClusterEmitter creates a standalone ClusterEmitter targeting nsp (default "/").
 func NewClusterEmitter(bus ClusterBus, nsp ...string) *ClusterEmitter {
 	name := "/"
 	if len(nsp) > 0 && nsp[0] != "" {
-		name = nsp[0]
+		name = normalizeEmitterNsp(nsp[0])
 	}
 	return &ClusterEmitter{
 		bus: bus,
@@ -28,12 +40,9 @@ func NewClusterEmitter(bus ClusterBus, nsp ...string) *ClusterEmitter {
 
 // Of returns a new ClusterEmitter targeting namespace nsp.
 func (e *ClusterEmitter) Of(nsp string) *ClusterEmitter {
-	if nsp == "" {
-		nsp = "/"
-	}
 	return &ClusterEmitter{
 		bus: e.bus,
-		nsp: nsp,
+		nsp: normalizeEmitterNsp(nsp),
 	}
 }
 
@@ -139,6 +148,9 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
+	if op.bus == nil {
+		return errors.New("socketio: nil cluster bus")
+	}
 	data := make([]any, 0, 1+len(args))
 	data = append(data, event)
 	data = append(data, args...)
@@ -164,6 +176,9 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 }
 
 func (op *ClusterEmitterBroadcastOperator) SocketsJoin(rooms ...Room) error {
+	if op.bus == nil {
+		return errors.New("socketio: nil cluster bus")
+	}
 	wireData, err := MarshalValue(RoomMutationMessageData{
 		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
 		Rooms: rooms,
@@ -181,6 +196,9 @@ func (op *ClusterEmitterBroadcastOperator) SocketsJoin(rooms ...Room) error {
 }
 
 func (op *ClusterEmitterBroadcastOperator) SocketsLeave(rooms ...Room) error {
+	if op.bus == nil {
+		return errors.New("socketio: nil cluster bus")
+	}
 	wireData, err := MarshalValue(RoomMutationMessageData{
 		Opts:  encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
 		Rooms: rooms,
@@ -198,6 +216,9 @@ func (op *ClusterEmitterBroadcastOperator) SocketsLeave(rooms ...Room) error {
 }
 
 func (op *ClusterEmitterBroadcastOperator) DisconnectSockets(closeConn ...bool) error {
+	if op.bus == nil {
+		return errors.New("socketio: nil cluster bus")
+	}
 	cls := false
 	if len(closeConn) > 0 {
 		cls = closeConn[0]
@@ -221,6 +242,9 @@ func (op *ClusterEmitterBroadcastOperator) DisconnectSockets(closeConn ...bool) 
 func (op *ClusterEmitterBroadcastOperator) ServerSideEmit(event string, args ...any) error {
 	if isReservedEvent(event) {
 		return ErrReservedEvent
+	}
+	if op.bus == nil {
+		return errors.New("socketio: nil cluster bus")
 	}
 	pkt := make([]any, 0, 1+len(args))
 	pkt = append(pkt, event)

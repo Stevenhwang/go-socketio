@@ -66,6 +66,8 @@ type SocketDetails struct {
 type Adapter interface {
 	Init() error
 	Close() error
+	Namespace() *Namespace
+	ClearAck(id int)
 	ServerCount(ctx context.Context) (int, error)
 	AddAll(id SocketID, rooms map[Room]struct{}) error
 	Del(id SocketID, room Room) error
@@ -116,6 +118,22 @@ func NewMemoryAdapter(nsp namespaceAdapterHost) *MemoryAdapter {
 
 func (a *MemoryAdapter) Init() error  { return nil }
 func (a *MemoryAdapter) Close() error { return nil }
+
+// Namespace returns the concrete *Namespace bound to this adapter, if any.
+func (a *MemoryAdapter) Namespace() *Namespace {
+	if a == nil || a.nsp == nil {
+		return nil
+	}
+	nsp, _ := a.nsp.(*Namespace)
+	return nsp
+}
+
+// ClearAck removes a pending broadcast ACK id from all local sockets in this namespace.
+func (a *MemoryAdapter) ClearAck(id int) {
+	if nsp := a.Namespace(); nsp != nil {
+		nsp.clearAck(id)
+	}
+}
 
 func (a *MemoryAdapter) ServerCount(ctx context.Context) (int, error) {
 	return 1, nil
@@ -232,6 +250,9 @@ func (a *MemoryAdapter) DelAll(id SocketID) error {
 
 // Broadcast translates official Adapter.broadcast (in-memory-adapter.ts:162-180).
 func (a *MemoryAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	if packet == nil {
+		return nil
+	}
 	pktCopy := *packet
 	if pktCopy.NSP == "" && a.nsp != nil {
 		pktCopy.NSP = a.nsp.nspName()
@@ -245,7 +266,9 @@ func (a *MemoryAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
 
 	a.apply(opts, func(sock *Socket) {
 		sock.notifyOutgoingListeners(&pktCopy)
-		sock.client.writeToEngine(encoded, wOpts)
+		if sock.client != nil {
+			sock.client.writeToEngine(encoded, wOpts)
+		}
 	})
 	return nil
 }
@@ -257,15 +280,22 @@ func (a *MemoryAdapter) BroadcastWithAck(
 	clientCountCallback func(int),
 	ack func([]any),
 ) error {
+	if packet == nil {
+		if clientCountCallback != nil {
+			clientCountCallback(0)
+		}
+		return nil
+	}
 	pktCopy := *packet
 	if pktCopy.NSP == "" && a.nsp != nil {
 		pktCopy.NSP = a.nsp.nspName()
 	}
-	id := a.nsp.nspNextID()
-	pktCopy.ID = &id
-	if packet != nil {
-		packet.ID = &id
+	id := 0
+	if a.nsp != nil {
+		id = a.nsp.nspNextID()
 	}
+	pktCopy.ID = &id
+	packet.ID = &id
 
 	var enc Encoder
 	encoded, err := enc.Encode(pktCopy)
@@ -279,7 +309,9 @@ func (a *MemoryAdapter) BroadcastWithAck(
 		clientCount++
 		sock.registerAckCallback(id, ack, nil)
 		sock.notifyOutgoingListeners(&pktCopy)
-		sock.client.writeToEngine(encoded, wOpts)
+		if sock.client != nil {
+			sock.client.writeToEngine(encoded, wOpts)
+		}
 	})
 
 	if clientCountCallback != nil {
@@ -425,7 +457,6 @@ type SessionAwareAdapter struct {
 	sessions map[PrivateSessionID]sessionWithTimestamp
 	packets  []persistedPacket
 	stopCh   chan struct{}
-	stopOnce sync.Once
 	started  bool
 }
 
@@ -464,7 +495,6 @@ func (a *SessionAwareAdapter) Init() error {
 	a.started = true
 	if a.stopCh == nil {
 		a.stopCh = make(chan struct{})
-		a.stopOnce = sync.Once{}
 	}
 	stop := a.stopCh
 	a.recMu.Unlock()
@@ -476,15 +506,11 @@ func (a *SessionAwareAdapter) Init() error {
 func (a *SessionAwareAdapter) Close() error {
 	a.recMu.Lock()
 	a.started = false
-	stop := a.stopCh
-	a.stopCh = nil
-	a.stopOnce = sync.Once{}
+	if a.stopCh != nil {
+		close(a.stopCh)
+		a.stopCh = nil
+	}
 	a.recMu.Unlock()
-	a.stopOnce.Do(func() {
-		if stop != nil {
-			close(stop)
-		}
-	})
 	return a.MemoryAdapter.Close()
 }
 

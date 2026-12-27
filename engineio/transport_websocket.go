@@ -129,8 +129,14 @@ func (t *wsTransport) Send(packets []Packet) {
 	t.writeMu.Unlock()
 
 	if writeErr != nil {
-		// Official websocket.ts:98-99: this.onError("write error", err.stack).
-		t.emitError(writeErr)
+		// Do not report context cancellation from our own Close() as a transport error.
+		t.mu.Lock()
+		closedOrClosing := t.readyState != TransportReadyOpen
+		t.mu.Unlock()
+		if !closedOrClosing {
+			// Official websocket.ts:98-99: this.onError("write error", err.stack).
+			t.emitError(writeErr)
+		}
 		return
 	}
 
@@ -183,6 +189,9 @@ func (t *wsTransport) doClose(fn func(), discarded bool) {
 	if fn != nil {
 		fn()
 	}
+	// Because Close() already transitioned readyState to TransportReadyClosing,
+	// markClosedAndTakeCallback() completes the closed transition without firing
+	// onClose (which would otherwise race ahead of fn and report "transport close").
 	if closeFn, ok := t.markClosedAndTakeCallback(); ok && closeFn != nil {
 		closeFn()
 	}

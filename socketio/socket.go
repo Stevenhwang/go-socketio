@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Stevenhwang/go-socketio/engineio"
@@ -48,6 +49,11 @@ type ackEntry struct {
 	timer *time.Timer
 }
 
+type ackAbortEntry struct {
+	id uint64
+	fn func()
+}
+
 type connectPayload struct {
 	SID string `json:"sid"`
 	PID string `json:"pid,omitempty"`
@@ -76,7 +82,8 @@ type Socket struct {
 	anyOutgoingListeners []registeredOutgoingListener
 	nextListenerID       int64
 	closing              bool
-	ackAborts            []func()
+	ackAbortSeq          uint64
+	ackAborts            []ackAbortEntry
 
 	// Reserved lifecycle callbacks (Go-idiomatic typed handlers).
 	OnDisconnect    func(reason DisconnectReason, description any)
@@ -177,12 +184,22 @@ func (s *Socket) Request() *http.Request {
 	return s.client.request()
 }
 
+func (s *Socket) getAdapter() Adapter {
+	if s.nsp != nil {
+		if ad := s.nsp.getAdapter(); ad != nil {
+			return ad
+		}
+	}
+	return s.adapter
+}
+
 // Rooms returns the rooms this socket currently belongs to (socket.ts:926-928).
 func (s *Socket) Rooms() []Room {
-	if s.adapter == nil {
+	ad := s.getAdapter()
+	if ad == nil {
 		return []Room{}
 	}
-	rooms := s.adapter.SocketRooms(s.id)
+	rooms := ad.SocketRooms(s.id)
 	if rooms == nil {
 		return []Room{}
 	}
@@ -265,12 +282,13 @@ func (s *Socket) Once(event string, fn EventHandler) *Socket {
 	if fn == nil {
 		return s
 	}
-	var listenerID int64
-	var onceMu sync.Mutex
-	listenerID = s.emitter.on(event, func(args ...any) {
-		onceMu.Lock()
-		s.emitter.offByID(event, listenerID)
-		onceMu.Unlock()
+	var listenerID atomic.Int64
+	var fired atomic.Bool
+	id := s.emitter.on(event, func(args ...any) {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		s.emitter.offByID(event, listenerID.Load())
 		var evArgs []any
 		var ack AckFunc
 		if len(args) > 0 {
@@ -281,6 +299,7 @@ func (s *Socket) Once(event string, fn EventHandler) *Socket {
 		}
 		fn(evArgs, ack)
 	})
+	listenerID.Store(id)
 	return s
 }
 
@@ -454,15 +473,18 @@ func (s *Socket) emitWithOptionalAck(event string, args []any, ackCb func(args [
 
 	ackID := -1
 	if ackCb != nil {
-		ackID = s.nsp.nspNextID()
+		if s.nsp != nil {
+			ackID = s.nsp.nspNextID()
+		}
 		pkt.ID = &ackID
 		s.registerAckCallback(ackID, ackCb, flags.Timeout)
 	}
 
 	opts := writeOptionsFromFlags(flags)
+	ad := s.getAdapter()
 
-	if csrEnabled && s.adapter != nil {
-		if err := s.adapter.Broadcast(&pkt, BroadcastOptions{
+	if csrEnabled && ad != nil {
+		if err := ad.Broadcast(&pkt, BroadcastOptions{
 			Rooms:  map[string]struct{}{s.id: {}},
 			Except: map[string]struct{}{},
 			Flags:  flags,
@@ -504,9 +526,25 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 		return nil, err
 	}
 
+	abortCh := make(chan struct{})
+	var abortOnce sync.Once
+	abortFn := func() {
+		abortOnce.Do(func() {
+			close(abortCh)
+		})
+	}
+
 	s.mu.Lock()
+	if !s.connected || s.closing {
+		s.mu.Unlock()
+		return nil, errors.New("socketio: socket disconnected")
+	}
 	timeout := s.flags.Timeout
+	s.ackAbortSeq++
+	abortID := s.ackAbortSeq
+	s.ackAborts = append(s.ackAborts, ackAbortEntry{id: abortID, fn: abortFn})
 	s.mu.Unlock()
+	defer s.removeAckAbort(abortID)
 
 	waitCtx := ctx
 	var cancel context.CancelFunc
@@ -528,24 +566,6 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 		return nil, err
 	}
 
-	abortCh := make(chan struct{})
-	var abortOnce sync.Once
-	abortFn := func() {
-		abortOnce.Do(func() {
-			close(abortCh)
-		})
-	}
-	s.mu.Lock()
-	if !s.connected {
-		s.mu.Unlock()
-		if ackID >= 0 {
-			s.deleteAck(ackID)
-		}
-		return nil, errors.New("socketio: socket disconnected")
-	}
-	s.ackAborts = append(s.ackAborts, abortFn)
-	s.mu.Unlock()
-
 	select {
 	case res := <-ch:
 		return res.args, nil
@@ -563,6 +583,19 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 		}
 		return nil, ctx.Err()
 	}
+}
+
+func (s *Socket) removeAckAbort(id uint64) {
+	s.mu.Lock()
+	for i, e := range s.ackAborts {
+		if e.id == id {
+			copy(s.ackAborts[i:], s.ackAborts[i+1:])
+			s.ackAborts[len(s.ackAborts)-1] = ackAbortEntry{}
+			s.ackAborts = s.ackAborts[:len(s.ackAborts)-1]
+			break
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time.Duration) {
@@ -639,7 +672,7 @@ func (s *Socket) newBroadcastOperator() *BroadcastOperator {
 	s.flags = BroadcastFlags{}
 	s.mu.Unlock()
 	return newBroadcastOperator(
-		s.adapter,
+		s.getAdapter(),
 		nil,
 		map[Room]struct{}{s.id: {}},
 		flags,
@@ -652,34 +685,37 @@ func (s *Socket) Join(rooms ...Room) error {
 	s.mu.Lock()
 	disabled := s.joinDisabled
 	s.mu.Unlock()
-	if disabled || s.adapter == nil || len(rooms) == 0 {
+	ad := s.getAdapter()
+	if disabled || ad == nil || len(rooms) == 0 {
 		return nil
 	}
 	set := make(map[Room]struct{}, len(rooms))
 	for _, r := range rooms {
 		set[r] = struct{}{}
 	}
-	return s.adapter.AddAll(s.id, set)
+	return ad.AddAll(s.id, set)
 }
 
 func (s *Socket) joinSingle(room Room) error {
-	if s.adapter == nil {
+	ad := s.getAdapter()
+	if ad == nil {
 		return nil
 	}
-	return s.adapter.AddAll(s.id, map[Room]struct{}{room: {}})
+	return ad.AddAll(s.id, map[Room]struct{}{room: {}})
 }
 
 // Leave removes this socket from a room (matching socket.ts:485-489).
 func (s *Socket) Leave(room Room) error {
-	if s.adapter == nil {
+	ad := s.getAdapter()
+	if ad == nil {
 		return nil
 	}
-	return s.adapter.Del(s.id, room)
+	return ad.Del(s.id, room)
 }
 
 func (s *Socket) leaveAll() {
-	if s.adapter != nil {
-		_ = s.adapter.DelAll(s.id)
+	if ad := s.getAdapter(); ad != nil {
+		_ = ad.DelAll(s.id)
 	}
 }
 
@@ -694,21 +730,28 @@ func (s *Socket) Disconnect(closeConn ...bool) {
 		return
 	}
 	if cls {
-		s.client.disconnect()
+		if s.client != nil {
+			s.client.disconnect()
+		} else {
+			s.onClose(ReasonForcedClose, nil)
+		}
 		return
 	}
 	s.sendPacket(Packet{Type: PacketDisconnect}, writeOptions{})
 	s.onClose(ReasonServerNamespaceDisconnect, nil)
 }
 
-// onConnect translates official Socket._onconnect (socket.ts:508-520).
-func (s *Socket) onConnect() {
+// prepareConnect marks the socket connected and joins its own room before registering in Client.
+func (s *Socket) prepareConnect() {
 	s.mu.Lock()
 	s.connected = true
 	s.mu.Unlock()
 
 	_ = s.joinSingle(s.id)
+}
 
+// sendConnectPacket writes the Socket.IO CONNECT packet to the client transport.
+func (s *Socket) sendConnectPacket() {
 	payload := connectPayload{SID: s.id}
 	if s.pid != "" {
 		payload.PID = s.pid
@@ -717,6 +760,12 @@ func (s *Socket) onConnect() {
 		Type: PacketConnect,
 		Data: payload,
 	}, writeOptions{})
+}
+
+// onConnect translates official Socket._onconnect (socket.ts:508-520).
+func (s *Socket) onConnect() {
+	s.prepareConnect()
+	s.sendConnectPacket()
 }
 
 // onPacket translates official Socket._onpacket (socket.ts:528-545).
@@ -787,23 +836,10 @@ func (s *Socket) dispatch(event string, args []any, ackFn AckFunc) {
 		if !s.Connected() {
 			return
 		}
-		if event == "error" {
-			if len(args) > 0 {
-				if errVal, ok := args[0].(error); ok {
-					s.fireError(errVal)
-				} else if errStr, ok := args[0].(string); ok {
-					s.fireError(errors.New(errStr))
-				}
-			}
-		}
 		s.emitter.emit(event, args, ackFn)
 	}
 
-	if len(fns) == 0 {
-		runNext(0, nil)
-	} else {
-		runNext(0, nil)
-	}
+	runNext(0, nil)
 }
 
 func (s *Socket) makeAckFunc(id int) AckFunc {
@@ -853,7 +889,7 @@ func (s *Socket) fireError(err error) {
 	if fn != nil {
 		fn(err)
 	}
-	s.emitter.emit("error", err)
+	s.emitter.emit("error", []any{err}, nil)
 }
 
 // onClose translates official Socket._onclose (socket.ts:644-678).
@@ -872,14 +908,18 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	if onDisconnecting != nil {
 		onDisconnecting(reason, description)
 	}
+	if s.emitter.hasListeners("disconnecting") {
+		s.emitter.emit("disconnecting", []any{reason, description}, nil)
+	}
 
+	ad := s.getAdapter()
 	if csrEnabled && s.pid != "" {
-		if _, recoverable := recoverableDisconnectReasons[reason]; recoverable && s.adapter != nil {
+		if _, recoverable := recoverableDisconnectReasons[reason]; recoverable && ad != nil {
 			s.mu.Lock()
 			rooms := s.Rooms()
 			data := s.data
 			s.mu.Unlock()
-			_ = s.adapter.PersistSession(SessionToPersist{
+			_ = ad.PersistSession(SessionToPersist{
 				SID:   s.id,
 				PID:   s.pid,
 				Rooms: rooms,
@@ -900,7 +940,7 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	if onDisconnectFn != nil {
 		onDisconnectFn(reason, description)
 	}
-	s.emitter.emit("disconnect", reason, description)
+	s.emitter.emit("disconnect", []any{reason, description}, nil)
 }
 
 func (s *Socket) cleanup() {
@@ -916,8 +956,8 @@ func (s *Socket) cleanup() {
 	s.joinDisabled = true
 	s.mu.Unlock()
 
-	for _, fn := range aborts {
-		fn()
+	for _, e := range aborts {
+		e.fn()
 	}
 
 	s.leaveAll()

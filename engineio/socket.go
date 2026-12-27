@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +50,9 @@ type Socket struct {
 	upgradeCancel           func()
 	transportGen            uint64
 
+	deferMessages   bool
+	pendingMessages []Message
+
 	// Public callbacks (Go-idiomatic typed handlers, invoked outside mu and cbMu).
 	OnOpen          func()
 	OnPacket        func(Packet)
@@ -63,11 +67,42 @@ type Socket struct {
 	internalOnClose func(reason CloseReason, err error)
 }
 
-// SetOnMessage safely sets the incoming message callback.
+// SetOnMessage safely sets the incoming message callback and flushes any early buffered messages.
 func (s *Socket) SetOnMessage(fn func(Message)) {
 	s.cbMu.Lock()
 	s.OnMessage = fn
+	var pending []Message
+	if fn != nil && s.deferMessages {
+		s.deferMessages = false
+		pending = s.pendingMessages
+		s.pendingMessages = nil
+	}
 	s.cbMu.Unlock()
+	if fn != nil && len(pending) > 0 {
+		for _, m := range pending {
+			fn(m)
+		}
+	}
+}
+
+func (s *Socket) beginDeferMessages() {
+	s.cbMu.Lock()
+	s.deferMessages = true
+	s.cbMu.Unlock()
+}
+
+func (s *Socket) endDeferMessages() {
+	s.cbMu.Lock()
+	s.deferMessages = false
+	pending := s.pendingMessages
+	s.pendingMessages = nil
+	fn := s.OnMessage
+	s.cbMu.Unlock()
+	if fn != nil && len(pending) > 0 {
+		for _, m := range pending {
+			fn(m)
+		}
+	}
 }
 
 // SetOnClose safely sets the close callback.
@@ -269,8 +304,21 @@ func (s *Socket) onPacket(pkt Packet) {
 		s.onClose(CloseReasonParseError, nil)
 
 	case PacketMessage:
+		msg := Message{Data: pkt.Data, IsBinary: pkt.IsBinary}
 		if onMessageFn != nil {
-			onMessageFn(Message{Data: pkt.Data, IsBinary: pkt.IsBinary})
+			onMessageFn(msg)
+		} else {
+			s.cbMu.Lock()
+			if s.deferMessages {
+				s.pendingMessages = append(s.pendingMessages, msg)
+				s.cbMu.Unlock()
+			} else {
+				onMsg := s.OnMessage
+				s.cbMu.Unlock()
+				if onMsg != nil {
+					onMsg(msg)
+				}
+			}
 		}
 	}
 }
@@ -369,46 +417,59 @@ func (s *Socket) setTransport(trans Transport) {
 
 func (s *Socket) attachTransport(trans Transport) uint64 {
 	s.mu.Lock()
-	s.transport = trans
 	s.transportGen++
 	gen := s.transportGen
 	s.mu.Unlock()
 
+	var active atomic.Bool
 	type callbackSetter interface {
 		setCallbacks(onPacket func(Packet), onDrain func(), onReady func(), onClose func(), onError func(error), onHeaders func(http.Header, *http.Request))
 	}
 	if cs, ok := trans.(callbackSetter); ok {
 		cs.setCallbacks(
 			func(pkt Packet) {
-				if s.isCurrentTransport(trans, gen) {
+				if active.Load() && s.isCurrentTransport(trans, gen) {
 					s.onPacket(pkt)
 				}
 			},
 			func() {
-				if s.isCurrentTransport(trans, gen) {
+				if active.Load() && s.isCurrentTransport(trans, gen) {
 					s.onDrain()
 				}
 			},
 			func() {
-				if s.isCurrentTransport(trans, gen) {
+				if active.Load() && s.isCurrentTransport(trans, gen) {
 					s.flush()
 				}
 			},
 			func() {
-				if s.isCurrentTransport(trans, gen) {
+				if active.Load() && s.isCurrentTransport(trans, gen) {
 					s.onClose(CloseReasonTransportClose, nil)
 				}
 			},
 			func(err error) {
-				if s.isCurrentTransport(trans, gen) {
+				if active.Load() && s.isCurrentTransport(trans, gen) {
 					s.onError(err)
 				}
 			},
 			func(h http.Header, r *http.Request) {
-				s.applyTransportHeaders(h, r)
+				if active.Load() && s.isCurrentTransport(trans, gen) {
+					s.applyTransportHeaders(h, r)
+				}
 			},
 		)
 	}
+
+	s.mu.Lock()
+	if s.readyState == SocketReadyClosed {
+		s.mu.Unlock()
+		trans.Close(nil)
+		return gen
+	}
+	s.transport = trans
+	s.transportGen = gen
+	active.Store(true)
+	s.mu.Unlock()
 	return gen
 }
 
@@ -437,6 +498,7 @@ func (s *Socket) applyTransportHeaders(h http.Header, r *http.Request) {
 }
 
 // onDrain translates official Socket.onDrain (socket.ts:300-310) + close-after-drain hook.
+// Note: Socket.OnDrain is emitted once per flush in flush(), not here (matching socket.ts:300-310, 555).
 func (s *Socket) onDrain() {
 	s.mu.Lock()
 	trans := s.transport
@@ -450,7 +512,6 @@ func (s *Socket) onDrain() {
 		closeAfterDrain = s.closeAfterDrain
 		s.closeAfterDrain = nil
 	}
-	onDrainFn := s.OnDrain
 	s.mu.Unlock()
 
 	for _, fn := range seqFn {
@@ -458,22 +519,37 @@ func (s *Socket) onDrain() {
 			fn(trans)
 		}
 	}
-	if onDrainFn != nil {
-		onDrainFn()
-	}
 	if closeAfterDrain != nil {
 		closeAfterDrain()
 	}
 }
 
-// maybeUpgrade translates official Socket._maybeUpgrade (socket.ts:318-405).
-func (s *Socket) maybeUpgrade(newTrans Transport) {
+func (s *Socket) tryStartUpgrading() bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.upgrading || s.upgraded || s.readyState != SocketReadyOpen {
+		return false
+	}
+	s.upgrading = true
+	return true
+}
+
+func (s *Socket) cancelUpgrading() {
+	s.mu.Lock()
+	s.upgrading = false
+	s.mu.Unlock()
+}
+
+// maybeUpgrade translates official Socket._maybeUpgrade (socket.ts:318-405).
+// If s.upgrading was not pre-claimed via tryStartUpgrading, it atomically claims it here.
+func (s *Socket) maybeUpgrade(newTrans Transport) bool {
+	s.mu.Lock()
+	if s.upgraded || s.readyState != SocketReadyOpen {
 		s.mu.Unlock()
 		newTrans.Close(nil)
-		return
+		return false
 	}
+	// Allow caller (handleUpgrade) to have already set upgrading=true atomically.
 	s.upgrading = true
 	var upgMu sync.Mutex
 	done := false
@@ -481,7 +557,7 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 	var checkTicker *time.Ticker
 	var checkStop chan struct{}
 
-	cleanup := func() {
+	stopTimers := func() {
 		upgMu.Lock()
 		done = true
 		if upgradeTimeoutTimer != nil {
@@ -497,6 +573,10 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 			checkStop = nil
 		}
 		upgMu.Unlock()
+	}
+
+	cleanup := func() {
+		stopTimers()
 
 		s.mu.Lock()
 		s.upgrading = false
@@ -523,21 +603,24 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 	}
 
 	upgradeTimeout := s.server.upgradeTimeout()
-	s.mu.Unlock()
 
-	upgradeTimeoutTimer = time.AfterFunc(upgradeTimeout, func() {
-		cleanup()
-		if newTrans.ReadyState() == TransportReadyOpen {
-			newTrans.Close(nil)
-		}
-	})
-
+	// Register callbacks before releasing s.mu / arming timer so newTrans is fully wired.
+	var active atomic.Bool
 	type callbackSetter interface {
 		setCallbacks(onPacket func(Packet), onDrain func(), onReady func(), onClose func(), onError func(error), onHeaders func(http.Header, *http.Request))
 	}
 	if cs, ok := newTrans.(callbackSetter); ok {
 		cs.setCallbacks(
 			func(pkt Packet) {
+				if !active.Load() {
+					return
+				}
+				upgMu.Lock()
+				isDone := done
+				upgMu.Unlock()
+				if isDone {
+					return
+				}
 				if pkt.Type == PacketPing && string(pkt.Data) == "probe" {
 					newTrans.Send([]Packet{TextPacket(PacketPong, "probe")})
 					s.mu.Lock()
@@ -567,31 +650,74 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 						upgMu.Unlock()
 					}
 				} else if pkt.Type == PacketUpgrade {
-					s.mu.Lock()
-					closed := s.readyState == SocketReadyClosed
-					s.mu.Unlock()
-					if closed {
-						cleanup()
+					// Atomically stop upgrade timers and commit transport swap under s.mu.
+					upgMu.Lock()
+					if done {
+						upgMu.Unlock()
 						newTrans.Close(nil)
 						return
 					}
-					cleanup()
+					done = true
+					if upgradeTimeoutTimer != nil {
+						upgradeTimeoutTimer.Stop()
+						upgradeTimeoutTimer = nil
+					}
+					if checkTicker != nil {
+						checkTicker.Stop()
+						checkTicker = nil
+					}
+					if checkStop != nil {
+						close(checkStop)
+						checkStop = nil
+					}
+					upgMu.Unlock()
 
 					s.mu.Lock()
+					if s.readyState == SocketReadyClosed {
+						s.upgrading = false
+						s.upgradeCancel = nil
+						s.mu.Unlock()
+						newTrans.Close(nil)
+						return
+					}
 					oldTrans := s.transport
+					s.transport = nil
+					s.transportGen++
+					s.upgrading = false
 					s.upgraded = true
+					s.upgradeCancel = nil
+					if s.pingTimeoutTimer != nil {
+						s.pingTimeoutTimer.Stop()
+						s.pingTimeoutTimer = nil
+					}
+					s.pingTimeoutGen++
+					s.pingDeadline = time.Time{}
 					s.mu.Unlock()
+
+					active.Store(false)
+					if cl, ok := newTrans.(interface{ clearCallbacks(bool) }); ok {
+						cl.clearCallbacks(false)
+					}
 
 					if oldTrans != nil {
 						oldTrans.Discard()
+						if cl, ok := oldTrans.(interface{ clearCallbacks(bool) }); ok {
+							cl.clearCallbacks(true)
+						}
+						oldTrans.Close(nil)
 					}
-					s.clearTransport()
+
 					s.setTransport(newTrans)
 
 					s.mu.Lock()
+					isClosed := s.readyState == SocketReadyClosed
 					onUpgradeFn := s.OnUpgrade
 					closing := s.readyState == SocketReadyClosing
 					s.mu.Unlock()
+					if isClosed {
+						newTrans.Close(nil)
+						return
+					}
 
 					if onUpgradeFn != nil {
 						onUpgradeFn(newTrans)
@@ -609,9 +735,15 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 			},
 			nil, nil,
 			func() {
+				if !active.Load() {
+					return
+				}
 				cleanup()
 			},
 			func(err error) {
+				if !active.Load() {
+					return
+				}
 				_ = err
 				cleanup()
 				newTrans.Close(nil)
@@ -619,6 +751,23 @@ func (s *Socket) maybeUpgrade(newTrans Transport) {
 			nil,
 		)
 	}
+
+	// Arm upgradeTimeoutTimer under upgMu so concurrent cleanup() can never race or leak it.
+	upgMu.Lock()
+	if !done {
+		upgradeTimeoutTimer = time.AfterFunc(upgradeTimeout, func() {
+			active.Store(false)
+			cleanup()
+			if newTrans.ReadyState() == TransportReadyOpen {
+				newTrans.Close(nil)
+			}
+		})
+	}
+	upgMu.Unlock()
+
+	active.Store(true)
+	s.mu.Unlock()
+	return true
 }
 
 // clearTransport translates official Socket.clearTransport (socket.ts:412-432).
@@ -863,7 +1012,7 @@ func (s *Socket) closeTransport(discard bool) {
 	s.mu.Lock()
 	trans := s.transport
 	s.mu.Unlock()
-	if trans == nil {
+	if trans == nil || (discard && trans.ReadyState() == TransportReadyClosed) {
 		s.onClose(CloseReasonForcedClose, nil)
 		return
 	}

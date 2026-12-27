@@ -69,6 +69,64 @@ func (p *ParentNamespace) Emit(event string, args ...any) error {
 	return firstErr
 }
 
+// Send emits a "message" event across all child namespaces (avoiding Go embedding static dispatch to empty p.Namespace).
+func (p *ParentNamespace) Send(args ...any) error {
+	return p.Emit("message", args...)
+}
+
+// Write is an alias for Send on ParentNamespace.
+func (p *ParentNamespace) Write(args ...any) error {
+	return p.Emit("message", args...)
+}
+
+// SocketsJoin makes sockets across all child namespaces join rooms.
+func (p *ParentNamespace) SocketsJoin(rooms ...Room) error {
+	var firstErr error
+	for _, c := range p.childNamespaces() {
+		if err := c.SocketsJoin(rooms...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SocketsLeave makes sockets across all child namespaces leave rooms.
+func (p *ParentNamespace) SocketsLeave(rooms ...Room) error {
+	var firstErr error
+	for _, c := range p.childNamespaces() {
+		if err := c.SocketsLeave(rooms...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// DisconnectSockets disconnects sockets across all child namespaces.
+func (p *ParentNamespace) DisconnectSockets(closeConn ...bool) error {
+	var firstErr error
+	for _, c := range p.childNamespaces() {
+		if err := c.DisconnectSockets(closeConn...); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// AllSockets returns all connected socket IDs across all child namespaces.
+func (p *ParentNamespace) AllSockets() (map[SocketID]struct{}, error) {
+	out := make(map[SocketID]struct{})
+	for _, c := range p.childNamespaces() {
+		sids, err := c.AllSockets()
+		if err != nil {
+			return nil, err
+		}
+		for id := range sids {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
 // FetchSockets strictly returns ErrParentFetchUnsupported, matching official parent-namespace.ts:101-108.
 func (p *ParentNamespace) FetchSockets() ([]*RemoteSocket, error) {
 	return nil, ErrParentFetchUnsupported
@@ -96,7 +154,23 @@ func (p *ParentNamespace) Except(rooms ...Room) *ParentBroadcastOperator {
 }
 
 // CreateChild creates and registers a concrete child namespace (matching parent-namespace.ts:65-99).
+// If a child namespace with name already exists, it returns the existing instance without duplicating it.
 func (p *ParentNamespace) CreateChild(name string) *Namespace {
+	p.mu.RLock()
+	existing := p.children[name]
+	p.mu.RUnlock()
+	if existing != nil {
+		return existing
+	}
+	if p.server != nil {
+		p.server.mu.RLock()
+		existing = p.server.nsps[name]
+		p.server.mu.RUnlock()
+		if existing != nil {
+			return existing
+		}
+	}
+
 	child := newNamespace(p.server, name)
 
 	p.Namespace.mu.RLock()
@@ -111,24 +185,40 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 	child.onConnectionFns = append(child.onConnectionFns, connFns...)
 	if p.server != nil && p.server.cfg.CleanupEmptyChildNamespaces {
 		child.onSocketRemoved = func(c *Namespace, _ *Socket) {
-			c.mu.RLock()
-			empty := len(c.sockets) == 0
-			c.mu.RUnlock()
-			if !empty {
+			c.mu.Lock()
+			if len(c.sockets) != 0 || len(c.preConnectSockets) != 0 {
+				c.mu.Unlock()
 				return
 			}
+			onRemoved := c.onSocketRemoved
+			c.onSocketRemoved = nil
+			c.mu.Unlock()
+			if onRemoved == nil {
+				return
+			}
+
+			// Remove references BEFORE closing adapter, guarded against ABA replacement.
+			p.server.deleteNamespace(c.name, c)
+			p.mu.Lock()
+			if p.children[c.name] == c {
+				delete(p.children, c.name)
+			}
+			p.mu.Unlock()
 			if ad := c.getAdapter(); ad != nil {
 				_ = ad.Close()
 			}
-			p.server.deleteNamespace(c.name)
-			p.mu.Lock()
-			delete(p.children, c.name)
-			p.mu.Unlock()
 		}
 	}
 	child.mu.Unlock()
 
 	p.mu.Lock()
+	if cur := p.children[name]; cur != nil {
+		p.mu.Unlock()
+		if ad := child.getAdapter(); ad != nil {
+			_ = ad.Close()
+		}
+		return cur
+	}
 	p.children[name] = child
 	p.mu.Unlock()
 
@@ -275,6 +365,12 @@ type parentBroadcastAdapter struct {
 
 func (a *parentBroadcastAdapter) Init() error                                  { return nil }
 func (a *parentBroadcastAdapter) Close() error                                 { return nil }
+func (a *parentBroadcastAdapter) Namespace() *Namespace                         { return a.parent.Namespace }
+func (a *parentBroadcastAdapter) ClearAck(id int) {
+	for _, child := range a.parent.childNamespaces() {
+		child.clearAck(id)
+	}
+}
 func (a *parentBroadcastAdapter) ServerCount(ctx context.Context) (int, error) { return 1, nil }
 func (a *parentBroadcastAdapter) AddAll(SocketID, map[Room]struct{}) error     { return nil }
 func (a *parentBroadcastAdapter) Del(SocketID, Room) error                     { return nil }
@@ -296,9 +392,13 @@ func (a *parentBroadcastAdapter) RestoreSession(context.Context, PrivateSessionI
 }
 
 func (a *parentBroadcastAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	if packet == nil {
+		return nil
+	}
 	for _, child := range a.parent.childNamespaces() {
 		if ad := child.getAdapter(); ad != nil {
-			_ = ad.Broadcast(packet, opts)
+			pktCopy := *packet
+			_ = ad.Broadcast(&pktCopy, opts)
 		}
 	}
 	return nil

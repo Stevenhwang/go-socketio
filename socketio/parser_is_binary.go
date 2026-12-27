@@ -21,6 +21,8 @@ var (
 	textMarshalerTyp = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
 )
 
+const maxEncodeBinaryDepth = 100
+
 // isBinary reports whether value is a binary payload (Buffer / Uint8Array / Binary / []byte).
 func isBinary(v any) bool {
 	if v == nil {
@@ -30,112 +32,223 @@ func isBinary(v any) bool {
 		return true
 	}
 	rv := reflect.ValueOf(v)
-	return rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 && rv.Type() != rawJSONType
+	return rv.Kind() == reflect.Slice && !rv.IsNil() && rv.Type().Elem().Kind() == reflect.Uint8 && rv.Type() != rawJSONType
 }
 
 // hasBinary reports whether obj contains any binary payload (matching official is-binary.ts:33-62).
 func hasBinary(obj any, marshaled bool) bool {
-	if obj == nil {
-		return false
-	}
-	rv := reflect.ValueOf(obj)
-	return hasBinaryValue(rv, marshaled)
+	bin, _ := hasBinaryCheckedWithMarshaled(obj, marshaled)
+	return bin
 }
 
-func hasBinaryValue(rv reflect.Value, marshaled bool) bool {
+func hasBinaryChecked(obj any) (bool, error) {
+	return hasBinaryCheckedWithMarshaled(obj, false)
+}
+
+func hasBinaryCheckedWithMarshaled(obj any, marshaled bool) (bool, error) {
+	if obj == nil {
+		return false, nil
+	}
+	rv := reflect.ValueOf(obj)
+	visited := make(map[uintptr]bool)
+	return hasBinaryValue(rv, marshaled, visited, 0)
+}
+
+func hasBinaryValue(rv reflect.Value, marshaled bool, visited map[uintptr]bool, depth int) (bool, error) {
 	if !rv.IsValid() {
-		return false
+		return false, nil
+	}
+	if depth > maxEncodeBinaryDepth {
+		return false, ErrMaxBinaryDepthExceeded
 	}
 	if rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
-			return false
+			return false, nil
 		}
-		return hasBinaryValue(rv.Elem(), marshaled)
+		return hasBinaryValue(rv.Elem(), marshaled, visited, depth+1)
 	}
 	if !marshaled && canMarshalToJSON(rv) {
 		marshaledVal, ok := marshalValueToAny(rv)
 		if !ok {
-			return false
+			return false, nil
 		}
-		return hasBinaryValue(reflect.ValueOf(marshaledVal), true)
+		return hasBinaryValue(reflect.ValueOf(marshaledVal), true, visited, depth+1)
 	}
 
 	t := rv.Type()
-	if t == binaryType || (rv.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && t != rawJSONType) {
-		return true
+	if t == binaryType {
+		if rv.IsNil() {
+			return false, nil
+		}
+		return true, nil
+	}
+	if rv.Kind() == reflect.Slice && !rv.IsNil() && t.Elem().Kind() == reflect.Uint8 && t != rawJSONType {
+		return true, nil
 	}
 
 	switch rv.Kind() {
 	case reflect.Pointer:
 		if rv.IsNil() {
-			return false
+			return false, nil
 		}
-		return hasBinaryValue(rv.Elem(), marshaled)
-	case reflect.Slice, reflect.Array:
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return false, ErrCyclicValue
+		}
+		visited[ptr] = true
+		bin, err := hasBinaryValue(rv.Elem(), marshaled, visited, depth+1)
+		delete(visited, ptr)
+		return bin, err
+	case reflect.Slice:
+		if rv.IsNil() {
+			return false, nil
+		}
+		if rv.Len() > 0 {
+			ptr := rv.Pointer()
+			if visited[ptr] {
+				return false, ErrCyclicValue
+			}
+			visited[ptr] = true
+			defer delete(visited, ptr)
+		}
 		for i := 0; i < rv.Len(); i++ {
-			if hasBinaryValue(rv.Index(i), marshaled) {
-				return true
+			bin, err := hasBinaryValue(rv.Index(i), marshaled, visited, depth+1)
+			if err != nil || bin {
+				return bin, err
 			}
 		}
-		return false
+		return false, nil
+	case reflect.Array:
+		for i := 0; i < rv.Len(); i++ {
+			bin, err := hasBinaryValue(rv.Index(i), marshaled, visited, depth+1)
+			if err != nil || bin {
+				return bin, err
+			}
+		}
+		return false, nil
 	case reflect.Map:
 		if rv.IsNil() {
-			return false
+			return false, nil
 		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return false, ErrCyclicValue
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
 		iter := rv.MapRange()
 		for iter.Next() {
-			if hasBinaryValue(iter.Value(), marshaled) {
-				return true
+			bin, err := hasBinaryValue(iter.Value(), marshaled, visited, depth+1)
+			if err != nil || bin {
+				return bin, err
 			}
 		}
-		return false
+		return false, nil
 	case reflect.Struct:
-		return hasBinaryStruct(rv, t, marshaled)
+		return hasBinaryStruct(rv, t, marshaled, visited, depth+1)
 	default:
-		return false
+		return false, nil
 	}
 }
 
-func hasBinaryStruct(rv reflect.Value, t reflect.Type, marshaled bool) bool {
+func hasBinaryStruct(rv reflect.Value, t reflect.Type, marshaled bool, visited map[uintptr]bool, depth int) (bool, error) {
+	if depth > maxEncodeBinaryDepth {
+		return false, ErrMaxBinaryDepthExceeded
+	}
+	// Pass 1: direct non-anonymous exported fields.
 	for i := 0; i < rv.NumField(); i++ {
 		sf := t.Field(i)
+		if sf.Anonymous {
+			continue
+		}
 		tag := sf.Tag.Get("json")
 		if tag == "-" {
 			continue
 		}
-		parts := strings.Split(tag, ",")
-		name := parts[0]
-		omitempty := false
-		for _, opt := range parts[1:] {
-			if opt == "omitempty" {
-				omitempty = true
-			}
+		if !sf.IsExported() {
+			continue
 		}
+		omitempty := hasJSONOmitemptyTag(tag)
 		fv := rv.Field(i)
-		if sf.Anonymous && name == "" {
+		if !fv.CanInterface() {
+			continue
+		}
+		if omitempty && isEmptyJSONValue(fv) {
+			continue
+		}
+		bin, err := hasBinaryValue(fv, marshaled, visited, depth+1)
+		if err != nil || bin {
+			return bin, err
+		}
+	}
+	// Pass 2: anonymous embedded structs (including unexported embedded structs, matching encoding/json).
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		fv := rv.Field(i)
+		if name == "" {
 			ft := sf.Type
 			fval := fv
 			if fval.Kind() == reflect.Pointer {
 				if fval.IsNil() {
 					continue
 				}
+				ptr := fval.Pointer()
+				if visited[ptr] {
+					return false, ErrCyclicValue
+				}
+				visited[ptr] = true
+				ft = fval.Type().Elem()
 				fval = fval.Elem()
-				ft = fval.Type()
-			}
-			if ft.Kind() == reflect.Struct {
-				if hasBinaryStruct(fval, ft, marshaled) {
-					return true
+				if ft.Kind() == reflect.Struct {
+					bin, err := hasBinaryStruct(fval, ft, marshaled, visited, depth+1)
+					delete(visited, ptr)
+					if err != nil || bin {
+						return bin, err
+					}
+					continue
+				}
+				delete(visited, ptr)
+				if !sf.IsExported() || !fv.CanInterface() {
+					continue
+				}
+			} else if ft.Kind() == reflect.Struct {
+				bin, err := hasBinaryStruct(fval, ft, marshaled, visited, depth+1)
+				if err != nil || bin {
+					return bin, err
 				}
 				continue
 			}
 		}
-		if !sf.IsExported() {
+		if !sf.IsExported() || !fv.CanInterface() {
 			continue
 		}
+		omitempty := hasJSONOmitemptyTag(tag)
 		if omitempty && isEmptyJSONValue(fv) {
 			continue
 		}
-		if hasBinaryValue(fv, marshaled) {
+		bin, err := hasBinaryValue(fv, marshaled, visited, depth+1)
+		if err != nil || bin {
+			return bin, err
+		}
+	}
+	return false, nil
+}
+
+func hasJSONOmitemptyTag(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	parts := strings.Split(tag, ",")
+	for _, opt := range parts[1:] {
+		if opt == "omitempty" {
 			return true
 		}
 	}

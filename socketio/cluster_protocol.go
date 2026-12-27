@@ -19,7 +19,7 @@ const (
 	defaultClusterTimeout     = 5 * time.Second
 	defaultHeartbeatInterval  = 5 * time.Second
 	defaultHeartbeatTimeout   = 10 * time.Second
-	inMemoryBinarySentinelKey = "__socketio_bin__"
+	inMemoryBinarySentinelKey = "__socketio_bin_v1__"
 )
 
 // ServerID is the unique identifier of a cluster server node (cluster-adapter.ts:25).
@@ -80,10 +80,11 @@ type ClusterMessage struct {
 
 // ClusterResponse matches official ClusterResponse (cluster-adapter.ts:118-150).
 type ClusterResponse struct {
-	UID  ServerID    `json:"uid"`
-	NSP  string      `json:"nsp"`
-	Type MessageType `json:"type"`
-	Data any         `json:"data,omitempty"`
+	UID          ServerID    `json:"uid"`
+	RequesterUID ServerID    `json:"requesterUid,omitempty"`
+	NSP          string      `json:"nsp"`
+	Type         MessageType `json:"type"`
+	Data         any         `json:"data,omitempty"`
 }
 
 // BroadcastMessageData matches MessageType.BROADCAST data payload (cluster-adapter.ts:72-78).
@@ -91,6 +92,7 @@ type BroadcastMessageData struct {
 	Opts      WireBroadcastOptions `json:"opts"`
 	Packet    *WirePacket          `json:"packet"`
 	RequestID string               `json:"requestId,omitempty"`
+	Offset    string               `json:"offset,omitempty"`
 }
 
 // RoomMutationMessageData matches SOCKETS_JOIN / SOCKETS_LEAVE / DISCONNECT_SOCKETS payload (cluster-adapter.ts:79-92).
@@ -206,11 +208,15 @@ func UnmarshalClusterResponse(raw []byte) (ClusterResponse, error) {
 
 // MarshalValue encodes arbitrary data (such as BroadcastMessageData) as JSON bytes for ClusterMessage.Data.
 func MarshalValue(v any) ([]byte, error) {
-	return json.Marshal(encodeBinarySafe(v))
+	encoded, err := encodeBinarySafeChecked(v)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(encoded)
 }
 
-// UnmarshalValue decodes ClusterMessage.Data into dst, keeping tagged binary maps intact
-// until the domain struct (such as fromWirePacket) calls decodeBinarySafe.
+// UnmarshalValue decodes ClusterMessage.Data into dst, preserving binary payloads even when
+// src was already decoded from JSON by UnmarshalClusterMessage.
 func UnmarshalValue(src any, dst any) error {
 	var raw []byte
 	switch x := src.(type) {
@@ -219,7 +225,7 @@ func UnmarshalValue(src any, dst any) error {
 	case json.RawMessage:
 		raw = x
 	default:
-		b, err := json.Marshal(src)
+		b, err := json.Marshal(encodeBinarySafe(src))
 		if err != nil {
 			return err
 		}
@@ -328,103 +334,236 @@ func nextOffsetFallback() string {
 
 // encodeBinarySafe recursively converts []byte/Binary values into tagged base64 objects
 // so JSON round-trips across Redis / ClusterBus never turn binary payloads into plain strings.
+// Cycle detection and depth bounding prevent stack overflows and unexported embedded struct panics.
 func encodeBinarySafe(v any) any {
+	out, _ := encodeBinarySafeChecked(v)
+	return out
+}
+
+func encodeBinarySafeChecked(v any) (any, error) {
 	if v == nil {
-		return nil
+		return nil, nil
+	}
+	visited := make(map[uintptr]bool)
+	return encodeBinarySafeRec(v, visited, 0)
+}
+
+func encodeBinarySafeRec(v any, visited map[uintptr]bool, depth int) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	if depth > maxEncodeBinaryDepth {
+		return nil, ErrMaxBinaryDepthExceeded
 	}
 	switch x := v.(type) {
 	case json.RawMessage:
-		return x
+		return x, nil
 	case Binary:
 		if x == nil {
-			return nil
+			return nil, nil
 		}
-		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}
+		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}, nil
 	case []byte:
 		if x == nil {
-			return nil
+			return nil, nil
 		}
-		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}
+		return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(x)}, nil
 	case []any:
+		if len(x) > 0 {
+			ptr := reflect.ValueOf(x).Pointer()
+			if visited[ptr] {
+				return nil, ErrCyclicValue
+			}
+			visited[ptr] = true
+			defer delete(visited, ptr)
+		}
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = encodeBinarySafe(item)
+			enc, err := encodeBinarySafeRec(item, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = enc
 		}
-		return out
+		return out, nil
 	case map[string]any:
+		if x != nil {
+			ptr := reflect.ValueOf(x).Pointer()
+			if visited[ptr] {
+				return nil, ErrCyclicValue
+			}
+			visited[ptr] = true
+			defer delete(visited, ptr)
+		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = encodeBinarySafe(val)
+			enc, err := encodeBinarySafeRec(val, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = enc
 		}
-		return out
+		return out, nil
 	case Packet:
-		return toWirePacket(x)
+		data, err := encodeBinarySafeRec(x.Data, visited, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		return WirePacket{Type: x.Type, NSP: x.NSP, Data: data, ID: x.ID}, nil
 	case WirePacket:
-		return WirePacket{Type: x.Type, NSP: x.NSP, Data: encodeBinarySafe(x.Data), ID: x.ID}
+		data, err := encodeBinarySafeRec(x.Data, visited, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		return WirePacket{Type: x.Type, NSP: x.NSP, Data: data, ID: x.ID}, nil
 	case []RemoteSocketDetails:
 		out := make([]RemoteSocketDetails, len(x))
 		for i, item := range x {
 			itemCopy := item
-			itemCopy.Data = encodeBinarySafe(item.Data)
+			data, err := encodeBinarySafeRec(item.Data, visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			itemCopy.Data = data
 			out[i] = itemCopy
 		}
-		return out
+		return out, nil
 	}
 
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
+	case reflect.Interface:
+		if rv.IsNil() {
+			return nil, nil
+		}
+		return encodeBinarySafeRec(rv.Elem().Interface(), visited, depth+1)
 	case reflect.Pointer:
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
-		return encodeBinarySafe(rv.Elem().Interface())
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return nil, ErrCyclicValue
+		}
+		visited[ptr] = true
+		res, err := encodeBinarySafeRec(rv.Elem().Interface(), visited, depth+1)
+		delete(visited, ptr)
+		return res, err
 	case reflect.Slice:
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
 			cp := make([]byte, rv.Len())
 			reflect.Copy(reflect.ValueOf(cp), rv)
-			return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(cp)}
+			return map[string]any{inMemoryBinarySentinelKey: base64.StdEncoding.EncodeToString(cp)}, nil
+		}
+		if rv.Len() > 0 {
+			ptr := rv.Pointer()
+			if visited[ptr] {
+				return nil, ErrCyclicValue
+			}
+			visited[ptr] = true
+			defer delete(visited, ptr)
 		}
 		out := make([]any, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
-			out[i] = encodeBinarySafe(rv.Index(i).Interface())
+			enc, err := encodeBinarySafeRec(rv.Index(i).Interface(), visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = enc
 		}
-		return out
+		return out, nil
 	case reflect.Array:
 		out := make([]any, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
-			out[i] = encodeBinarySafe(rv.Index(i).Interface())
+			enc, err := encodeBinarySafeRec(rv.Index(i).Interface(), visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = enc
 		}
-		return out
+		return out, nil
 	case reflect.Map:
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
+		ptr := rv.Pointer()
+		if visited[ptr] {
+			return nil, ErrCyclicValue
+		}
+		visited[ptr] = true
+		defer delete(visited, ptr)
 		out := make(map[string]any, rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
-			out[mapKeyToString(iter.Key())] = encodeBinarySafe(iter.Value().Interface())
+			enc, err := encodeBinarySafeRec(iter.Value().Interface(), visited, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[mapKeyToString(iter.Key())] = enc
 		}
-		return out
+		return out, nil
 	case reflect.Struct:
 		if canMarshalToJSON(rv) {
 			if m, ok := marshalValueToAny(rv); ok {
-				return encodeBinarySafe(m)
+				return encodeBinarySafeRec(m, visited, depth+1)
 			}
-			return v
+			return v, nil
 		}
 		out := make(map[string]any)
-		encodeStructFields(rv, rv.Type(), out)
-		return out
+		if err := encodeStructFields(rv, rv.Type(), out, visited, depth+1); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
-	return v
+	return v, nil
 }
 
-func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any) {
+func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any, visited map[uintptr]bool, depth int) error {
+	if depth > maxEncodeBinaryDepth {
+		return ErrMaxBinaryDepthExceeded
+	}
+	// Pass 1: direct non-anonymous exported fields.
 	for i := 0; i < rv.NumField(); i++ {
 		sf := t.Field(i)
+		if sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" || !sf.IsExported() {
+			continue
+		}
+		parts := splitComma(tag)
+		name := parts[0]
+		omitempty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitempty = true
+			}
+		}
+		fv := rv.Field(i)
+		if !fv.CanInterface() || (omitempty && isEmptyJSONValue(fv)) {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if name != "" {
+			enc, err := encodeBinarySafeRec(fv.Interface(), visited, depth+1)
+			if err != nil {
+				return err
+			}
+			out[name] = enc
+		}
+	}
+	// Pass 2: anonymous embedded structs (including unexported embedded structs, without panicking on Interface()).
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.Anonymous {
+			continue
+		}
 		tag := sf.Tag.Get("json")
 		if tag == "-" {
 			continue
@@ -438,29 +577,57 @@ func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any) {
 			}
 		}
 		fv := rv.Field(i)
-		if sf.Anonymous && name == "" {
+		if name == "" {
+			ft := sf.Type
 			fval := fv
 			if fval.Kind() == reflect.Pointer {
 				if fval.IsNil() {
 					continue
 				}
+				ptr := fval.Pointer()
+				if visited[ptr] {
+					return ErrCyclicValue
+				}
+				visited[ptr] = true
+				ft = fval.Type().Elem()
 				fval = fval.Elem()
-			}
-			if fval.Kind() == reflect.Struct {
-				encodeStructFields(fval, fval.Type(), out)
+				if ft.Kind() == reflect.Struct {
+					err := encodeStructFields(fval, ft, out, visited, depth+1)
+					delete(visited, ptr)
+					if err != nil {
+						return err
+					}
+					continue
+				}
+				delete(visited, ptr)
+				if !sf.IsExported() || !fv.CanInterface() {
+					continue
+				}
+			} else if ft.Kind() == reflect.Struct {
+				if err := encodeStructFields(fval, ft, out, visited, depth+1); err != nil {
+					return err
+				}
 				continue
 			}
 		}
-		if !sf.IsExported() || (omitempty && isEmptyJSONValue(fv)) {
+		if !sf.IsExported() || !fv.CanInterface() || (omitempty && isEmptyJSONValue(fv)) {
 			continue
 		}
 		if name == "" {
 			name = sf.Name
 		}
 		if name != "" {
-			out[name] = encodeBinarySafe(fv.Interface())
+			if _, exists := out[name]; exists {
+				continue
+			}
+			enc, err := encodeBinarySafeRec(fv.Interface(), visited, depth+1)
+			if err != nil {
+				return err
+			}
+			out[name] = enc
 		}
 	}
+	return nil
 }
 
 func splitComma(s string) []string {
@@ -492,7 +659,11 @@ func decodeBinarySafe(v any) any {
 		return out
 	case map[string]any:
 		if rawB64, ok := x[inMemoryBinarySentinelKey].(string); ok && len(x) == 1 {
-			if decoded, err := base64.StdEncoding.DecodeString(rawB64); err == nil {
+			if rawB64 == "" {
+				return []byte{}
+			}
+			decoded, err := base64.StdEncoding.Strict().DecodeString(rawB64)
+			if err == nil && base64.StdEncoding.EncodeToString(decoded) == rawB64 {
 				return decoded
 			}
 		}

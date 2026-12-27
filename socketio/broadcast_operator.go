@@ -8,6 +8,17 @@ import (
 
 // Direct translation of socket.io/packages/socket.io/lib/broadcast-operator.ts.
 
+// broadcastWithAckCancelable is an optional extension implemented by adapters (such as ClusterAdapterWithHeartbeat)
+// that support explicit cleanup of pending broadcastWithAck state when EmitWithAck completes or cancels.
+type broadcastWithAckCancelable interface {
+	broadcastWithAckCancelable(
+		packet *Packet,
+		opts BroadcastOptions,
+		clientCountCallback func(int),
+		ack func([]any),
+	) (cancel func(), err error)
+}
+
 // BroadcastOperator translates official BroadcastOperator (broadcast-operator.ts:20-476).
 type BroadcastOperator struct {
 	adapter              Adapter
@@ -152,42 +163,50 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		}
 	}
 
-	var pktID int
-	err := b.adapter.BroadcastWithAck(
-		&pkt,
-		BroadcastOptions{
-			Rooms:  b.rooms,
-			Except: b.exceptRooms,
-			Flags:  b.flags,
-		},
-		func(clientCount int) {
-			mu.Lock()
-			expectedClientCount += clientCount
-			actualServerCount++
-			if !timedOut && expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
+	var pktID = -1
+	bcastOpts := BroadcastOptions{
+		Rooms:  b.rooms,
+		Except: b.exceptRooms,
+		Flags:  b.flags,
+	}
+	onClientCount := func(clientCount int) {
+		mu.Lock()
+		expectedClientCount += clientCount
+		actualServerCount++
+		if !timedOut && expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
+			closeDone()
+		}
+		mu.Unlock()
+	}
+	onAck := func(args []any) {
+		var resp any
+		if len(args) == 1 {
+			resp = args[0]
+		} else if len(args) > 1 {
+			resp = args
+		}
+		mu.Lock()
+		if !timedOut {
+			responses = append(responses, resp)
+			if expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
 				closeDone()
 			}
-			mu.Unlock()
-		},
-		func(args []any) {
-			var resp any
-			if len(args) == 1 {
-				resp = args[0]
-			} else if len(args) > 1 {
-				resp = args
-			}
-			mu.Lock()
-			if !timedOut {
-				responses = append(responses, resp)
-				if expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
-					closeDone()
-				}
-			}
-			mu.Unlock()
-		},
-	)
+		}
+		mu.Unlock()
+	}
+
+	var cancelBcast func()
+	var err error
+	if cancelable, ok := b.adapter.(broadcastWithAckCancelable); ok {
+		cancelBcast, err = cancelable.broadcastWithAckCancelable(&pkt, bcastOpts, onClientCount, onAck)
+	} else {
+		err = b.adapter.BroadcastWithAck(&pkt, bcastOpts, onClientCount, onAck)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if cancelBcast != nil {
+		defer cancelBcast()
 	}
 	if pkt.ID != nil {
 		pktID = *pkt.ID
@@ -216,41 +235,40 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		mu.Unlock()
 	}()
 
+	formatOut := func() []any {
+		out := append([]any(nil), responses...)
+		if b.expectSingleResponse {
+			if len(out) > 0 {
+				return []any{out[0]}
+			}
+			return nil
+		}
+		return out
+	}
+
 	select {
 	case <-doneCh:
 		mu.Lock()
-		out := responses
-		if b.expectSingleResponse {
-			if len(out) > 0 {
-				out = []any{out[0]}
-			} else {
-				out = nil
-			}
-		}
+		timedOut = true
+		out := formatOut()
 		mu.Unlock()
 		return out, nil
 	case <-waitCtx.Done():
 		mu.Lock()
+		if done {
+			timedOut = true
+			out := formatOut()
+			mu.Unlock()
+			return out, nil
+		}
 		timedOut = true
-		out := responses
+		out := append([]any(nil), responses...)
 		id := pktID
 		mu.Unlock()
 
-		// Official broadcast-operator.ts:246-250: remove pending ack id from local sockets.
-		if id > 0 {
-			if ma, ok := b.adapter.(*MemoryAdapter); ok && ma.nsp != nil {
-				if nsp, ok := ma.nsp.(*Namespace); ok {
-					for _, sock := range nsp.allSockets() {
-						sock.deleteAck(id)
-					}
-				}
-			} else if sa, ok := b.adapter.(*SessionAwareAdapter); ok && sa.nsp != nil {
-				if nsp, ok := sa.nsp.(*Namespace); ok {
-					for _, sock := range nsp.allSockets() {
-						sock.deleteAck(id)
-					}
-				}
-			}
+		// Official broadcast-operator.ts:246-250: remove pending ack id from local sockets (including id 0!).
+		if id >= 0 && b.adapter != nil {
+			b.adapter.ClearAck(id)
 		}
 		if b.flags.Timeout != nil && ctx.Err() == nil {
 			return out, ErrAckTimeout
@@ -276,10 +294,8 @@ func (b *BroadcastOperator) FetchSockets() ([]*RemoteSocket, error) {
 	}
 	out := make([]*RemoteSocket, 0, len(details))
 	var nsp *Namespace
-	if ma, ok := b.adapter.(*MemoryAdapter); ok {
-		nsp, _ = ma.nsp.(*Namespace)
-	} else if sa, ok := b.adapter.(*SessionAwareAdapter); ok {
-		nsp, _ = sa.nsp.(*Namespace)
+	if b.adapter != nil {
+		nsp = b.adapter.Namespace()
 	}
 	for _, d := range details {
 		var localSock *Socket

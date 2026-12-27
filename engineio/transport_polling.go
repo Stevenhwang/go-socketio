@@ -144,6 +144,11 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if r.Body == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		p.emitError(errors.New("data request connection closed prematurely"))
+		return
+	}
 
 	p.mu.Lock()
 	p.dataReq = r
@@ -229,11 +234,18 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Official polling.ts:175: deliver payload before writing "ok" response.
-	p.onData(buf.String())
+	// Check if transport was aborted or fully closed while reading request body before delivering packets.
+	// Note: TransportReadyClosing must still accept a POST "1" close packet to finish orderly close.
+	p.mu.Lock()
+	abortedBeforeData := p.dataAborted || p.readyState == TransportReadyClosed
+	p.mu.Unlock()
+	if !abortedBeforeData {
+		// Official polling.ts:175: deliver payload before writing "ok" response.
+		p.onData(buf.String())
+	}
 
 	p.mu.Lock()
-	aborted := p.dataAborted
+	aborted := abortedBeforeData || p.dataAborted
 	p.dataReq = nil
 	p.dataAborted = false
 	p.mu.Unlock()
@@ -289,10 +301,27 @@ func (p *pollingTransport) onData(data string) {
 func (p *pollingTransport) onClose() {
 	p.mu.Lock()
 	writable := p.writable
+	var pendingClose func()
+	if p.closeTimer != nil {
+		p.closeTimer.Stop()
+		p.closeTimer = nil
+	}
+	p.closeGen++
+	if p.shouldClose != nil {
+		pendingClose = p.shouldClose
+		p.shouldClose = nil
+	}
+	if p.pollWaitCh != nil {
+		close(p.pollWaitCh)
+		p.pollWaitCh = nil
+	}
 	p.mu.Unlock()
 
 	if writable {
 		p.Send([]Packet{{Type: PacketNoop}})
+	}
+	if pendingClose != nil {
+		pendingClose()
 	}
 
 	if fn, ok := p.markClosedAndTakeCallback(); ok && fn != nil {
@@ -408,10 +437,87 @@ func (p *pollingTransport) doWrite(data string, compress bool) {
 	close(slot.done)
 }
 
+// Discard flags the polling transport as discarded; if an orderly close timer is already armed
+// (TransportReadyClosing), immediately abort the 30s wait and tear down the transport.
+func (p *pollingTransport) Discard() {
+	var pendingClose func()
+	p.mu.Lock()
+	p.discarded = true
+	if p.readyState == TransportReadyClosing {
+		if p.closeTimer != nil {
+			p.closeTimer.Stop()
+			p.closeTimer = nil
+		}
+		p.closeGen++
+		if p.dataReq != nil {
+			p.dataAborted = true
+		}
+		if p.pollSlot != nil && !p.pollSlot.written {
+			slot := p.pollSlot
+			slot.written = true
+			p.pollSlot = nil
+			p.writable = false
+			close(slot.done)
+		}
+		pendingClose = p.shouldClose
+		p.shouldClose = nil
+	}
+	p.mu.Unlock()
+	if pendingClose != nil {
+		pendingClose()
+	}
+}
+
 // Close translates official Transport.close (transport.ts:134-139).
 func (p *pollingTransport) Close(fn func()) {
 	p.mu.Lock()
-	if p.readyState == TransportReadyClosed || p.readyState == TransportReadyClosing {
+	if p.readyState == TransportReadyClosed {
+		p.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	if p.readyState == TransportReadyClosing {
+		if p.discarded {
+			// Forced close / Shutdown during an armed 30s orderly close: abort immediately.
+			if p.closeTimer != nil {
+				p.closeTimer.Stop()
+				p.closeTimer = nil
+			}
+			p.closeGen++
+			if p.dataReq != nil {
+				p.dataAborted = true
+			}
+			if p.pollSlot != nil && !p.pollSlot.written {
+				slot := p.pollSlot
+				slot.written = true
+				p.pollSlot = nil
+				p.writable = false
+				close(slot.done)
+			}
+			pendingClose := p.shouldClose
+			p.shouldClose = nil
+			p.readyState = TransportReadyClosed
+			p.writable = false
+			p.mu.Unlock()
+			if pendingClose != nil {
+				pendingClose()
+			}
+			if fn != nil {
+				fn()
+			}
+			return
+		}
+		if fn != nil {
+			prev := p.shouldClose
+			p.shouldClose = func() {
+				if prev != nil {
+					prev()
+				}
+				fn()
+			}
+		}
 		p.mu.Unlock()
 		return
 	}

@@ -84,10 +84,11 @@ type Server struct {
 	logger    *slog.Logger
 	encoder   Encoder
 
-	adapterMu  sync.RWMutex
-	adapterFac AdapterFactory
-	initErrMu  sync.RWMutex
-	initErr    error
+	adapterMu   sync.RWMutex
+	adapterFac  AdapterFactory
+	initErrMu   sync.RWMutex
+	initErr     error
+	nspCreateMu sync.Mutex
 
 	mu         sync.RWMutex
 	boundEio   *engineio.Server
@@ -229,18 +230,32 @@ func (s *Server) SetAdapter(f AdapterFactory) error {
 		return errors.New("socketio: nil adapter factory")
 	}
 
+	s.nspCreateMu.Lock()
+	defer s.nspCreateMu.Unlock()
+
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return ErrClosed
+	}
 	nsps := make([]*Namespace, 0, len(s.nsps))
 	for _, n := range s.nsps {
 		nsps = append(nsps, n)
 	}
 	s.mu.RUnlock()
 
+	// Snapshot connected sockets and their current rooms before swapping so they can be re-registered on the new adapter.
+	type socketRoomsSnap struct {
+		sock  *Socket
+		rooms map[Room]struct{}
+	}
+
 	// Prepare and initialize all candidate adapters before mutating existing ones.
 	type swap struct {
-		nsp *Namespace
-		old Adapter
-		new Adapter
+		nsp     *Namespace
+		old     Adapter
+		new     Adapter
+		sockets []socketRoomsSnap
 	}
 	swaps := make([]swap, 0, len(nsps))
 	for _, n := range nsps {
@@ -256,7 +271,19 @@ func (s *Server) SetAdapter(f AdapterFactory) error {
 				return fmt.Errorf("socketio: initialize adapter for namespace %q: %w", n.name, err)
 			}
 		}
-		swaps = append(swaps, swap{nsp: n, old: n.getAdapter(), new: next})
+		old := n.getAdapter()
+		var sockSnaps []socketRoomsSnap
+		for _, sock := range n.allSockets() {
+			rooms := make(map[Room]struct{})
+			if old != nil {
+				for _, r := range old.SocketRooms(sock.id) {
+					rooms[r] = struct{}{}
+				}
+			}
+			rooms[sock.id] = struct{}{}
+			sockSnaps = append(sockSnaps, socketRoomsSnap{sock: sock, rooms: rooms})
+		}
+		swaps = append(swaps, swap{nsp: n, old: old, new: next, sockets: sockSnaps})
 	}
 
 	s.adapterMu.Lock()
@@ -265,6 +292,11 @@ func (s *Server) SetAdapter(f AdapterFactory) error {
 
 	for _, sw := range swaps {
 		sw.nsp.setAdapter(sw.new)
+		if sw.new != nil {
+			for _, snap := range sw.sockets {
+				_ = sw.new.AddAll(snap.sock.id, snap.rooms)
+			}
+		}
 		if sw.old != nil {
 			_ = sw.old.Close()
 		}
@@ -324,6 +356,9 @@ func (s *Server) getConnectTimeout() time.Duration {
 // Bind binds this Socket.IO server to an existing Engine.IO v4 server instance
 // (matching official Server.bind, index.ts:735-741). Call once during startup before serving traffic.
 func (s *Server) Bind(eio *engineio.Server) *Server {
+	if eio == nil {
+		return s
+	}
 	s.mu.Lock()
 	s.boundEio = eio
 	s.pathVal = strings.TrimSuffix(eio.Path(), "/")
@@ -433,30 +468,42 @@ func (s *Server) Of(name string, fn ...func(*Socket)) *Namespace {
 		name = "/" + name
 	}
 
-	// Serialize creation so concurrent Of() calls for the same name never create duplicate namespaces.
-	s.mu.Lock()
+	// Serialize creation under nspCreateMu (without holding s.mu during AdapterFactory/Init)
+	// so concurrent Of()/checkNamespace()/SetAdapter() calls never create duplicate namespaces or deadlock.
+	s.nspCreateMu.Lock()
+	s.mu.RLock()
 	nsp := s.nsps[name]
+	var matchedParent *ParentNamespace
+	if nsp == nil {
+		for _, pe := range s.parentNsps {
+			if pe.regexp != nil && pe.regexp.MatchString(name) {
+				matchedParent = pe.parent
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
 	if nsp != nil {
-		s.mu.Unlock()
+		s.nspCreateMu.Unlock()
 		for _, cb := range fn {
 			nsp.OnConnection(cb)
 		}
 		return nsp
 	}
-	for _, pe := range s.parentNsps {
-		if pe.regexp != nil && pe.regexp.MatchString(name) {
-			parent := pe.parent
-			s.mu.Unlock()
-			nsp = parent.CreateChild(name)
-			for _, cb := range fn {
-				nsp.OnConnection(cb)
-			}
-			return nsp
+	if matchedParent != nil {
+		nsp = matchedParent.CreateChild(name)
+		s.nspCreateMu.Unlock()
+		for _, cb := range fn {
+			nsp.OnConnection(cb)
 		}
+		return nsp
 	}
 	nsp = newNamespace(s, name)
+	s.mu.Lock()
 	s.nsps[name] = nsp
 	s.mu.Unlock()
+	s.nspCreateMu.Unlock()
 
 	if name != "/" && s.sockets != nil {
 		s.sockets.emitNewNamespace(nsp)
@@ -523,10 +570,24 @@ func (s *Server) registerNamespace(name string, nsp *Namespace) {
 	s.mu.Unlock()
 }
 
-func (s *Server) deleteNamespace(name string) {
+func (s *Server) deleteNamespace(name string, expected *Namespace) {
 	s.mu.Lock()
-	delete(s.nsps, name)
+	if expected == nil || s.nsps[name] == expected {
+		delete(s.nsps, name)
+	}
 	s.mu.Unlock()
+}
+
+func (s *Server) cleanupPreConnectForClient(client *Client) {
+	s.mu.RLock()
+	nsps := make([]*Namespace, 0, len(s.nsps))
+	for _, n := range s.nsps {
+		nsps = append(nsps, n)
+	}
+	s.mu.RUnlock()
+	for _, n := range nsps {
+		n.cleanupPreConnectForClient(client)
+	}
 }
 
 // checkNamespace translates official Server._checkNamespace (index.ts:379-413).
@@ -534,7 +595,14 @@ func (s *Server) checkNamespace(name string, auth map[string]any) *Namespace {
 	if !strings.HasPrefix(name, "/") {
 		name = "/" + name
 	}
+	s.nspCreateMu.Lock()
+	defer s.nspCreateMu.Unlock()
+
 	s.mu.RLock()
+	if existing := s.nsps[name]; existing != nil {
+		s.mu.RUnlock()
+		return existing
+	}
 	entries := make([]*parentNspEntry, len(s.parentNsps))
 	copy(entries, s.parentNsps)
 	s.mu.RUnlock()
@@ -639,6 +707,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, nsp := range nsps {
 		for _, sock := range nsp.allSockets() {
 			sock.onClose(ReasonServerShutdown, nil)
+		}
+		nsp.mu.RLock()
+		pre := make([]*Socket, 0, len(nsp.preConnectSockets))
+		for _, sock := range nsp.preConnectSockets {
+			pre = append(pre, sock)
+		}
+		nsp.mu.RUnlock()
+		for _, sock := range pre {
+			sock.cleanup()
 		}
 		if ad := nsp.getAdapter(); ad != nil {
 			_ = ad.Close()

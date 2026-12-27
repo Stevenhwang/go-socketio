@@ -59,12 +59,13 @@ type ClusterAdapterWithHeartbeat struct {
 	ackRequests    map[string]*clusterAckRequest
 	customRequests map[string]*customClusterRequest
 
+	lifeMu sync.Mutex
+
 	hbMu           sync.Mutex
 	nodesMap       map[ServerID]time.Time
 	heartbeatTimer *time.Timer
 	cleanupTicker  *time.Ticker
 	stopCleanupCh  chan struct{}
-	cleanupStop    sync.Once
 }
 
 // NewClusterAdapterWithHeartbeat creates a cluster adapter bound to nsp and bus
@@ -122,35 +123,38 @@ func (a *ClusterAdapterWithHeartbeat) ServerID() ServerID { return a.uid }
 // Init subscribes to the ClusterBus, starts heartbeat/eviction loops, and broadcasts INITIAL_HEARTBEAT
 // (matching cluster-adapter.ts:773-777).
 func (a *ClusterAdapterWithHeartbeat) Init() error {
-	a.busMu.RLock()
-	alreadySubbed := a.unsubscribe != nil
-	a.busMu.RUnlock()
-	if alreadySubbed {
+	a.lifeMu.Lock()
+	defer a.lifeMu.Unlock()
+
+	if a.unsubscribe != nil {
 		return nil
+	}
+
+	onMsg := func(msg ClusterMessage, offset string) {
+		a.onMessage(msg, offset)
+	}
+	onResp := func(resp ClusterResponse) {
+		a.onResponse(resp)
+	}
+
+	var unsub func()
+	var err error
+	if nodeBus, ok := a.bus.(interface {
+		SubscribeNode(uid ServerID, onMessage func(msg ClusterMessage, offset string), onResponse func(resp ClusterResponse)) (func(), error)
+	}); ok {
+		unsub, err = nodeBus.SubscribeNode(a.uid, onMsg, onResp)
+	} else {
+		unsub, err = a.bus.Subscribe(onMsg, onResp)
+	}
+	if err != nil {
+		return err
 	}
 
 	if a.recoveryEnabled && a.sessionStore == nil {
 		_ = a.SessionAwareAdapter.Init()
 	}
 
-	unsub, err := a.bus.Subscribe(
-		func(msg ClusterMessage, offset string) {
-			a.onMessage(msg, offset)
-		},
-		func(resp ClusterResponse) {
-			a.onResponse(resp)
-		},
-	)
-	if err != nil {
-		return err
-	}
-
 	a.busMu.Lock()
-	if a.unsubscribe != nil {
-		a.busMu.Unlock()
-		unsub()
-		return nil
-	}
 	a.unsubscribe = unsub
 	a.closed.Store(false)
 	a.busMu.Unlock()
@@ -159,13 +163,13 @@ func (a *ClusterAdapterWithHeartbeat) Init() error {
 	if a.cleanupTicker != nil {
 		a.cleanupTicker.Stop()
 	}
-	if a.stopCleanupCh == nil {
-		a.stopCleanupCh = make(chan struct{})
-		a.cleanupStop = sync.Once{}
+	if a.stopCleanupCh != nil {
+		close(a.stopCleanupCh)
 	}
-	a.cleanupTicker = time.NewTicker(time.Second)
-	tk := a.cleanupTicker
-	stopCh := a.stopCleanupCh
+	stopCh := make(chan struct{})
+	a.stopCleanupCh = stopCh
+	tk := time.NewTicker(time.Second)
+	a.cleanupTicker = tk
 	a.hbMu.Unlock()
 
 	go a.evictionLoop(tk, stopCh)
@@ -180,17 +184,12 @@ func (a *ClusterAdapterWithHeartbeat) Init() error {
 // Close publishes ADAPTER_CLOSE, stops all timers, unsubscribes from bus, and fails pending RPCs
 // (matching cluster-adapter.ts:791-799).
 func (a *ClusterAdapterWithHeartbeat) Close() error {
+	a.lifeMu.Lock()
+	defer a.lifeMu.Unlock()
+
 	if !a.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-
-	// Publish ADAPTER_CLOSE directly before unsubscribing so peers immediately remove this node.
-	msg := ClusterMessage{
-		UID:  a.uid,
-		NSP:  a.nspName(),
-		Type: MessageTypeAdapterClose,
-	}
-	_, _ = a.bus.Publish(context.Background(), msg)
 
 	a.busMu.Lock()
 	unsub := a.unsubscribe
@@ -198,6 +197,13 @@ func (a *ClusterAdapterWithHeartbeat) Close() error {
 	a.busMu.Unlock()
 
 	if unsub != nil {
+		// Publish ADAPTER_CLOSE directly before unsubscribing so peers immediately remove this node.
+		msg := ClusterMessage{
+			UID:  a.uid,
+			NSP:  a.nspName(),
+			Type: MessageTypeAdapterClose,
+		}
+		_, _ = a.bus.Publish(context.Background(), msg)
 		unsub()
 	}
 
@@ -210,15 +216,11 @@ func (a *ClusterAdapterWithHeartbeat) Close() error {
 		a.cleanupTicker.Stop()
 		a.cleanupTicker = nil
 	}
-	stopCh := a.stopCleanupCh
-	a.stopCleanupCh = nil
-	a.hbMu.Unlock()
-
-	if stopCh != nil {
-		a.cleanupStop.Do(func() {
-			close(stopCh)
-		})
+	if a.stopCleanupCh != nil {
+		close(a.stopCleanupCh)
+		a.stopCleanupCh = nil
 	}
+	a.hbMu.Unlock()
 
 	a.cancelAllPending(ErrClusterClosed)
 
@@ -280,24 +282,45 @@ func (a *ClusterAdapterWithHeartbeat) ServerCount(ctx context.Context) (int, err
 	return count, nil
 }
 
+func (a *ClusterAdapterWithHeartbeat) hasPeers() bool {
+	a.hbMu.Lock()
+	n := len(a.nodesMap)
+	a.hbMu.Unlock()
+	return n > 0
+}
+
 // Broadcast translates official ClusterAdapter.broadcast (cluster-adapter.ts:427-474).
 func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	if packet == nil {
+		return nil
+	}
 	pktCopy := *packet
 	onlyLocal := opts.Flags.Local
 	var offset string
 
 	if !onlyLocal {
+		// When CSR is enabled, pre-generate a shared fallback offset BEFORE publishing so PubSub buses
+		// (whose Publish returns "") still deliver the exact same offset to every node in the cluster.
+		var localOffset string
+		if a.recoveryEnabled && pktCopy.Type == PacketEvent && pktCopy.ID == nil && !opts.Flags.Volatile {
+			if _, ok := toEventArgsSlice(pktCopy.Data); ok {
+				localOffset = nextOffsetFallback()
+			}
+		}
 		wireData, err := MarshalValue(BroadcastMessageData{
 			Opts:   encodeOptions(opts),
 			Packet: ptrWirePacket(toWirePacket(pktCopy)),
+			Offset: localOffset,
 		})
 		if err == nil {
 			pubOffset, pubErr := a.publishAndReturnOffset(context.Background(), ClusterMessage{
 				Type: MessageTypeBroadcast,
 				Data: wireData,
 			})
-			if pubErr == nil {
+			if pubErr == nil && pubOffset != "" {
 				offset = pubOffset
+			} else if localOffset != "" {
+				offset = localOffset
 			}
 		}
 	}
@@ -309,6 +332,9 @@ func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOp
 }
 
 func (a *ClusterAdapterWithHeartbeat) applyOffsetAndBroadcast(packet *Packet, opts BroadcastOptions, offset Offset) error {
+	if packet == nil {
+		return nil
+	}
 	isEventPacket := packet.Type == PacketEvent
 	withoutAck := packet.ID == nil
 	notVolatile := !opts.Flags.Volatile
@@ -365,26 +391,55 @@ func (a *ClusterAdapterWithHeartbeat) BroadcastWithAck(
 	clientCountCallback func(int),
 	ack func([]any),
 ) error {
-	onlyLocal := opts.Flags.Local
-	if !onlyLocal {
-		requestID := randomClusterID()
-		timeout := defaultClusterTimeout
-		if opts.Flags.Timeout != nil && *opts.Flags.Timeout > 0 {
-			timeout = *opts.Flags.Timeout
-		}
+	_, err := a.broadcastWithAckCancelable(packet, opts, clientCountCallback, ack)
+	return err
+}
 
+// broadcastWithAckCancelable implements broadcastWithAckCancelable so BroadcastOperator.EmitWithAck
+// cleans up pending ackRequests immediately upon completion/cancellation, and never prematurely drops
+// ack requests after 5s when no explicit timeout was set.
+func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
+	packet *Packet,
+	opts BroadcastOptions,
+	clientCountCallback func(int),
+	ack func([]any),
+) (func(), error) {
+	if packet == nil {
+		if clientCountCallback != nil {
+			clientCountCallback(0)
+		}
+		return nil, nil
+	}
+	onlyLocal := opts.Flags.Local
+	var cancel func()
+	if !onlyLocal && a.hasPeers() {
+		requestID := randomClusterID()
 		entry := &clusterAckRequest{
 			clientCountCallback: clientCountCallback,
 			ack:                 ack,
 		}
-		entry.timer = time.AfterFunc(timeout, func() {
-			a.reqMu.Lock()
-			delete(a.ackRequests, requestID)
-			a.reqMu.Unlock()
-		})
+		if opts.Flags.Timeout != nil && *opts.Flags.Timeout > 0 {
+			timeout := *opts.Flags.Timeout
+			entry.timer = time.AfterFunc(timeout, func() {
+				a.reqMu.Lock()
+				delete(a.ackRequests, requestID)
+				a.reqMu.Unlock()
+			})
+		}
 		a.reqMu.Lock()
 		a.ackRequests[requestID] = entry
 		a.reqMu.Unlock()
+
+		cancel = func() {
+			a.reqMu.Lock()
+			if e, ok := a.ackRequests[requestID]; ok {
+				if e.timer != nil {
+					e.timer.Stop()
+				}
+				delete(a.ackRequests, requestID)
+			}
+			a.reqMu.Unlock()
+		}
 
 		wireData, err := MarshalValue(BroadcastMessageData{
 			Opts:      encodeOptions(opts),
@@ -399,7 +454,8 @@ func (a *ClusterAdapterWithHeartbeat) BroadcastWithAck(
 		}
 	}
 
-	return a.SessionAwareAdapter.BroadcastWithAck(packet, opts, clientCountCallback, ack)
+	err := a.SessionAwareAdapter.BroadcastWithAck(packet, opts, clientCountCallback, ack)
+	return cancel, err
 }
 
 // AddSockets translates official ClusterAdapter.addSockets (cluster-adapter.ts:510-528).
@@ -607,6 +663,9 @@ func (a *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	a.hbMu.Lock()
 	missing := make(map[ServerID]struct{}, len(a.nodesMap))
 	for uid := range a.nodesMap {
@@ -712,6 +771,11 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	if message.UID == a.uid {
 		return
 	}
+	// Filter by namespace BEFORE tracking nodesMap / heartbeats / ADAPTER_CLOSE so a node's "/" adapter
+	// never pollutes another node's "/chat" adapter nodesMap (which would inflate ServerCount and hang RPCs).
+	if message.NSP != "" && message.NSP != a.nspName() {
+		return
+	}
 
 	if message.UID != "" && message.UID != EmitterUID {
 		a.hbMu.Lock()
@@ -729,10 +793,6 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		return
 	case MessageTypeAdapterClose:
 		a.removeNode(message.UID)
-		return
-	}
-
-	if message.NSP != a.nspName() {
 		return
 	}
 
@@ -760,10 +820,12 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		if data.RequestID != "" {
 			reqID := data.RequestID
 			targetUID := message.UID
-			_ = a.SessionAwareAdapter.BroadcastWithAck(
+			calledCount := false
+			err := a.SessionAwareAdapter.BroadcastWithAck(
 				&pkt,
 				opts,
 				func(clientCount int) {
+					calledCount = true
 					respData, _ := MarshalValue(BroadcastClientCountData{
 						RequestID:   reqID,
 						ClientCount: clientCount,
@@ -784,9 +846,38 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 					})
 				},
 			)
+			if err != nil && !calledCount {
+				respData, _ := MarshalValue(BroadcastClientCountData{
+					RequestID:   reqID,
+					ClientCount: 0,
+				})
+				_ = a.publishResponse(context.Background(), targetUID, ClusterResponse{
+					Type: MessageTypeBroadcastClientCount,
+					Data: respData,
+				})
+			}
 		} else {
+			effOffset := offset
+			if effOffset == "" {
+				effOffset = data.Offset
+			}
 			if a.recoveryEnabled {
-				_ = a.applyOffsetAndBroadcast(&pkt, opts, offset)
+				// Only record locally when using a per-node in-memory session store.
+				// When a shared external SessionStore is configured, the publishing node already recorded it.
+				if a.sessionStore != nil {
+					pktWithOffset := pkt
+					isEventPacket := pktWithOffset.Type == PacketEvent
+					withoutAck := pktWithOffset.ID == nil
+					notVolatile := !opts.Flags.Volatile
+					if isEventPacket && withoutAck && notVolatile && effOffset != "" {
+						if dataSlice, ok := toEventArgsSlice(pktWithOffset.Data); ok {
+							pktWithOffset.Data = append(append([]any(nil), dataSlice...), effOffset)
+						}
+					}
+					_ = a.broadcastDirect(&pktWithOffset, opts)
+				} else {
+					_ = a.applyOffsetAndBroadcast(&pkt, opts, effOffset)
+				}
 			} else {
 				_ = a.broadcastDirect(&pkt, opts)
 			}
@@ -846,7 +937,10 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 			return
 		}
 		pktArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
-		nsp, _ := a.SessionAwareAdapter.nsp.(*Namespace)
+		var nsp *Namespace
+		if a.SessionAwareAdapter != nil && a.SessionAwareAdapter.nsp != nil {
+			nsp, _ = a.SessionAwareAdapter.nsp.(*Namespace)
+		}
 		if nsp == nil {
 			return
 		}
@@ -882,6 +976,16 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 
 // onResponse translates official ClusterAdapterWithHeartbeat.onResponse (cluster-adapter.ts:947-999).
 func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
+	if response.UID == a.uid {
+		return
+	}
+	if response.RequesterUID != "" && response.RequesterUID != a.uid {
+		return
+	}
+	if response.NSP != "" && response.NSP != a.nspName() {
+		return
+	}
+
 	switch response.Type {
 	case MessageTypeBroadcastClientCount:
 		var data BroadcastClientCountData
@@ -916,6 +1020,10 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 		a.reqMu.Lock()
 		req := a.customRequests[data.RequestID]
 		if req == nil {
+			a.reqMu.Unlock()
+			return
+		}
+		if _, expected := req.missingUIDs[response.UID]; !expected {
 			a.reqMu.Unlock()
 			return
 		}
@@ -958,6 +1066,10 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 		a.reqMu.Lock()
 		req := a.customRequests[data.RequestID]
 		if req == nil {
+			a.reqMu.Unlock()
+			return
+		}
+		if _, expected := req.missingUIDs[response.UID]; !expected {
 			a.reqMu.Unlock()
 			return
 		}
@@ -1054,6 +1166,7 @@ func (a *ClusterAdapterWithHeartbeat) publishResponse(ctx context.Context, reque
 		return ErrClusterClosed
 	}
 	resp.UID = a.uid
+	resp.RequesterUID = requesterUID
 	resp.NSP = a.nspName()
 	return a.bus.PublishResponse(ctx, requesterUID, resp)
 }
