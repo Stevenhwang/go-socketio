@@ -83,7 +83,26 @@ func (t *wsTransport) readLoop() {
 	for {
 		msgType, data, err := t.conn.Read(t.closeCtx)
 		if err != nil {
-			// If transport is still open and read failed abnormally (e.g. ErrMessageTooBig / TCP reset),
+			// If the message exceeded MaxHTTPBufferSize, coder/websocket queued a StatusMessageTooBig (1009)
+			// close frame. Complete the close handshake cleanly so the peer receives CloseEvent code 1009
+			// (matching official ws server.ts:926 + websocket.ts:25 and engine.io-client/test/socket.js:237).
+			if errors.Is(err, websocket.ErrMessageTooBig) {
+				t.mu.Lock()
+				t.readErrored = true
+				stillOpen := t.readyState == TransportReadyOpen
+				t.mu.Unlock()
+				// coder/websocket already wrote the RFC 6455 StatusMessageTooBig (1009) close frame
+				// before returning ErrMessageTooBig; yield briefly so the peer receives CloseEvent code 1009
+				// before clearTransport() calls CloseNow().
+				time.Sleep(25 * time.Millisecond)
+				if stillOpen {
+					t.emitError(err)
+				} else if fn, ok := t.markClosedAndTakeCallback(); ok && fn != nil {
+					fn()
+				}
+				return
+			}
+			// If transport is still open and read failed abnormally (e.g. TCP reset),
 			// emit transport error (CloseReasonTransportError, err); otherwise emit close (CloseReasonTransportClose).
 			t.mu.Lock()
 			stillOpen := t.readyState == TransportReadyOpen

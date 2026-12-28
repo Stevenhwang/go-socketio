@@ -331,8 +331,15 @@ func (c *Client) onData(msg engineio.Message) {
 }
 
 func (c *Client) onDecoded(pkt Packet) {
+	// Dispatch incoming ACK packets outside the serial per-client event queue (matching official
+	// client.ts:130-143) so calling EmitWithAck synchronously inside an On() handler never deadlocks
+	// waiting for the client's ACK response.
+	if pkt.Type == PacketAck || pkt.Type == PacketBinaryAck {
+		go c.handleDecoded(pkt)
+		return
+	}
 	// Enqueue onto the per-client FIFO dispatch goroutine so Engine.IO's dispatchLoop never blocks
-	// and packets on this client are delivered strictly in arrival order.
+	// and event/connect packets on this client are delivered strictly in arrival order.
 	c.queue.enqueue(func() {
 		c.handleDecoded(pkt)
 	})

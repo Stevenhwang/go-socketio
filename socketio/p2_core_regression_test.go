@@ -447,3 +447,70 @@ func (a *countingFailInitAdapter) Close() error {
 	a.closed.Add(1)
 	return a.failingAdapter.Close()
 }
+
+func TestP2EmitWithAckInsideOnHandlerDoesNotDeadlock(t *testing.T) {
+	// Regression test for client.go onDecoded ACK dispatch: calling s.EmitWithAck synchronously
+	// inside a Socket.On() handler must NOT deadlock waiting for the client's ACK response.
+	srv := NewServer(Config{PingInterval: 5 * time.Second, PingTimeout: 5 * time.Second})
+	defer srv.Close()
+
+	srv.OnConnection(func(s *Socket) {
+		s.On("trigger-ask", func(args []any, ack AckFunc) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			res, err := s.EmitWithAck(ctx, "ask-client", args...)
+			if err != nil {
+				if ack != nil {
+					ack("ERR:" + err.Error())
+				}
+				return
+			}
+			if ack != nil {
+				ack(res)
+			}
+		})
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ctx := context.Background()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/socket.io/?EIO=4&transport=websocket"
+	conn, _, err := dialWSRaw(ctx, wsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+
+	// Read EIO open, send SIO CONNECT, read SIO CONNECT.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWSText(ctx, conn, "40"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readWSNonPing(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send trigger-ask with client ack id 5.
+	if err := writeWSText(ctx, conn, `425["trigger-ask","hello"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read server's ask-client packet with server ack id 0 -> "420[\"ask-client\",\"hello\"]".
+	_, askFrame, err := readWSNonPing(ctx, conn)
+	if err != nil || string(askFrame) != `420["ask-client","hello"]` {
+		t.Fatalf("expected server ask frame 420[...], got %q err=%v", string(askFrame), err)
+	}
+
+	// Reply immediately with client ACK for id 0 -> "430[\"reply-from-client\"]".
+	if err := writeWSText(ctx, conn, `430["reply-from-client"]`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server must resolve EmitWithAck without deadlocking and invoke client's ack id 5!
+	_, ackFrame, err := readWSNonPing(ctx, conn)
+	if err != nil || string(ackFrame) != `435["reply-from-client"]` {
+		t.Fatalf("expected ack frame 435[\"reply-from-client\"], got %q err=%v", string(ackFrame), err)
+	}
+}

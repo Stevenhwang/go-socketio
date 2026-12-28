@@ -192,7 +192,12 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 				rc := http.NewResponseController(w)
 				_ = rc.SetReadDeadline(time.Now())
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				p.emitError(errPayloadTooLarge)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				// Return promptly so net/http finishes sending the 413 response on the wire before
+				// closing the concurrent long-poll GET with Engine.IO packet "1".
+				go p.emitErrorAfterFlush(errPayloadTooLarge)
 				return
 			}
 			chunks++
@@ -203,7 +208,10 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 				rc := http.NewResponseController(w)
 				_ = rc.SetReadDeadline(time.Now())
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				p.emitError(errTooManyChunks)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				go p.emitErrorAfterFlush(errTooManyChunks)
 				return
 			}
 			buf.Write(readBuf[:n])
@@ -231,8 +239,11 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		p.dataReq = nil
 		p.mu.Unlock()
 		if wasTimedOut {
-			p.emitError(errors.New("http request timeout"))
 			w.WriteHeader(http.StatusRequestTimeout)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			p.emitError(errors.New("http request timeout"))
 		} else {
 			p.emitError(errors.New("data request connection closed prematurely"))
 		}
@@ -267,6 +278,16 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	p.applyCommonHeaders(h, r)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+func (p *pollingTransport) emitErrorAfterFlush(err error) {
+	time.Sleep(15 * time.Millisecond)
+	p.mu.Lock()
+	closed := p.readyState == TransportReadyClosed
+	p.mu.Unlock()
+	if !closed {
+		p.emitError(err)
+	}
 }
 
 // onData translates official Polling.onData (polling.ts:200-217).

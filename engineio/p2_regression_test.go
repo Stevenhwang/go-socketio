@@ -480,3 +480,74 @@ func TestP2WsTransportCloseQueuesCallbacksWhileClosing(t *testing.T) {
 		t.Fatalf("expected all 3 wsTransport.Close callbacks to execute, got %d", got)
 	}
 }
+
+func TestP2OversizedPayloads413And1009(t *testing.T) {
+	// 1. WebSocket oversized frame must deliver RFC 6455 StatusMessageTooBig (1009) to the client
+	//    while still reporting CloseReasonTransportError on the server.
+	srv, ts := newTestEchoServer(t, Config{MaxHTTPBufferSize: 64})
+	errCh := make(chan struct {
+		reason CloseReason
+		err    error
+	}, 1)
+	srv.OnConnection = func(sock *Socket) {
+		sock.SetOnClose(func(reason CloseReason, err error) {
+			errCh <- struct {
+				reason CloseReason
+				err    error
+			}{reason, err}
+		})
+	}
+
+	ctx := context.Background()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/engine.io/?EIO=4&transport=websocket"
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = conn.Write(ctx, websocket.MessageText, []byte("4"+strings.Repeat("a", 128)))
+	_, _, readErr := conn.Read(ctx)
+	if status := websocket.CloseStatus(readErr); status != websocket.StatusMessageTooBig {
+		t.Fatalf("expected client WS close status 1009 (StatusMessageTooBig), got %d (err=%v)", status, readErr)
+	}
+	select {
+	case got := <-errCh:
+		if got.reason != CloseReasonTransportError || got.err == nil {
+			t.Fatalf("expected server CloseReasonTransportError with non-nil err, got %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for server OnClose on oversized WS frame")
+	}
+
+	// 2. Polling oversized POST must flush HTTP 413 cleanly before closing the session.
+	srvPoll, tsPoll := newTestEchoServer(t, Config{MaxHTTPBufferSize: 64, DisableUpgrades: true})
+	_ = srvPoll
+	resp, err := http.Get(tsPoll.URL + "/engine.io/?EIO=4&transport=polling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var open OpenPayload
+	if err := json.Unmarshal(body[1:], &open); err != nil {
+		t.Fatal(err)
+	}
+
+	postResp, err := http.Post(
+		tsPoll.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID,
+		"text/plain; charset=UTF-8",
+		strings.NewReader("4"+strings.Repeat("b", 128)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(postResp.Body)
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 on oversized polling POST, got %d", postResp.StatusCode)
+	}
+}
