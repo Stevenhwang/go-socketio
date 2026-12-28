@@ -11,6 +11,12 @@ import (
 )
 
 // Direct translation of socket.io/packages/socket.io-adapter/lib/cluster-adapter.ts (protocol types & codecs).
+//
+// Wire format note:
+// ClusterMessage and ClusterResponse are encoded as JSON, with binary payloads ([]byte / Binary)
+// tagged as {"__socketio_bin_v1__":"<base64>"} so Go cluster nodes and Go ClusterEmitters interoperate
+// without extra dependencies. This wire format is self-consistent across Go nodes, but is not
+// wire-compatible with Node.js @socket.io/redis-streams-emitter's MessagePack binary envelope.
 
 const (
 	// EmitterUID mirrors official EMITTER_UID (cluster-adapter.ts:11).

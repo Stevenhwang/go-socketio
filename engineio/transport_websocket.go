@@ -16,15 +16,16 @@ const wsWriteTimeout = 10 * time.Second
 
 type wsTransport struct {
 	transportBase
-	conn         *websocket.Conn
-	writeMu      sync.Mutex
-	closeCtx     context.Context
-	closeCancel  context.CancelFunc
-	startReading chan struct{}
-	startOnce    sync.Once
-	dispatchCh   chan Packet
-	dispatchOnce sync.Once
-	readErrored  bool
+	conn            *websocket.Conn
+	writeMu         sync.Mutex
+	closeCtx        context.Context
+	closeCancel     context.CancelFunc
+	startReading    chan struct{}
+	startOnce       sync.Once
+	dispatchCh      chan Packet
+	dispatchOnce    sync.Once
+	readErrored     bool
+	pendingCloseFns []func()
 }
 
 func newWebSocketTransport(conn *websocket.Conn, query map[string]string) *wsTransport {
@@ -191,18 +192,24 @@ func (t *wsTransport) Close(fn func()) {
 		return
 	}
 	if t.readyState == TransportReadyClosing {
+		if fn != nil {
+			t.pendingCloseFns = append(t.pendingCloseFns, fn)
+		}
 		t.mu.Unlock()
 		return
 	}
 	t.readyState = TransportReadyClosing
+	if fn != nil {
+		t.pendingCloseFns = append(t.pendingCloseFns, fn)
+	}
 	discarded := t.discarded
 	t.mu.Unlock()
 
-	t.doClose(fn, discarded)
+	t.doClose(discarded)
 }
 
 // doClose translates official WebSocket.doClose (websocket.ts:107-111).
-func (t *wsTransport) doClose(fn func(), discarded bool) {
+func (t *wsTransport) doClose(discarded bool) {
 	t.mu.Lock()
 	readErrored := t.readErrored
 	t.mu.Unlock()
@@ -235,8 +242,17 @@ func (t *wsTransport) doClose(fn func(), discarded bool) {
 		t.enableRead()
 		t.closeCancel()
 	}
-	if fn != nil {
-		fn()
+	// Transition to closed and drain all pending close callbacks registered while closing.
+	t.mu.Lock()
+	t.readyState = TransportReadyClosed
+	t.writable = false
+	fns := t.pendingCloseFns
+	t.pendingCloseFns = nil
+	t.mu.Unlock()
+	for _, f := range fns {
+		if f != nil {
+			f()
+		}
 	}
 	// Because Close() already transitioned readyState to TransportReadyClosing,
 	// markClosedAndTakeCallback() completes the closed transition without firing

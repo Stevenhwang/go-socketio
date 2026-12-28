@@ -64,6 +64,10 @@ type SocketDetails struct {
 
 // Adapter is the Socket.IO namespace adapter interface matching official Adapter
 // (socket.io-adapter/lib/in-memory-adapter.ts:46-398).
+// Note: Unlike Node.js Socket.IO, Go is natively multi-core concurrent, so Node-specific IPC
+// adapters (such as NodeClusterAdapter) and non-sticky ClusterEngine are intentionally not included;
+// single-instance deployments use MemoryAdapter with zero overhead, and multi-node deployments
+// plug in ClusterAdapterWithHeartbeat with a ClusterBus.
 type Adapter interface {
 	Init() error
 	Close() error
@@ -82,6 +86,7 @@ type Adapter interface {
 	DelSockets(opts BroadcastOptions, rooms []Room) error
 	DisconnectSockets(opts BroadcastOptions, close bool) error
 	ServerSideEmit(packet []any) error
+	ServerSideEmitWithAck(ctx context.Context, timeout time.Duration, packet []any) ([]any, error)
 	PersistSession(session SessionToPersist) error
 	RestoreSession(ctx context.Context, pid PrivateSessionID, offset string) (*Session, error)
 }
@@ -93,13 +98,20 @@ type namespaceAdapterHost interface {
 	nspGetSocket(id string) *Socket
 }
 
+type roomListenerEntry struct {
+	id uint64
+	fn func(args ...any)
+}
+
 // MemoryAdapter translates official Adapter (in-memory-adapter.ts:46-398).
 type MemoryAdapter struct {
 	nsp namespaceAdapterHost
 
-	mu    sync.RWMutex
-	rooms map[Room]map[SocketID]struct{}
-	sids  map[SocketID]map[Room]struct{}
+	mu           sync.RWMutex
+	rooms        map[Room]map[SocketID]struct{}
+	sids         map[SocketID]map[Room]struct{}
+	roomEvents   map[string][]roomListenerEntry
+	nextListener uint64
 
 	// Optional room lifecycle hooks (Go-idiomatic counterparts to emit("create-room") etc.).
 	OnCreateRoom func(room Room)
@@ -173,17 +185,92 @@ func (a *MemoryAdapter) AddAll(id SocketID, rooms map[Room]struct{}) error {
 	}
 	a.mu.Unlock()
 
-	if a.OnCreateRoom != nil {
-		for _, r := range created {
-			a.OnCreateRoom(r)
+	a.mu.RLock()
+	onCreate := a.OnCreateRoom
+	onJoin := a.OnJoinRoom
+	createListeners := a.snapshotRoomListenersLocked("create-room")
+	joinListeners := a.snapshotRoomListenersLocked("join-room")
+	a.mu.RUnlock()
+
+	for _, r := range created {
+		if onCreate != nil {
+			onCreate(r)
+		}
+		for _, fn := range createListeners {
+			fn(r)
 		}
 	}
-	if a.OnJoinRoom != nil {
-		for _, r := range joined {
-			a.OnJoinRoom(r, id)
+	for _, r := range joined {
+		if onJoin != nil {
+			onJoin(r, id)
+		}
+		for _, fn := range joinListeners {
+			fn(r, id)
 		}
 	}
 	return nil
+}
+
+// AddRoomListener registers a multi-listener hook for room lifecycle events:
+// "create-room" (room), "delete-room" (room), "join-room" (room, id), "leave-room" (room, id).
+// Returns a remove function that is safe to call multiple times.
+func (a *MemoryAdapter) AddRoomListener(event string, fn func(args ...any)) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	a.mu.Lock()
+	if a.roomEvents == nil {
+		a.roomEvents = make(map[string][]roomListenerEntry)
+	}
+	a.nextListener++
+	id := a.nextListener
+	a.roomEvents[event] = append(a.roomEvents[event], roomListenerEntry{id: id, fn: fn})
+	a.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			list := a.roomEvents[event]
+			for i, item := range list {
+				if item.id == id {
+					copy(list[i:], list[i+1:])
+					list[len(list)-1] = roomListenerEntry{}
+					list = list[:len(list)-1]
+					if len(list) == 0 {
+						delete(a.roomEvents, event)
+					} else {
+						a.roomEvents[event] = list
+					}
+					break
+				}
+			}
+			a.mu.Unlock()
+		})
+	}
+}
+
+// RemoveRoomListeners removes all multi-listener hooks registered for event (or all when event == "").
+func (a *MemoryAdapter) RemoveRoomListeners(event string) {
+	a.mu.Lock()
+	if event == "" {
+		a.roomEvents = nil
+	} else {
+		delete(a.roomEvents, event)
+	}
+	a.mu.Unlock()
+}
+
+func (a *MemoryAdapter) snapshotRoomListenersLocked(event string) []func(args ...any) {
+	list := a.roomEvents[event]
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]func(args ...any), len(list))
+	for i, item := range list {
+		out[i] = item.fn
+	}
+	return out
 }
 
 // Del translates official Adapter.del (in-memory-adapter.ts:112-131).
@@ -194,13 +281,32 @@ func (a *MemoryAdapter) Del(id SocketID, room Room) error {
 		delete(sidRooms, room)
 	}
 	left, deleted = a.delLocked(room, id)
+	onLeave := a.OnLeaveRoom
+	onDelete := a.OnDeleteRoom
+	var leaveListeners, deleteListeners []func(args ...any)
+	if left {
+		leaveListeners = a.snapshotRoomListenersLocked("leave-room")
+	}
+	if deleted {
+		deleteListeners = a.snapshotRoomListenersLocked("delete-room")
+	}
 	a.mu.Unlock()
 
-	if left && a.OnLeaveRoom != nil {
-		a.OnLeaveRoom(room, id)
+	if left {
+		if onLeave != nil {
+			onLeave(room, id)
+		}
+		for _, fn := range leaveListeners {
+			fn(room, id)
+		}
 	}
-	if deleted && a.OnDeleteRoom != nil {
-		a.OnDeleteRoom(room)
+	if deleted {
+		if onDelete != nil {
+			onDelete(room)
+		}
+		for _, fn := range deleteListeners {
+			fn(room)
+		}
 	}
 	return nil
 }
@@ -241,14 +347,28 @@ func (a *MemoryAdapter) DelAll(id SocketID) error {
 		evts = append(evts, roomEvt{room: room, left: left, deleted: deleted})
 	}
 	delete(a.sids, id)
+	onLeave := a.OnLeaveRoom
+	onDelete := a.OnDeleteRoom
+	leaveListeners := a.snapshotRoomListenersLocked("leave-room")
+	deleteListeners := a.snapshotRoomListenersLocked("delete-room")
 	a.mu.Unlock()
 
 	for _, e := range evts {
-		if e.left && a.OnLeaveRoom != nil {
-			a.OnLeaveRoom(e.room, id)
+		if e.left {
+			if onLeave != nil {
+				onLeave(e.room, id)
+			}
+			for _, fn := range leaveListeners {
+				fn(e.room, id)
+			}
 		}
-		if e.deleted && a.OnDeleteRoom != nil {
-			a.OnDeleteRoom(e.room)
+		if e.deleted {
+			if onDelete != nil {
+				onDelete(e.room)
+			}
+			for _, fn := range deleteListeners {
+				fn(e.room)
+			}
 		}
 	}
 	return nil
@@ -405,6 +525,14 @@ func (a *MemoryAdapter) ServerSideEmit(packet []any) error {
 	return ErrUnsupported
 }
 
+// ServerSideEmitWithAck returns ErrUnsupported on in-memory adapters because cluster peers require a ClusterAdapter.
+func (a *MemoryAdapter) ServerSideEmitWithAck(ctx context.Context, timeout time.Duration, packet []any) ([]any, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, ErrUnsupported
+}
+
 func (a *MemoryAdapter) PersistSession(session SessionToPersist) error {
 	return nil
 }
@@ -474,11 +602,12 @@ type SessionAwareAdapter struct {
 
 	maxDisconnectionDuration time.Duration
 
-	recMu    sync.Mutex
-	sessions map[PrivateSessionID]sessionWithTimestamp
-	packets  []persistedPacket
-	stopCh   chan struct{}
-	started  bool
+	recMu      sync.Mutex
+	sessions   map[PrivateSessionID]sessionWithTimestamp
+	packets    []persistedPacket
+	lastPruned time.Time
+	stopCh     chan struct{}
+	started    bool
 }
 
 type persistedPacket struct {
@@ -495,15 +624,48 @@ type sessionWithTimestamp struct {
 
 // NewSessionAwareAdapter creates an in-memory adapter with Connection State Recovery
 // matching in-memory-adapter.ts:415-438.
+// When maxDisconnectionDuration == 0 it defaults to 2m; negative values clamp to 0 (immediate expiry).
+// Direct construction without calling Init() still prunes expired sessions and packets lazily.
 func NewSessionAwareAdapter(nsp namespaceAdapterHost, maxDisconnectionDuration time.Duration) *SessionAwareAdapter {
-	if maxDisconnectionDuration <= 0 {
+	if maxDisconnectionDuration == 0 {
 		maxDisconnectionDuration = 2 * time.Minute
+	} else if maxDisconnectionDuration < 0 {
+		maxDisconnectionDuration = 0
 	}
+	now := time.Now()
 	return &SessionAwareAdapter{
 		MemoryAdapter:            NewMemoryAdapter(nsp),
 		maxDisconnectionDuration: maxDisconnectionDuration,
 		sessions:                 make(map[PrivateSessionID]sessionWithTimestamp),
+		lastPruned:               now,
 		stopCh:                   make(chan struct{}),
+	}
+}
+
+func (a *SessionAwareAdapter) pruneExpiredLocked(now time.Time, force bool) {
+	if !force {
+		if a.maxDisconnectionDuration > 0 {
+			interval := 60 * time.Second
+			if a.maxDisconnectionDuration < interval {
+				interval = a.maxDisconnectionDuration
+			}
+			if now.Sub(a.lastPruned) < interval {
+				return
+			}
+		}
+	}
+	a.lastPruned = now
+	threshold := now.Add(-a.maxDisconnectionDuration)
+	for pid, sess := range a.sessions {
+		if a.maxDisconnectionDuration <= 0 || sess.disconnectedAt.Before(threshold) {
+			delete(a.sessions, pid)
+		}
+	}
+	for i := len(a.packets) - 1; i >= 0; i-- {
+		if a.maxDisconnectionDuration <= 0 || a.packets[i].emittedAt.Before(threshold) {
+			a.packets = append([]persistedPacket(nil), a.packets[i+1:]...)
+			break
+		}
 	}
 }
 
@@ -541,19 +703,8 @@ func (a *SessionAwareAdapter) evictionLoop(stop <-chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			threshold := time.Now().Add(-a.maxDisconnectionDuration)
 			a.recMu.Lock()
-			for pid, sess := range a.sessions {
-				if sess.disconnectedAt.Before(threshold) {
-					delete(a.sessions, pid)
-				}
-			}
-			for i := len(a.packets) - 1; i >= 0; i-- {
-				if a.packets[i].emittedAt.Before(threshold) {
-					a.packets = append([]persistedPacket(nil), a.packets[i+1:]...)
-					break
-				}
-			}
+			a.pruneExpiredLocked(time.Now(), true)
 			a.recMu.Unlock()
 		case <-stop:
 			return
@@ -565,7 +716,9 @@ func (a *SessionAwareAdapter) evictionLoop(stop <-chan struct{}) {
 func (a *SessionAwareAdapter) PersistSession(session SessionToPersist) error {
 	rooms := make([]string, len(session.Rooms))
 	copy(rooms, session.Rooms)
+	now := time.Now()
 	a.recMu.Lock()
+	a.pruneExpiredLocked(now, false)
 	a.sessions[session.PID] = sessionWithTimestamp{
 		Session: Session{
 			SID:   session.SID,
@@ -573,7 +726,7 @@ func (a *SessionAwareAdapter) PersistSession(session SessionToPersist) error {
 			Rooms: rooms,
 			Data:  session.Data,
 		},
-		disconnectedAt: time.Now(),
+		disconnectedAt: now,
 	}
 	a.recMu.Unlock()
 	return nil
@@ -581,14 +734,16 @@ func (a *SessionAwareAdapter) PersistSession(session SessionToPersist) error {
 
 // RestoreSession translates official SessionAwareAdapter.restoreSession (in-memory-adapter.ts:445-477).
 func (a *SessionAwareAdapter) RestoreSession(ctx context.Context, pid PrivateSessionID, offset string) (*Session, error) {
+	now := time.Now()
 	a.recMu.Lock()
 	defer a.recMu.Unlock()
+	a.pruneExpiredLocked(now, false)
 
 	sess, ok := a.sessions[pid]
 	if !ok {
 		return nil, nil
 	}
-	if sess.disconnectedAt.Add(a.maxDisconnectionDuration).Before(time.Now()) {
+	if a.maxDisconnectionDuration <= 0 || sess.disconnectedAt.Add(a.maxDisconnectionDuration).Before(now) {
 		delete(a.sessions, pid)
 		return nil, nil
 	}
@@ -656,10 +811,12 @@ func (a *SessionAwareAdapter) RecordPacketWithOffset(id string, data []any, opts
 	}
 	cp := make([]any, len(data))
 	copy(cp, data)
+	now := time.Now()
 	a.recMu.Lock()
+	a.pruneExpiredLocked(now, false)
 	a.packets = append(a.packets, persistedPacket{
 		id:        id,
-		emittedAt: time.Now(),
+		emittedAt: now,
 		data:      cp,
 		opts:      storedOpts,
 	})

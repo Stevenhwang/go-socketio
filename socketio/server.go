@@ -31,7 +31,7 @@ type AdapterFactory func(nsp *Namespace) Adapter
 // RecoveryConfig translates official opts.connectionStateRecovery (index.ts:112-125).
 type RecoveryConfig struct {
 	Enabled                  bool
-	MaxDisconnectionDuration time.Duration // default: 2m
+	MaxDisconnectionDuration time.Duration // 0 defaults to 2m; negative (e.g. -1) clamps to 0 (immediate expiry)
 	SkipMiddlewares          *bool         // default: true when nil
 }
 
@@ -148,8 +148,12 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 	if cfg.ConnectionStateRecovery.SkipMiddlewares != nil {
 		skipMW = *cfg.ConnectionStateRecovery.SkipMiddlewares
 	}
-	if cfg.ConnectionStateRecovery.Enabled && cfg.ConnectionStateRecovery.MaxDisconnectionDuration <= 0 {
-		cfg.ConnectionStateRecovery.MaxDisconnectionDuration = defaultRecoveryMaxDuration
+	if cfg.ConnectionStateRecovery.Enabled {
+		if cfg.ConnectionStateRecovery.MaxDisconnectionDuration == 0 {
+			cfg.ConnectionStateRecovery.MaxDisconnectionDuration = defaultRecoveryMaxDuration
+		} else if cfg.ConnectionStateRecovery.MaxDisconnectionDuration < 0 {
+			cfg.ConnectionStateRecovery.MaxDisconnectionDuration = 0
+		}
 	}
 
 	adapterFac := cfg.Adapter

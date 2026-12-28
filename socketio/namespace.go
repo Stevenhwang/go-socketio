@@ -365,18 +365,11 @@ func (n *Namespace) ServerSideEmitWithAck(ctx context.Context, event string, tim
 	pkt := make([]any, 0, 1+len(args))
 	pkt = append(pkt, event)
 	pkt = append(pkt, args...)
-	if ca, ok := n.getAdapter().(*ClusterAdapterWithHeartbeat); ok {
-		if timeout <= 0 {
-			timeout = defaultClusterTimeout
-		}
-		return ca.ServerSideEmitWithAck(ctx, timeout, pkt)
+	ad := n.getAdapter()
+	if ad == nil {
+		return nil, ErrUnsupported
 	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	return nil, n.getAdapter().ServerSideEmit(pkt)
+	return ad.ServerSideEmitWithAck(ctx, timeout, pkt)
 }
 
 func (n *Namespace) onServerSideEmit(args []any) {

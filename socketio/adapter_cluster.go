@@ -87,8 +87,11 @@ func NewClusterAdapterWithHeartbeat(
 	var recMaxDur = defaultRecoveryMaxDuration
 	if nsp != nil && nsp.server != nil && nsp.server.cfg.ConnectionStateRecovery.Enabled {
 		recEnabled = true
-		if nsp.server.cfg.ConnectionStateRecovery.MaxDisconnectionDuration > 0 {
-			recMaxDur = nsp.server.cfg.ConnectionStateRecovery.MaxDisconnectionDuration
+		d := nsp.server.cfg.ConnectionStateRecovery.MaxDisconnectionDuration
+		if d > 0 {
+			recMaxDur = d
+		} else if d < 0 {
+			recMaxDur = 0
 		}
 	}
 
@@ -133,6 +136,10 @@ func (a *ClusterAdapterWithHeartbeat) ServerID() ServerID { return a.uid }
 func (a *ClusterAdapterWithHeartbeat) Init() error {
 	a.lifeMu.Lock()
 	defer a.lifeMu.Unlock()
+
+	if a.bus == nil {
+		return errors.New("socketio: nil cluster bus")
+	}
 
 	if a.unsubscribe != nil {
 		return nil
@@ -206,12 +213,14 @@ func (a *ClusterAdapterWithHeartbeat) Close() error {
 
 	if unsub != nil {
 		// Publish ADAPTER_CLOSE directly before unsubscribing so peers immediately remove this node.
-		msg := ClusterMessage{
-			UID:  a.uid,
-			NSP:  a.nspName(),
-			Type: MessageTypeAdapterClose,
+		if a.bus != nil {
+			msg := ClusterMessage{
+				UID:  a.uid,
+				NSP:  a.nspName(),
+				Type: MessageTypeAdapterClose,
+			}
+			_, _ = a.bus.Publish(context.Background(), msg)
 		}
-		_, _ = a.bus.Publish(context.Background(), msg)
 		unsub()
 	}
 
@@ -297,6 +306,12 @@ func (a *ClusterAdapterWithHeartbeat) hasPeers() bool {
 	return n > 0
 }
 
+func (a *ClusterAdapterWithHeartbeat) debugLog(msg string, args ...any) {
+	if nsp := a.Namespace(); nsp != nil && nsp.server != nil && nsp.server.logger != nil {
+		nsp.server.logger.Debug(msg, args...)
+	}
+}
+
 // Broadcast translates official ClusterAdapter.broadcast (cluster-adapter.ts:427-474).
 func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOptions) error {
 	if packet == nil {
@@ -340,7 +355,8 @@ func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOp
 		}
 	}
 
-	if a.recoveryEnabled {
+	// Official cluster-adapter.ts:427-446: when flags.Local is set, skip addOffsetIfNecessary.
+	if a.recoveryEnabled && !onlyLocal {
 		return a.applyOffsetAndBroadcast(&pktCopy, opts, offset)
 	}
 	return a.broadcastDirect(&pktCopy, opts)
@@ -740,6 +756,9 @@ func (a *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if a.closed.Load() {
+		return nil, ErrClusterClosed
+	}
 	a.hbMu.Lock()
 	missing := make(map[ServerID]struct{}, len(a.nodesMap))
 	for uid := range a.nodesMap {
@@ -887,6 +906,9 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeBroadcast:
 		var data BroadcastMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil || data.Packet == nil {
+			if err != nil {
+				a.debugLog("socketio cluster unmarshal broadcast failed", "uid", a.uid, "err", err)
+			}
 			return
 		}
 		opts := decodeOptions(data.Opts)
@@ -960,6 +982,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeSocketsJoin:
 		var data RoomMutationMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal SocketsJoin failed", "uid", a.uid, "err", err)
 			return
 		}
 		_ = a.SessionAwareAdapter.AddSockets(decodeOptions(data.Opts), data.Rooms)
@@ -967,6 +990,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeSocketsLeave:
 		var data RoomMutationMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal SocketsLeave failed", "uid", a.uid, "err", err)
 			return
 		}
 		_ = a.SessionAwareAdapter.DelSockets(decodeOptions(data.Opts), data.Rooms)
@@ -974,6 +998,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeDisconnectSockets:
 		var data RoomMutationMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal DisconnectSockets failed", "uid", a.uid, "err", err)
 			return
 		}
 		_ = a.SessionAwareAdapter.DisconnectSockets(decodeOptions(data.Opts), data.Close)
@@ -981,6 +1006,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeFetchSockets:
 		var data FetchSocketsMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal FetchSockets failed", "uid", a.uid, "err", err)
 			return
 		}
 		localSockets, err := a.SessionAwareAdapter.FetchSockets(decodeOptions(data.Opts))
@@ -1008,6 +1034,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 	case MessageTypeServerSideEmit:
 		var data ServerSideEmitMessageData
 		if err := UnmarshalValue(message.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal ServerSideEmit failed", "uid", a.uid, "err", err)
 			return
 		}
 		pktArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
@@ -1064,6 +1091,7 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 	case MessageTypeBroadcastClientCount:
 		var data BroadcastClientCountData
 		if err := UnmarshalValue(response.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal BroadcastClientCount failed", "uid", a.uid, "err", err)
 			return
 		}
 		a.reqMu.Lock()
@@ -1076,6 +1104,7 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 	case MessageTypeBroadcastAck:
 		var data BroadcastAckData
 		if err := UnmarshalValue(response.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal BroadcastAck failed", "uid", a.uid, "err", err)
 			return
 		}
 		ackArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
@@ -1089,6 +1118,7 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 	case MessageTypeFetchSocketsResponse:
 		var data FetchSocketsResponseData
 		if err := UnmarshalValue(response.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal FetchSocketsResponse failed", "uid", a.uid, "err", err)
 			return
 		}
 		a.reqMu.Lock()
@@ -1134,6 +1164,7 @@ func (a *ClusterAdapterWithHeartbeat) onResponse(response ClusterResponse) {
 	case MessageTypeServerSideEmitResponse:
 		var data ServerSideEmitResponseData
 		if err := UnmarshalValue(response.Data, &data); err != nil {
+			a.debugLog("socketio cluster unmarshal ServerSideEmitResponse failed", "uid", a.uid, "err", err)
 			return
 		}
 		decodedPkt := decodeBinarySafe(data.Packet)
@@ -1242,7 +1273,11 @@ func (a *ClusterAdapterWithHeartbeat) publishResponse(ctx context.Context, reque
 	resp.UID = a.uid
 	resp.RequesterUID = requesterUID
 	resp.NSP = a.nspName()
-	return a.bus.PublishResponse(ctx, requesterUID, resp)
+	if err := a.bus.PublishResponse(ctx, requesterUID, resp); err != nil {
+		a.debugLog("socketio cluster publishResponse failed", "uid", a.uid, "requesterUID", requesterUID, "type", resp.Type, "err", err)
+		return err
+	}
+	return nil
 }
 
 func ptrWirePacket(wp WirePacket) *WirePacket {

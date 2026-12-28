@@ -641,6 +641,7 @@ func (s *Socket) onPingTimeout(gen uint64) {
 }
 
 // setTransport translates official Socket.setTransport (socket.ts:272-293).
+// setTransport translates official Socket.setTransport (socket.ts:272-293).
 func (s *Socket) setTransport(trans Transport) {
 	gen := s.attachTransport(trans)
 	s.mu.Lock()
@@ -790,6 +791,7 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 	s.upgrading = true
 	var upgMu sync.Mutex
 	done := false
+	var active atomic.Bool
 	var upgradeTimeoutTimer *time.Timer
 	var checkTicker *time.Ticker
 	var checkStop chan struct{}
@@ -812,6 +814,32 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 		upgMu.Unlock()
 	}
 
+	claimAbort := func() bool {
+		if !active.Load() {
+			return false
+		}
+		upgMu.Lock()
+		if done {
+			upgMu.Unlock()
+			return false
+		}
+		done = true
+		if upgradeTimeoutTimer != nil {
+			upgradeTimeoutTimer.Stop()
+			upgradeTimeoutTimer = nil
+		}
+		if checkTicker != nil {
+			checkTicker.Stop()
+			checkTicker = nil
+		}
+		if checkStop != nil {
+			close(checkStop)
+			checkStop = nil
+		}
+		upgMu.Unlock()
+		return true
+	}
+
 	cleanup := func() {
 		stopTimers()
 
@@ -826,6 +854,12 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 	}
 
 	s.upgradeCancel = func() {
+		upgMu.Lock()
+		alreadyDone := done
+		upgMu.Unlock()
+		if alreadyDone {
+			return
+		}
 		cleanup()
 		newTrans.Close(nil)
 	}
@@ -842,7 +876,6 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 	upgradeTimeout := s.server.upgradeTimeout()
 
 	// Register callbacks before releasing s.mu / arming timer so newTrans is fully wired.
-	var active atomic.Bool
 	type callbackSetter interface {
 		setCallbacks(onPacket func(Packet), onDrain func(), onReady func(), onClose func(), onError func(error), onHeaders func(http.Header, *http.Request))
 	}
@@ -973,25 +1006,23 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 							s.onClose(CloseReasonForcedClose, nil)
 						})
 					}
-				} else {
+				} else if claimAbort() {
 					cleanup()
 					newTrans.Close(nil)
 				}
 			},
 			nil, nil,
 			func() {
-				if !active.Load() {
-					return
+				if claimAbort() {
+					cleanup()
 				}
-				cleanup()
 			},
 			func(err error) {
-				if !active.Load() {
-					return
-				}
 				_ = err
-				cleanup()
-				newTrans.Close(nil)
+				if claimAbort() {
+					cleanup()
+					newTrans.Close(nil)
+				}
 			},
 			nil,
 		)
@@ -1001,10 +1032,12 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 	upgMu.Lock()
 	if !done {
 		upgradeTimeoutTimer = time.AfterFunc(upgradeTimeout, func() {
-			active.Store(false)
-			cleanup()
-			if newTrans.ReadyState() == TransportReadyOpen {
-				newTrans.Close(nil)
+			if claimAbort() {
+				active.Store(false)
+				cleanup()
+				if newTrans.ReadyState() == TransportReadyOpen {
+					newTrans.Close(nil)
+				}
 			}
 		})
 	}

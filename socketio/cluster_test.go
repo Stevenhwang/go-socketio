@@ -207,10 +207,10 @@ func TestClusterEmitWithAckAndFetchSocketsAndServerSideEmit(t *testing.T) {
 	if err := srvB.To("new-room").SocketsLeave("grp"); err != nil {
 		t.Fatal(err)
 	}
-	remotesAfter, err := srvB.To("new-room").FetchSockets()
-	if err != nil || len(remotesAfter) != 2 {
-		t.Fatalf("expected 2 sockets in new-room across cluster, got len=%d err=%v", len(remotesAfter), err)
-	}
+	waitForCondition(t, time.Second, func() bool {
+		remotesAfter, err := srvB.To("new-room").FetchSockets()
+		return err == nil && len(remotesAfter) == 2
+	}, "expected 2 sockets in new-room across cluster")
 
 	// 3. ServerSideEmitWithAck from A -> B.
 	sseResps, err := srvA.ServerSideEmitWithAck(context.Background(), "cluster-ping", time.Second, 42)

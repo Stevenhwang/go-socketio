@@ -443,3 +443,40 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 	defer sw.mu.Unlock()
 	return sw.w.Write(p)
 }
+
+func TestP2WsTransportCloseQueuesCallbacksWhileClosing(t *testing.T) {
+	// Verify that calling Close(fn2) while wsTransport is already TransportReadyClosing
+	// still invokes fn2 once close completes, instead of silently dropping it.
+	accepted := make(chan *wsTransport, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		wt := newWebSocketTransport(conn, objectFromEntries(r.URL.Query()))
+		wt.enableRead()
+		accepted <- wt
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	ctx := context.Background()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+
+	wt := <-accepted
+	var n atomic.Int32
+	wt.Close(func() { n.Add(1) })
+	// Immediately call Close with a second callback; both callbacks must execute.
+	wt.Close(func() { n.Add(1) })
+	// Calling Close after already closed must also invoke the callback.
+	wt.Close(func() { n.Add(1) })
+
+	if got := n.Load(); got != 3 {
+		t.Fatalf("expected all 3 wsTransport.Close callbacks to execute, got %d", got)
+	}
+}

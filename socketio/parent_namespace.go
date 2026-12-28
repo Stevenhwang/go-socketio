@@ -502,7 +502,13 @@ func (a *parentBroadcastAdapter) FetchSockets(BroadcastOptions) ([]SocketDetails
 func (a *parentBroadcastAdapter) AddSockets(BroadcastOptions, []Room) error      { return nil }
 func (a *parentBroadcastAdapter) DelSockets(BroadcastOptions, []Room) error      { return nil }
 func (a *parentBroadcastAdapter) DisconnectSockets(BroadcastOptions, bool) error { return nil }
-func (a *parentBroadcastAdapter) ServerSideEmit([]any) error                     { return ErrUnsupported }
+func (a *parentBroadcastAdapter) ServerSideEmit([]any) error { return ErrUnsupported }
+func (a *parentBroadcastAdapter) ServerSideEmitWithAck(ctx context.Context, _ time.Duration, _ []any) ([]any, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, ErrUnsupported
+}
 func (a *parentBroadcastAdapter) PersistSession(SessionToPersist) error          { return nil }
 func (a *parentBroadcastAdapter) RestoreSession(context.Context, PrivateSessionID, string) (*Session, error) {
 	return nil, nil
