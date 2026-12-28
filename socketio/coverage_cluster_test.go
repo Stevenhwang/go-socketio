@@ -354,8 +354,8 @@ func TestCovClusterAdapterTimeoutsErrorsAndLifecycle(t *testing.T) {
 	if _, err := ad.FetchSockets(BroadcastOptions{Context: cctx}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	if resps, err := ad.ServerSideEmitWithAck(nil, time.Second, []any{"ev"}); err != nil || len(resps) != 0 {
+	var nilCtx context.Context
+	if resps, err := ad.ServerSideEmitWithAck(nilCtx, time.Second, []any{"ev"}); err != nil || len(resps) != 0 {
 		t.Fatalf("expected empty resps with 0 peers, got %#v err=%v", resps, err)
 	}
 	if _, err := ad.ServerSideEmitWithAck(cctx, time.Second, []any{"ev"}); !errors.Is(err, context.Canceled) {

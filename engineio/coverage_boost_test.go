@@ -299,8 +299,8 @@ func TestBoostEngineIOPollingWebSocketAndServerBranches(t *testing.T) {
 	reqCors.Header.Set("Origin", "http://client.test")
 	reqCors.Header.Set("Access-Control-Request-Method", "GET")
 	reqCors.Header.Set("Access-Control-Request-Headers", "Content-Type")
-	if isPre := applyCORS(recCors, reqCors, corsCfg); !isPre {
-		t.Fatalf("expected preflight true, headers=%v", recCors.Header())
+	if isPre, rejected := applyCORSChecked(recCors, reqCors, corsCfg); !isPre || rejected {
+		t.Fatalf("expected preflight true and not rejected, got isPre=%v rejected=%v headers=%v", isPre, rejected, recCors.Header())
 	}
 
 	// Parser EncodePacket / DecodePacket error branches.

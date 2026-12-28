@@ -65,8 +65,8 @@ func TestCORSPreflightAllowedAndDisallowed(t *testing.T) {
 	r3 := httptest.NewRequest(http.MethodGet, "/engine.io/", nil)
 	r3.Header.Set("Origin", "https://any.example.com")
 	w3 := httptest.NewRecorder()
-	if applyCORS(w3, r3, wildcardCfg) {
-		t.Fatal("expected normal GET not to be preflight")
+	if preflight, rejected := applyCORSChecked(w3, r3, wildcardCfg); preflight || rejected {
+		t.Fatalf("expected normal GET not to be preflight/rejected, got preflight=%v rejected=%v", preflight, rejected)
 	}
 	if got := w3.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("expected '*': got %q", got)

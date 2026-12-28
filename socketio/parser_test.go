@@ -144,6 +144,20 @@ func TestParserValidationAndLimits(t *testing.T) {
 	}
 
 	// Yeast uniqueness and round-trip.
+	yeastDecodeMap := func() [256]int {
+		var m [256]int
+		for i := range len(yeastAlphabet) {
+			m[yeastAlphabet[i]] = i
+		}
+		return m
+	}()
+	yeastDecode := func(str string) uint64 {
+		var decoded uint64
+		for i := 0; i < len(str); i++ {
+			decoded = decoded*64 + uint64(yeastDecodeMap[str[i]])
+		}
+		return decoded
+	}
 	seen := make(map[string]bool)
 	for range 50 {
 		id := yeastID()

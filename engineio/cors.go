@@ -26,16 +26,9 @@ type CORSConfig struct {
 	EnforceOrigin bool
 }
 
-// applyCORS writes CORS response headers for w and r according to cfg (matching Express cors v2.8.5).
-// It returns true when r is a CORS OPTIONS preflight request that has been handled
-// and should terminate with http.StatusNoContent (204).
-func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPreflight bool) {
-	preflight, _ := applyCORSChecked(w, r, cfg)
-	return preflight
-}
-
-// applyCORSChecked writes CORS response headers and also reports whether EnforceOrigin
-// rejected a disallowed Origin header.
+// applyCORSChecked writes CORS response headers for w and r according to cfg (matching Express cors v2.8.5),
+// reports whether r is a CORS OPTIONS preflight request, and reports whether EnforceOrigin rejected
+// a disallowed Origin header.
 func applyCORSChecked(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPreflight bool, originRejected bool) {
 	if cfg == nil {
 		return false, false

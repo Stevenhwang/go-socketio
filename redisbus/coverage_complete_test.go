@@ -91,7 +91,7 @@ func TestCovRedisBusAndSessionStoreBranches(t *testing.T) {
 	if isResponseMessageType(socketio.MessageTypeBroadcast) {
 		t.Fatal("MessageTypeBroadcast should not be response type")
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		select {
 		case <-respCh:
 		case <-time.After(time.Second):
@@ -100,8 +100,8 @@ func TestCovRedisBusAndSessionStoreBranches(t *testing.T) {
 	}
 
 	// withTimeout with nil ctx and pre-deadline ctx.
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	c1, cancel1 := bus.withTimeout(nil)
+	var nilCtx context.Context
+	c1, cancel1 := bus.withTimeout(nilCtx)
 	cancel1()
 	if c1 == nil {
 		t.Fatal("expected non-nil ctx")

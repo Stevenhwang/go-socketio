@@ -117,8 +117,8 @@ func TestCovServerNamespaceAndParentNamespaceAPIs(t *testing.T) {
 	if err := nsp.ServerSideEmit("connect"); !errors.Is(err, ErrReservedEvent) {
 		t.Fatalf("expected ErrReservedEvent, got %v", err)
 	}
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	if _, err := nsp.ServerSideEmitWithAck(nil, "ev", time.Second); !errors.Is(err, ErrUnsupported) {
+	var nilCtx context.Context
+	if _, err := nsp.ServerSideEmitWithAck(nilCtx, "ev", time.Second); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported, got %v", err)
 	}
 	if p := buildConnectErrorPayload(nil); len(p) != 0 {
@@ -165,8 +165,8 @@ func TestCovServerNamespaceAndParentNamespaceAPIs(t *testing.T) {
 	if _, err := p.To("r1").FetchSocketsContext(context.Background()); !errors.Is(err, ErrParentFetchUnsupported) {
 		t.Fatalf("expected ErrParentFetchUnsupported on op, got %v", err)
 	}
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	if _, err := p.To().EmitWithAck(nil, "ev"); err != nil {
+	var nilCtxParent context.Context
+	if _, err := p.To().EmitWithAck(nilCtxParent, "ev"); err != nil {
 		t.Fatal(err)
 	}
 	cctx, cancel := context.WithCancel(context.Background())
@@ -689,8 +689,8 @@ func TestCovListenAndServeLifecycle(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on unmatched path, got %d", resp.StatusCode)
 	}
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	if err := srv.Shutdown(nil); err != nil {
+	var nilCtxShutdown context.Context
+	if err := srv.Shutdown(nilCtxShutdown); err != nil {
 		t.Fatalf("Shutdown(nil) failed: %v", err)
 	}
 }

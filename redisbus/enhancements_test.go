@@ -44,8 +44,8 @@ func TestRedisBusAndSessionStorePingAndStats(t *testing.T) {
 	if err := bus.Ping(ctx); err != nil {
 		t.Fatalf("unexpected PubSubBus.Ping error: %v", err)
 	}
-	//lint:ignore SA1012 testing nil ctx fallback
-	if err := bus.Ping(nil); err != nil {
+	var nilCtx context.Context
+	if err := bus.Ping(nilCtx); err != nil {
 		t.Fatalf("unexpected PubSubBus.Ping(nil) error: %v", err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
@@ -122,8 +122,8 @@ func TestRedisBusAndSessionStorePingAndStats(t *testing.T) {
 	if err := store.Ping(ctx); err != nil {
 		t.Fatalf("unexpected RedisSessionStore.Ping error: %v", err)
 	}
-	//lint:ignore SA1012 testing nil ctx fallback
-	if err := store.Ping(nil); err != nil {
+	var nilStoreCtx context.Context
+	if err := store.Ping(nilStoreCtx); err != nil {
 		t.Fatalf("unexpected RedisSessionStore.Ping(nil) error: %v", err)
 	}
 	if err := store.Ping(cctx); !errors.Is(err, context.Canceled) {

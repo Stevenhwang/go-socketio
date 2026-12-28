@@ -16,14 +16,6 @@ var (
 	yeastPrev string
 )
 
-var yeastDecodeMap = func() [256]int {
-	var m [256]int
-	for i := range len(yeastAlphabet) {
-		m[yeastAlphabet[i]] = i
-	}
-	return m
-}()
-
 // yeastEncode translates yeast.ts:21-30.
 func yeastEncode(num uint64) string {
 	var buf [16]byte
@@ -37,15 +29,6 @@ func yeastEncode(num uint64) string {
 		}
 	}
 	return string(buf[i:])
-}
-
-// yeastDecode translates yeast.ts:39-47.
-func yeastDecode(str string) uint64 {
-	var decoded uint64
-	for i := 0; i < len(str); i++ {
-		decoded = decoded*64 + uint64(yeastDecodeMap[str[i]])
-	}
-	return decoded
 }
 
 // yeastID translates yeast.ts:55-60.

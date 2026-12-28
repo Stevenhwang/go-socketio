@@ -231,8 +231,8 @@ func TestBoostClusterProtocolParserBinaryAndCoreEdgeBranches(t *testing.T) {
 	if _, err := nilSock.EmitWithAckArgs(context.Background(), "ev"); err == nil {
 		t.Fatal("expected disconnected error on nilSock EmitWithAckArgs")
 	}
-	//lint:ignore SA1012 intentionally testing nil context fallback
-	if _, err := nilSock.EmitWithAckArgs(nil, "ev"); err == nil {
+	var nilCtx context.Context
+	if _, err := nilSock.EmitWithAckArgs(nilCtx, "ev"); err == nil {
 		t.Fatal("expected error on nilSock EmitWithAckArgs with nil ctx")
 	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -424,9 +424,10 @@ func TestBoostParentBroadcastWithAckAndClusterAdapterMoreBranches(t *testing.T) 
 	adC.reqMu.Lock()
 	var fetchReqID, sseReqID string
 	for id, r := range adC.customRequests {
-		if r.typ == MessageTypeFetchSockets {
+		switch r.typ {
+		case MessageTypeFetchSockets:
 			fetchReqID = id
-		} else if r.typ == MessageTypeServerSideEmit {
+		case MessageTypeServerSideEmit:
 			sseReqID = id
 		}
 	}
