@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,7 +68,7 @@ func TestP0EventFIFOOrderAndOnConnectionEmitWithAckNoDeadlock(t *testing.T) {
 
 	// Send 20 sequential events followed immediately by DISCONNECT ("41").
 	// All 20 events MUST arrive in strict 0..19 order BEFORE OnDisconnect runs!
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		c.sendText(`42["seq",` + strconv.Itoa(i) + `]`)
 	}
 	c.sendText("41")
@@ -77,7 +78,7 @@ func TestP0EventFIFOOrderAndOnConnectionEmitWithAckNoDeadlock(t *testing.T) {
 		if len(got) != 20 {
 			t.Fatalf("expected 20 events before disconnect, got %d (%v)", len(got), got)
 		}
-		for i := 0; i < 20; i++ {
+		for i := range 20 {
 			if got[i] != i {
 				t.Fatalf("FIFO event order violated at %d: got %v", i, got)
 			}
@@ -170,7 +171,7 @@ func TestP0SocketReservedEventsAndEmitWithAckLeakAndRace(t *testing.T) {
 		t.Fatalf("expected 1 socket, got %d", len(socks))
 	}
 	s := socks[0]
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		go func() {
 			_, req := c.readNonPing()
 			c.sendText(`43` + extractAckID(string(req)) + `["ok"]`)
@@ -226,7 +227,7 @@ func TestP0BroadcastOperatorEmitWithAckIDZeroAndClusterCleanup(t *testing.T) {
 	_ = c1
 	s1 := <-connected
 
-	_, err := srv.Timeout(40 * time.Millisecond).EmitWithAck(context.Background(), "never-reply")
+	_, err := srv.Timeout(40*time.Millisecond).EmitWithAck(context.Background(), "never-reply")
 	if !errors.Is(err, ErrAckTimeout) {
 		t.Fatalf("expected ErrAckTimeout, got %v", err)
 	}
@@ -249,7 +250,7 @@ func TestP0BroadcastOperatorEmitWithAckIDZeroAndClusterCleanup(t *testing.T) {
 	_ = cA
 	sa := <-connectedA
 
-	_, err = srvA.Timeout(40 * time.Millisecond).To("r1").EmitWithAck(context.Background(), "cluster-timeout-no-reply")
+	_, err = srvA.Timeout(40*time.Millisecond).To("r1").EmitWithAck(context.Background(), "cluster-timeout-no-reply")
 	if !errors.Is(err, ErrAckTimeout) {
 		t.Fatalf("expected ErrAckTimeout on cluster, got %v", err)
 	}
@@ -293,22 +294,18 @@ func TestP0DynamicNamespaceConcurrentCreateAndParentSendAndSetAdapter(t *testing
 
 	// 10 concurrent clients connecting to the same dynamic namespace + concurrent Of("/room-7").
 	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 10 {
+		wg.Go(func() {
 			c, resp := dialSocketIO(t, ts.URL, "/room-7", `{}`)
 			if !strings.HasPrefix(resp, `40/room-7,{"sid":"`) {
 				t.Errorf("unexpected connect resp: %q", resp)
 			}
 			_ = c
-		}()
+		})
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = srv.Of("/room-7")
-	}()
+	})
 	wg.Wait()
 
 	if got := newNspCount.Load(); got != 1 {
@@ -360,13 +357,7 @@ func TestP0DynamicNamespaceConcurrentCreateAndParentSendAndSetAdapter(t *testing
 
 	// Existing socket must still be in "vip-room" and able to Join/Emit via the new active adapter!
 	rooms := sa.Rooms()
-	foundVip := false
-	for _, r := range rooms {
-		if r == "vip-room" {
-			foundVip = true
-			break
-		}
-	}
+	foundVip := slices.Contains(rooms, "vip-room")
 	if !foundVip {
 		t.Fatalf("expected 'vip-room' preserved across SetAdapter, got rooms=%v", rooms)
 	}
@@ -385,9 +376,9 @@ func TestP0DynamicNamespaceConcurrentCreateAndParentSendAndSetAdapter(t *testing
 
 // pubSubNoOffsetBus simulates a PubSub ClusterBus (like Redis PubSub) whose Publish always returns offset "".
 type pubSubNoOffsetBus struct {
-	mu     sync.RWMutex
-	subs   []func(ClusterMessage, string)
-	resps  []func(ClusterResponse)
+	mu    sync.RWMutex
+	subs  []func(ClusterMessage, string)
+	resps []func(ClusterResponse)
 }
 
 func (b *pubSubNoOffsetBus) Publish(ctx context.Context, msg ClusterMessage) (string, error) {
@@ -563,7 +554,7 @@ type testMemorySessionStore struct {
 func newTestMemorySessionStore() *testMemorySessionStore {
 	return &testMemorySessionStore{
 		sessions: make(map[string]SessionToPersist),
-		packets:  make(map[string][]struct {
+		packets: make(map[string][]struct {
 			offset string
 			data   []any
 			opts   BroadcastOptions

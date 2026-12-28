@@ -87,10 +87,7 @@ func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPrefl
 		}
 
 		if cfg.MaxAge > 0 {
-			secs := int(cfg.MaxAge.Seconds())
-			if secs < 1 {
-				secs = 1
-			}
+			secs := max(1, int(cfg.MaxAge.Seconds()))
 			h.Set("Access-Control-Max-Age", strconv.Itoa(secs))
 		}
 		return true
@@ -126,7 +123,7 @@ func matchOrigin(origin string, allowOrigins []string) (matched bool, allowAll b
 
 func addVary(h http.Header, value string) {
 	for _, existing := range h.Values("Vary") {
-		for _, part := range strings.Split(existing, ",") {
+		for part := range strings.SplitSeq(existing, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), value) {
 				return
 			}

@@ -285,8 +285,8 @@ func (a *ClusterAdapterWithHeartbeat) scheduleHeartbeat() {
 }
 
 func (a *ClusterAdapterWithHeartbeat) nspName() string {
-	if a.SessionAwareAdapter != nil && a.SessionAwareAdapter.nsp != nil {
-		return a.SessionAwareAdapter.nsp.nspName()
+	if a.SessionAwareAdapter != nil && a.nsp != nil {
+		return a.nsp.nspName()
 	}
 	return "/"
 }
@@ -335,7 +335,7 @@ func (a *ClusterAdapterWithHeartbeat) Broadcast(packet *Packet, opts BroadcastOp
 		}
 		wireData, err := MarshalValue(BroadcastMessageData{
 			Opts:   encodeOptions(opts),
-			Packet: ptrWirePacket(toWirePacket(pktCopy)),
+			Packet: new(toWirePacket(pktCopy)),
 			Offset: localOffset,
 		})
 		if err != nil {
@@ -479,7 +479,7 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 
 		wireData, err := MarshalValue(BroadcastMessageData{
 			Opts:      encodeOptions(opts),
-			Packet:    ptrWirePacket(toWirePacket(*packet)),
+			Packet:    new(toWirePacket(*packet)),
 			RequestID: requestID,
 		})
 		if err != nil {
@@ -606,11 +606,7 @@ func (a *ClusterAdapterWithHeartbeat) FetchSockets(opts BroadcastOptions) ([]Soc
 
 	timeout := defaultClusterTimeout
 	if opts.Flags.Timeout != nil {
-		if *opts.Flags.Timeout < 0 {
-			timeout = 0
-		} else {
-			timeout = *opts.Flags.Timeout
-		}
+		timeout = max(0, *opts.Flags.Timeout)
 	}
 
 	requestID := randomClusterID()
@@ -1023,12 +1019,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		}
 		remotes := make([]RemoteSocketDetails, 0, len(localSockets))
 		for _, d := range localSockets {
-			remotes = append(remotes, RemoteSocketDetails{
-				ID:        d.ID,
-				Handshake: d.Handshake,
-				Rooms:     d.Rooms,
-				Data:      d.Data,
-			})
+			remotes = append(remotes, RemoteSocketDetails(d))
 		}
 		respData, _ := MarshalValue(FetchSocketsResponseData{
 			RequestID: data.RequestID,
@@ -1047,8 +1038,8 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		}
 		pktArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
 		var nsp *Namespace
-		if a.SessionAwareAdapter != nil && a.SessionAwareAdapter.nsp != nil {
-			nsp, _ = a.SessionAwareAdapter.nsp.(*Namespace)
+		if a.SessionAwareAdapter != nil && a.nsp != nil {
+			nsp, _ = a.nsp.(*Namespace)
 		}
 		if nsp == nil {
 			return
@@ -1286,10 +1277,6 @@ func (a *ClusterAdapterWithHeartbeat) publishResponse(ctx context.Context, reque
 		return err
 	}
 	return nil
-}
-
-func ptrWirePacket(wp WirePacket) *WirePacket {
-	return &wp
 }
 
 func detailsFromAnySlice(in []any) []SocketDetails {

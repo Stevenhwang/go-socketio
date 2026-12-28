@@ -138,13 +138,13 @@ type persistedPacketRecord struct {
 // so atomic Lua scripts and commands work seamlessly across standalone Redis, Sentinel,
 // and Redis Cluster deployments.
 type RedisSessionStore struct {
-	client      redis.UniversalClient
-	opts        SessionStoreOptions
-	keyPrefix   string
-	sessionTTL  time.Duration
-	packetTTL   time.Duration
-	maxPackets  int
-	opTimeout   time.Duration
+	client     redis.UniversalClient
+	opts       SessionStoreOptions
+	keyPrefix  string
+	sessionTTL time.Duration
+	packetTTL  time.Duration
+	maxPackets int
+	opTimeout  time.Duration
 }
 
 var _ socketio.SessionStore = (*RedisSessionStore)(nil)

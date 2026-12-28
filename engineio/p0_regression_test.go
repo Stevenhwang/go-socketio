@@ -163,7 +163,7 @@ func TestP0SocketOnDrainFiresOncePerFlush(t *testing.T) {
 	}
 
 	// Send 2 messages (echoed back -> 2 flushes after OnDrain was registered, must fire exactly twice, NOT 4 times!).
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := conn.Write(ctx, websocket.MessageText, []byte("4ping")); err != nil {
 			t.Fatal(err)
 		}
@@ -244,10 +244,8 @@ func TestP0ConcurrentUpgradeAndCloseRace(t *testing.T) {
 	ctx := context.Background()
 
 	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 6 {
+		wg.Go(func() {
 			c, _, err := websocket.Dial(ctx, wsURL, nil)
 			if err == nil {
 				_ = c.Write(ctx, websocket.MessageText, []byte("2probe"))
@@ -255,7 +253,7 @@ func TestP0ConcurrentUpgradeAndCloseRace(t *testing.T) {
 				_ = c.Write(ctx, websocket.MessageText, []byte("5"))
 				_ = c.CloseNow()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

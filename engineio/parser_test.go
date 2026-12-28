@@ -75,7 +75,7 @@ func TestEncodeDecodePacketAndPayload(t *testing.T) {
 
 func TestGenerateIDAndHeaderCheck(t *testing.T) {
 	seen := make(map[string]bool)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		id := generateID()
 		if len(id) != 20 || seen[id] {
 			t.Fatalf("bad or duplicate id: %q", id)

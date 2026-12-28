@@ -3,6 +3,7 @@ package socketio
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -30,11 +31,6 @@ type OutgoingEventHandler func(event string, args []any)
 
 // EventMiddleware translates socket.use() middleware (socket.ts:851-882).
 type EventMiddleware func(event string, args []any, next func(err error))
-
-type registeredEventHandler struct {
-	id int64
-	fn EventHandler
-}
 
 type registeredAnyListener struct {
 	id int64
@@ -146,9 +142,7 @@ func (s *Socket) Handshake() Handshake {
 	}
 	if s.handshake.Query != nil {
 		q := make(map[string]string, len(s.handshake.Query))
-		for k, v := range s.handshake.Query {
-			q[k] = v
-		}
+		maps.Copy(q, s.handshake.Query)
 		h.Query = q
 	}
 	if s.handshake.QueryValues != nil {
@@ -160,9 +154,7 @@ func (s *Socket) Handshake() Handshake {
 	}
 	if s.handshake.Auth != nil {
 		a := make(map[string]any, len(s.handshake.Auth))
-		for k, v := range s.handshake.Auth {
-			a[k] = v
-		}
+		maps.Copy(a, s.handshake.Auth)
 		h.Auth = a
 	}
 	return h
@@ -869,10 +861,7 @@ func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time
 		s.mu.Unlock()
 		return
 	}
-	d := *timeout
-	if d < 0 {
-		d = 0
-	}
+	d := max(0, *timeout)
 	var timer *time.Timer
 	timer = time.AfterFunc(d, func() {
 		s.mu.Lock()
@@ -1025,12 +1014,6 @@ func (s *Socket) sendConnectPacket() {
 		Type: PacketConnect,
 		Data: payload,
 	}, writeOptions{})
-}
-
-// onConnect translates official Socket._onconnect (socket.ts:508-520).
-func (s *Socket) onConnect() {
-	s.prepareConnect()
-	s.sendConnectPacket()
 }
 
 // onPacket translates official Socket._onpacket (socket.ts:528-545).

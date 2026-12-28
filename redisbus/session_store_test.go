@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -178,7 +179,7 @@ func TestRedisSessionStoreTTLAndMaxPacketsTrimming(t *testing.T) {
 	}
 
 	// 1. MaxPacketsPerNamespace=3 trims old packets from both list and hash, and sets Redis TTL on keys.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		off := fmt.Sprintf("o%d", i)
 		if err := store.RecordPacket(ctx, "/", off, []any{"ev", i, off}, socketio.BroadcastOptions{}, 500*time.Millisecond); err != nil {
 			t.Fatal(err)
@@ -382,7 +383,7 @@ func TestRedisCrossNodeConnectionStateRecoveryEndToEnd(t *testing.T) {
 	// event ("451-[\"missed-vip\",...]") + its binary attachment (\xaa\xbb\xcc), and "missed-emitter".
 	frames := []string{firstFrame}
 	hasBinAttachment := false
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		joined := strings.Join(frames, "\n")
 		if hasBinAttachment && strings.Contains(joined, "missed-vip") && strings.Contains(joined, "missed-emitter") && strings.Contains(joined, string(origSID)) {
 			break
@@ -419,13 +420,7 @@ func TestRedisCrossNodeConnectionStateRecoveryEndToEnd(t *testing.T) {
 	if !rs.Recovered() || rs.ID() != origSID {
 		t.Fatalf("expected recovered socket with original SID %s, got recovered=%v id=%s", origSID, rs.Recovered(), rs.ID())
 	}
-	hasVip := false
-	for _, r := range rs.Rooms() {
-		if r == "vip" {
-			hasVip = true
-			break
-		}
-	}
+	hasVip := slices.Contains(rs.Rooms(), "vip")
 	if !hasVip {
 		t.Fatalf("expected 'vip' room restored on Node 1, got rooms=%v", rs.Rooms())
 	}

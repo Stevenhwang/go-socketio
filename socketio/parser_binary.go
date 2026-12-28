@@ -107,7 +107,7 @@ func deconstructReflect(rv reflect.Value, buffers *[][]byte, marshaled bool, vis
 		}
 		n := rv.Len()
 		out := make([]any, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			elem, err := deconstructReflect(rv.Index(i), buffers, marshaled, visited, depth+1)
 			if err != nil {
 				return nil, err
@@ -118,7 +118,7 @@ func deconstructReflect(rv reflect.Value, buffers *[][]byte, marshaled bool, vis
 	case reflect.Array:
 		n := rv.Len()
 		out := make([]any, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			elem, err := deconstructReflect(rv.Index(i), buffers, marshaled, visited, depth+1)
 			if err != nil {
 				return nil, err
@@ -184,9 +184,10 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 		omitempty := false
 		stringOpt := false
 		for _, opt := range parts[1:] {
-			if opt == "omitempty" {
+			switch opt {
+			case "omitempty":
 				omitempty = true
-			} else if opt == "string" {
+			case "string":
 				stringOpt = true
 			}
 		}
@@ -229,9 +230,10 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 		omitempty := false
 		stringOpt := false
 		for _, opt := range parts[1:] {
-			if opt == "omitempty" {
+			switch opt {
+			case "omitempty":
 				omitempty = true
-			} else if opt == "string" {
+			case "string":
 				stringOpt = true
 			}
 		}
@@ -340,7 +342,7 @@ func isEmptyJSONValue(v reflect.Value) bool {
 }
 
 func mapKeyToString(k reflect.Value) string {
-	if tm, ok := k.Interface().(encoding.TextMarshaler); ok {
+	if tm, ok := reflect.TypeAssert[encoding.TextMarshaler](k); ok {
 		if b, err := tm.MarshalText(); err == nil {
 			return string(b)
 		}
@@ -406,7 +408,7 @@ func reconstructValue(data any, buffers [][]byte, depth int, maxDepth int) (any,
 		return nil, nil
 	}
 	if depth > maxDepth {
-		return nil, fmt.Errorf("Maximum nesting depth exceeded")
+		return nil, fmt.Errorf("maximum nesting depth exceeded")
 	}
 
 	switch v := data.(type) {

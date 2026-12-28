@@ -70,7 +70,7 @@ func TestP2AdapterServerSideEmitWithAckInterfaceDecoupling(t *testing.T) {
 
 	// ParentNamespace adapter returns ErrUnsupported for ServerSideEmitWithAck.
 	parent := newParentNamespace(srv)
-	if _, err := parent.Namespace.ServerSideEmitWithAck(context.Background(), "ev", time.Second); !errors.Is(err, ErrUnsupported) {
+	if _, err := parent.ServerSideEmitWithAck(context.Background(), "ev", time.Second); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported from ParentNamespace adapter, got %v", err)
 	}
 
@@ -180,15 +180,13 @@ func TestP2MemoryAdapterMultiRoomListeners(t *testing.T) {
 	// Concurrent stress test under -race.
 	ad2 := NewMemoryAdapter(nil)
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			rm := ad2.AddRoomListener("create-room", func(args ...any) {})
 			_ = ad2.AddAll("sid", map[Room]struct{}{"room": {}})
 			_ = ad2.Del("sid", "room")
 			rm()
-		}(i)
+		})
 	}
 	wg.Wait()
 }
@@ -236,7 +234,7 @@ func TestP2InMemoryClusterBusZeroValueAsyncFIFOAndReentrant(t *testing.T) {
 	defer unsubFIFO()
 
 	const total = 50
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if _, err := zeroBus.Publish(context.Background(), ClusterMessage{
 			UID:  "sender",
 			NSP:  "/",
@@ -264,7 +262,7 @@ func TestP2InMemoryClusterBusZeroValueAsyncFIFOAndReentrant(t *testing.T) {
 	}, "expected all FIFO and re-entrant messages delivered")
 
 	mu.Lock()
-	for i := 0; i < total; i++ {
+	for i := range total {
 		if delivered[i] != i {
 			mu.Unlock()
 			t.Fatalf("FIFO violation at index %d: got %d", i, delivered[i])

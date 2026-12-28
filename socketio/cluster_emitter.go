@@ -167,7 +167,7 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 	}
 	wireData, err := MarshalValue(BroadcastMessageData{
 		Opts:   encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
-		Packet: ptrWirePacket(toWirePacket(pkt)),
+		Packet: new(toWirePacket(pkt)),
 		Offset: offset,
 	})
 	if err != nil {

@@ -661,7 +661,7 @@ func negotiateEncoding(header string, candidates []string) string {
 	hasStar := false
 	starQ := 0.0
 
-	for _, part := range strings.Split(header, ",") {
+	for part := range strings.SplitSeq(header, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue

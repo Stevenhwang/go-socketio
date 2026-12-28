@@ -29,10 +29,6 @@ func (e *eventEmitter) onWithPtr(event string, fn func(args ...any), origPtr uin
 	return e.onMode(event, fn, origPtr, false)
 }
 
-func (e *eventEmitter) prepend(event string, fn func(args ...any)) int64 {
-	return e.onMode(event, fn, reflect.ValueOf(fn).Pointer(), true)
-}
-
 func (e *eventEmitter) prependWithPtr(event string, fn func(args ...any), origPtr uintptr) int64 {
 	return e.onMode(event, fn, origPtr, true)
 }

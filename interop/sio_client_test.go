@@ -620,7 +620,7 @@ func TestInteropOfficialSocketIOClient(t *testing.T) {
 		ConnectionStateRecovery: socketio.RecoveryConfig{
 			Enabled:                  true,
 			MaxDisconnectionDuration: 5 * time.Second,
-			SkipMiddlewares:          ptrBool(false),
+			SkipMiddlewares:          new(false),
 		},
 	})
 	defer srvCSRRunMW.Close()

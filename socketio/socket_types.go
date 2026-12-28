@@ -37,16 +37,16 @@ var recoverableDisconnectReasons = map[DisconnectReason]struct{}{
 
 // Handshake mirrors official Handshake (socket-types.ts:56-100).
 type Handshake struct {
-	Headers      http.Header       `json:"headers"`
-	Time         string            `json:"time"`
-	Address      string            `json:"address"`
-	XDomain      bool              `json:"xdomain"`
-	Secure       bool              `json:"secure"`
-	Issued       int64             `json:"issued"`
-	URL          string            `json:"url"`
-	Query        map[string]string `json:"query"`
-	QueryValues  url.Values        `json:"queryValues,omitempty"`
-	Auth         map[string]any    `json:"auth"`
+	Headers     http.Header       `json:"headers"`
+	Time        string            `json:"time"`
+	Address     string            `json:"address"`
+	XDomain     bool              `json:"xdomain"`
+	Secure      bool              `json:"secure"`
+	Issued      int64             `json:"issued"`
+	URL         string            `json:"url"`
+	Query       map[string]string `json:"query"`
+	QueryValues url.Values        `json:"queryValues,omitempty"`
+	Auth        map[string]any    `json:"auth"`
 }
 
 // ConnectError matches official ExtendedError (namespace.ts:25-27).

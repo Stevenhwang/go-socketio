@@ -119,7 +119,7 @@ func TestParserValidationAndLimits(t *testing.T) {
 
 	// Max nesting depth exceeded during binary reconstruction.
 	deep := any(map[string]any{"_placeholder": true, "num": float64(0)})
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		deep = []any{deep}
 	}
 	pkt := Packet{Type: PacketEvent, Data: deep}
@@ -145,7 +145,7 @@ func TestParserValidationAndLimits(t *testing.T) {
 
 	// Yeast uniqueness and round-trip.
 	seen := make(map[string]bool)
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		id := yeastID()
 		if id == "" || seen[id] {
 			t.Fatalf("bad or duplicate yeast id: %q", id)

@@ -84,13 +84,13 @@ type parentNspEntry struct {
 
 // Server translates official Socket.IO Server (socket.io/packages/socket.io/lib/index.ts:159-1219).
 type Server struct {
-	cfg          Config
-	pathVal      string
-	connectTO    time.Duration
-	skipRecMW    bool
-	logger       *slog.Logger
-	parser       Parser
-	decoderOpts  DecoderOptions
+	cfg         Config
+	pathVal     string
+	connectTO   time.Duration
+	skipRecMW   bool
+	logger      *slog.Logger
+	parser      Parser
+	decoderOpts DecoderOptions
 
 	adapterMu   sync.RWMutex
 	adapterFac  AdapterFactory
@@ -784,8 +784,8 @@ func (s *Server) FetchSockets() ([]*RemoteSocket, error)     { return s.sockets.
 func (s *Server) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
 	return s.sockets.FetchSocketsContext(ctx)
 }
-func (s *Server) SocketsJoin(rooms ...Room) error            { return s.sockets.SocketsJoin(rooms...) }
-func (s *Server) SocketsLeave(rooms ...Room) error           { return s.sockets.SocketsLeave(rooms...) }
+func (s *Server) SocketsJoin(rooms ...Room) error  { return s.sockets.SocketsJoin(rooms...) }
+func (s *Server) SocketsLeave(rooms ...Room) error { return s.sockets.SocketsLeave(rooms...) }
 func (s *Server) DisconnectSockets(closeConn ...bool) error {
 	return s.sockets.DisconnectSockets(closeConn...)
 }
@@ -840,7 +840,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	var firstErr error
 	if eio != nil {
-		if err := eio.Shutdown(ctx); err != nil && firstErr == nil {
+		if err := eio.Shutdown(ctx); err != nil {
 			firstErr = err
 		}
 	}

@@ -3,6 +3,7 @@ package socketio
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,9 +164,7 @@ func (n *Namespace) Sockets() map[SocketID]*Socket {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	out := make(map[SocketID]*Socket, len(n.sockets))
-	for k, v := range n.sockets {
-		out[k] = v
-	}
+	maps.Copy(out, n.sockets)
 	return out
 }
 
@@ -542,16 +541,10 @@ func (n *Namespace) remove(sock *Socket) {
 }
 
 func buildConnectErrorPayload(err error) map[string]any {
-	var ce *ConnectError
-	if errors.As(err, &ce) && ce != nil {
-		out := map[string]any{"message": ce.Message}
-		if ce.Data != nil {
-			out["data"] = ce.Data
-		}
-		return out
+	if err == nil {
+		return map[string]any{}
 	}
-	var ceVal ConnectError
-	if errors.As(err, &ceVal) {
+	if ceVal, ok := errors.AsType[ConnectError](err); ok {
 		out := map[string]any{"message": ceVal.Message}
 		if ceVal.Data != nil {
 			out["data"] = ceVal.Data

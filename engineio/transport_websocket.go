@@ -119,7 +119,7 @@ func (t *wsTransport) readLoop() {
 			return
 		}
 
-			var pkt Packet
+		var pkt Packet
 		if msgType == websocket.MessageBinary {
 			pkt = DecodePacketBinary(data)
 		} else {

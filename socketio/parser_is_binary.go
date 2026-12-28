@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -14,32 +15,13 @@ import (
 type Binary []byte
 
 var (
-	binaryType       = reflect.TypeOf(Binary(nil))
-	bytesType        = reflect.TypeOf([]byte(nil))
-	rawJSONType      = reflect.TypeOf(json.RawMessage(nil))
-	jsonMarshalerTyp = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	textMarshalerTyp = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+	binaryType       = reflect.TypeFor[Binary]()
+	rawJSONType      = reflect.TypeFor[json.RawMessage]()
+	jsonMarshalerTyp = reflect.TypeFor[json.Marshaler]()
+	textMarshalerTyp = reflect.TypeFor[encoding.TextMarshaler]()
 )
 
 const maxEncodeBinaryDepth = 100
-
-// isBinary reports whether value is a binary payload (Buffer / Uint8Array / Binary / []byte).
-func isBinary(v any) bool {
-	if v == nil {
-		return false
-	}
-	if _, ok := v.(Binary); ok {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	return rv.Kind() == reflect.Slice && !rv.IsNil() && rv.Type().Elem().Kind() == reflect.Uint8 && rv.Type() != rawJSONType
-}
-
-// hasBinary reports whether obj contains any binary payload (matching official is-binary.ts:33-62).
-func hasBinary(obj any, marshaled bool) bool {
-	bin, _ := hasBinaryCheckedWithMarshaled(obj, marshaled)
-	return bin
-}
 
 func hasBinaryChecked(obj any) (bool, error) {
 	return hasBinaryCheckedWithMarshaled(obj, false)
@@ -191,7 +173,7 @@ func hasBinaryStruct(rv reflect.Value, t reflect.Type, marshaled bool, visited m
 		if tag == "-" {
 			continue
 		}
-		name := strings.Split(tag, ",")[0]
+		name, _, _ := strings.Cut(tag, ",")
 		fv := rv.Field(i)
 		if name == "" {
 			ft := sf.Type
@@ -246,13 +228,11 @@ func hasJSONOmitemptyTag(tag string) bool {
 	if tag == "" {
 		return false
 	}
-	parts := strings.Split(tag, ",")
-	for _, opt := range parts[1:] {
-		if opt == "omitempty" {
-			return true
-		}
+	_, rest, ok := strings.Cut(tag, ",")
+	if !ok {
+		return false
 	}
-	return false
+	return slices.Contains(strings.Split(rest, ","), "omitempty")
 }
 
 func canMarshalToJSON(rv reflect.Value) bool {

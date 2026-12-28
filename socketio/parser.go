@@ -266,31 +266,19 @@ func (d *Decoder) emitDecoded(pkt Packet) {
 // NewDecoder creates a new Decoder with zero-value-safe defaults matching index.ts:174-182.
 func NewDecoder(opts DecoderOptions) *Decoder {
 	if opts.MaxAttachmentsLimit != nil {
-		if *opts.MaxAttachmentsLimit < 0 {
-			opts.MaxAttachments = 0
-		} else {
-			opts.MaxAttachments = *opts.MaxAttachmentsLimit
-		}
+		opts.MaxAttachments = max(0, *opts.MaxAttachmentsLimit)
 	} else if opts.MaxAttachments <= 0 {
 		opts.MaxAttachments = DefaultMaxAttachments
 	}
 
 	if opts.MaxPayloadElementsLimit != nil {
-		if *opts.MaxPayloadElementsLimit < 0 {
-			opts.MaxPayloadElements = 0
-		} else {
-			opts.MaxPayloadElements = *opts.MaxPayloadElementsLimit
-		}
+		opts.MaxPayloadElements = max(0, *opts.MaxPayloadElementsLimit)
 	} else if opts.MaxPayloadElements <= 0 {
 		opts.MaxPayloadElements = MaxPayloadElements
 	}
 
 	if opts.MaxBinaryDepthLimit != nil {
-		if *opts.MaxBinaryDepthLimit < 0 {
-			opts.MaxBinaryDepth = 0
-		} else {
-			opts.MaxBinaryDepth = *opts.MaxBinaryDepthLimit
-		}
+		opts.MaxBinaryDepth = max(0, *opts.MaxBinaryDepthLimit)
 	} else if opts.MaxBinaryDepth <= 0 {
 		opts.MaxBinaryDepth = MaxBinaryDepth
 	}

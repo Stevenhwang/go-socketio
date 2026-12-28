@@ -385,7 +385,7 @@ func TestPubSubBusRESP2AndRESP3AndFIFO(t *testing.T) {
 
 			// Burst 40 messages -> verify strict FIFO delivery order.
 			const count = 40
-			for i := 0; i < count; i++ {
+			for i := range count {
 				if _, err := busA.Publish(context.Background(), socketio.ClusterMessage{
 					UID:  "node-a",
 					NSP:  "/",
@@ -411,7 +411,7 @@ func TestPubSubBusRESP2AndRESP3AndFIFO(t *testing.T) {
 			}, "expected all burst messages and directed response delivered")
 
 			mu.Lock()
-			for i := 0; i < count; i++ {
+			for i := range count {
 				if got[i] != i {
 					mu.Unlock()
 					t.Fatalf("FIFO violation on RESP%d at %d: got %d", proto, i, got[i])
@@ -660,8 +660,8 @@ func TestRedisClusterEndToEnd(t *testing.T) {
 			client := newTestRedisClient(t)
 			prefix := uniqueTestPrefix(t, "cluster-"+name)
 			opts := Options{
-				ChannelPrefix:      prefix,
-				ShardedPubSub:      sharded,
+				ChannelPrefix:       prefix,
+				ShardedPubSub:       sharded,
 				MinReconnectBackoff: 25 * time.Millisecond,
 				MaxReconnectBackoff: 200 * time.Millisecond,
 			}

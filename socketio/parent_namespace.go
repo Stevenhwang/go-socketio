@@ -203,12 +203,12 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 
 	child := newNamespace(p.server, name)
 
-	p.Namespace.mu.RLock()
-	fns := make([]NamespaceMiddleware, len(p.Namespace.fns))
-	copy(fns, p.Namespace.fns)
-	connFns := make([]func(*Socket), len(p.Namespace.onConnectionFns))
-	copy(connFns, p.Namespace.onConnectionFns)
-	p.Namespace.mu.RUnlock()
+	p.mu.RLock()
+	fns := make([]NamespaceMiddleware, len(p.fns))
+	copy(fns, p.fns)
+	connFns := make([]func(*Socket), len(p.onConnectionFns))
+	copy(connFns, p.onConnectionFns)
+	p.mu.RUnlock()
 
 	child.mu.Lock()
 	child.fns = append(child.fns, fns...)
@@ -257,7 +257,7 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 	}
 
 	// Notify any new_namespace listeners registered on parent namespace and server.sockets (parent-namespace.ts:96).
-	p.Namespace.emitNewNamespace(child)
+	p.emitNewNamespace(child)
 	if p.server != nil && p.server.sockets != nil {
 		p.server.sockets.emitNewNamespace(child)
 	}
@@ -480,9 +480,9 @@ type parentBroadcastAdapter struct {
 	parent *ParentNamespace
 }
 
-func (a *parentBroadcastAdapter) Init() error                                  { return nil }
-func (a *parentBroadcastAdapter) Close() error                                 { return nil }
-func (a *parentBroadcastAdapter) Namespace() *Namespace                         { return a.parent.Namespace }
+func (a *parentBroadcastAdapter) Init() error           { return nil }
+func (a *parentBroadcastAdapter) Close() error          { return nil }
+func (a *parentBroadcastAdapter) Namespace() *Namespace { return a.parent.Namespace }
 func (a *parentBroadcastAdapter) ClearAck(id int) {
 	for _, child := range a.parent.childNamespaces() {
 		child.clearAck(id)
@@ -502,14 +502,14 @@ func (a *parentBroadcastAdapter) FetchSockets(BroadcastOptions) ([]SocketDetails
 func (a *parentBroadcastAdapter) AddSockets(BroadcastOptions, []Room) error      { return nil }
 func (a *parentBroadcastAdapter) DelSockets(BroadcastOptions, []Room) error      { return nil }
 func (a *parentBroadcastAdapter) DisconnectSockets(BroadcastOptions, bool) error { return nil }
-func (a *parentBroadcastAdapter) ServerSideEmit([]any) error { return ErrUnsupported }
+func (a *parentBroadcastAdapter) ServerSideEmit([]any) error                     { return ErrUnsupported }
 func (a *parentBroadcastAdapter) ServerSideEmitWithAck(ctx context.Context, _ time.Duration, _ []any) ([]any, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return nil, ErrUnsupported
 }
-func (a *parentBroadcastAdapter) PersistSession(SessionToPersist) error          { return nil }
+func (a *parentBroadcastAdapter) PersistSession(SessionToPersist) error { return nil }
 func (a *parentBroadcastAdapter) RestoreSession(context.Context, PrivateSessionID, string) (*Session, error) {
 	return nil, nil
 }

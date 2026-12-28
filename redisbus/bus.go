@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -489,10 +490,6 @@ func (b *PubSubBus) withTimeout(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(ctx, b.opts.PublishTimeout)
 }
 
-func (b *PubSubBus) isClosed() bool {
-	return b.closed.Load()
-}
-
 func (b *PubSubBus) reportError(err error) {
 	if err == nil {
 		return
@@ -920,12 +917,7 @@ func (l *subLoop) snapshotChannels() []string {
 }
 
 func containsString(list []string, target string) bool {
-	for _, s := range list {
-		if s == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, target)
 }
 
 func dedupStrings(in []string) []string {

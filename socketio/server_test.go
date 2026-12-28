@@ -189,13 +189,12 @@ func TestSocketIOConnectAuthNamespacesRoomsAndAck(t *testing.T) {
 
 func extractAckID(pkt string) string {
 	// Formats: 42/chat,<id>[...] OR 42<id>[...] OR 451-<id>[...] OR 451-/chat,<id>[...]
-	idx := strings.Index(pkt, "[")
-	if idx == -1 {
+	head, _, ok := strings.Cut(pkt, "[")
+	if !ok {
 		return ""
 	}
-	head := pkt[:idx]
-	if comma := strings.LastIndex(head, ","); comma != -1 {
-		return head[comma+1:]
+	if _, after, found := strings.Cut(head, ","); found {
+		return after
 	}
 	// Non-binary root namespace: "42<id>"
 	if len(head) >= 2 && head[1] >= '0' && head[1] <= '4' {
@@ -203,9 +202,8 @@ func extractAckID(pkt string) string {
 	}
 	// Binary root namespace: "45<n>-<id>"
 	if len(head) >= 1 {
-		rest := head[1:]
-		if dash := strings.Index(rest, "-"); dash != -1 {
-			return rest[dash+1:]
+		if _, after, found := strings.Cut(head[1:], "-"); found {
+			return after
 		}
 	}
 	return ""
@@ -460,7 +458,7 @@ func TestSocketMiddlewareOnAnyBinaryConnectErrorAndBind(t *testing.T) {
 	admin := srv.Of("/admin")
 	admin.Use(func(sock *Socket, next func(err error)) {
 		if sock.Handshake().Auth["key"] != "secret" {
-			next(&ConnectError{Message: "forbidden", Data: map[string]any{"code": 403}})
+			next(ConnectError{Message: "forbidden", Data: map[string]any{"code": 403}})
 			return
 		}
 		next(nil)

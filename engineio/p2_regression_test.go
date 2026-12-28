@@ -46,7 +46,7 @@ func TestP2PerMessageDeflateNegotiatedOnWebSocket(t *testing.T) {
 	wsURLOn := "ws" + strings.TrimPrefix(tsOn.URL, "http") + "/engine.io/?EIO=4&transport=websocket"
 	ctx := context.Background()
 	cOn, respOn, err := websocket.Dial(ctx, wsURLOn, &websocket.DialOptions{
-		CompressionMode:     websocket.CompressionContextTakeover,
+		CompressionMode:      websocket.CompressionContextTakeover,
 		CompressionThreshold: 32,
 	})
 	if err != nil {
@@ -359,7 +359,6 @@ type customMockTransport struct {
 	sid      string
 	cbs      TransportCallbacks
 	sent     []Packet
-	closed   bool
 	writable bool
 }
 
@@ -370,11 +369,11 @@ func (m *customMockTransport) SetSID(sid string) {
 	m.sid = sid
 	m.mu.Unlock()
 }
-func (m *customMockTransport) Protocol() int                      { return Protocol }
-func (m *customMockTransport) IsWritable() bool                   { m.mu.Lock(); defer m.mu.Unlock(); return m.writable }
-func (m *customMockTransport) ReadyState() TransportReadyState    { return TransportReadyOpen }
-func (m *customMockTransport) SupportsBinary() bool               { return true }
-func (m *customMockTransport) Discard()                           {}
+func (m *customMockTransport) Protocol() int                                    { return Protocol }
+func (m *customMockTransport) IsWritable() bool                                 { m.mu.Lock(); defer m.mu.Unlock(); return m.writable }
+func (m *customMockTransport) ReadyState() TransportReadyState                  { return TransportReadyOpen }
+func (m *customMockTransport) SupportsBinary() bool                             { return true }
+func (m *customMockTransport) Discard()                                         {}
 func (m *customMockTransport) OnRequest(w http.ResponseWriter, r *http.Request) {}
 func (m *customMockTransport) SetTransportCallbacks(cb TransportCallbacks) {
 	m.mu.Lock()

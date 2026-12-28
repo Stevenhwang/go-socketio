@@ -28,7 +28,6 @@ const (
 	defaultHTTPRequestBodyTimeout = 30 * time.Second
 	defaultHTTPCompressionThresh  = 1024
 	defaultPath                   = "/engine.io"
-	defaultDestroyUpgradeTimeout  = 1 * time.Second
 )
 
 // PerMessageDeflateConfig configures RFC 7692 permessage-deflate WebSocket compression
@@ -453,7 +452,7 @@ func isWebSocketUpgradeRequest(r *http.Request) bool {
 
 func headerContainsToken(h http.Header, key, token string) bool {
 	for _, v := range h.Values(key) {
-		for _, part := range strings.Split(v, ",") {
+		for part := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), token) {
 				return true
 			}

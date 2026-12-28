@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -171,14 +170,4 @@ func mustListenPort3000(t *testing.T) net.Listener {
 		t.Skipf("port 3000 unavailable (%v); skipping verbatim official protocol suite (hardcodes localhost:3000)", err)
 	}
 	return ln
-}
-
-func joinNonEmpty(ss []string) string {
-	var out []string
-	for _, s := range ss {
-		if strings.TrimSpace(s) != "" {
-			out = append(out, s)
-		}
-	}
-	return strings.Join(out, ",")
 }

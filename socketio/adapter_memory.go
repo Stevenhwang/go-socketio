@@ -645,10 +645,7 @@ func NewSessionAwareAdapter(nsp namespaceAdapterHost, maxDisconnectionDuration t
 func (a *SessionAwareAdapter) pruneExpiredLocked(now time.Time, force bool) {
 	if !force {
 		if a.maxDisconnectionDuration > 0 {
-			interval := 60 * time.Second
-			if a.maxDisconnectionDuration < interval {
-				interval = a.maxDisconnectionDuration
-			}
+			interval := min(60*time.Second, a.maxDisconnectionDuration)
 			if now.Sub(a.lastPruned) < interval {
 				return
 			}

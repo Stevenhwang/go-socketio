@@ -89,20 +89,17 @@ func TestP0ParserUnexportedEmbeddedStructBinaryAndCycles(t *testing.T) {
 func TestP0DecoderConcurrentDestroyNoRaceOrPanic(t *testing.T) {
 	dec := NewDecoder(DecoderOptions{})
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
+	wg.Go(func() {
+		for i := range 200 {
 			_ = dec.AddString(`51-["ev",{"_placeholder":true,"num":0}]`)
 			_ = dec.AddBinary([]byte{byte(i)})
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 200; i++ {
+	})
+	wg.Go(func() {
+		for range 200 {
 			dec.Destroy()
 		}
-	}()
+	})
 	wg.Wait()
 }
 
@@ -152,7 +149,7 @@ func TestP0ClusterProtocolSentinelCollisionAndBinaryRoundTrip(t *testing.T) {
 
 	// MarshalClusterMessage -> UnmarshalClusterMessage -> UnmarshalValue preserves binary in BroadcastMessageData.
 	origData, err := MarshalValue(BroadcastMessageData{
-		Packet: ptrWirePacket(toWirePacket(Packet{
+		Packet: new(toWirePacket(Packet{
 			Type: PacketEvent,
 			NSP:  "/",
 			Data: []any{"bin", Binary([]byte{9, 8, 7})},

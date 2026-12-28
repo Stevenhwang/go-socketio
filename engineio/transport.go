@@ -145,12 +145,6 @@ func (b *transportBase) Discard() {
 	b.mu.Unlock()
 }
 
-func (b *transportBase) isDiscarded() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.discarded
-}
-
 func (b *transportBase) setCallbacks(
 	onPacket func(Packet),
 	onDrain func(),

@@ -263,13 +263,11 @@ func TestP2SocketListenersManagementHandshakeTimeQueryValuesAndConcurrentEmitter
 		}
 	}()
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			_ = s.Emitter().Compress(false).Volatile().Emit("concurrent", n)
-			_ = s.Emitter().Compress(true).Emit("concurrent2", n)
-		}(i)
+	for i := range 16 {
+		wg.Go(func() {
+			_ = s.Emitter().Compress(false).Volatile().Emit("concurrent", i)
+			_ = s.Emitter().Compress(true).Emit("concurrent2", i)
+		})
 	}
 	wg.Wait()
 }
@@ -354,6 +352,9 @@ func TestP2ServerGettersClientIDNamespaceInitErrorOnNewNamespaceAndConnectErrorV
 	var valErr error = ConnectError{Message: "value-err", Data: map[string]any{"code": 401}}
 	if valErr.Error() != "value-err" {
 		t.Fatalf("expected value ConnectError.Error() == 'value-err', got %q", valErr.Error())
+	}
+	if ce, ok := errors.AsType[ConnectError](valErr); !ok || ce.Message != "value-err" {
+		t.Fatalf("expected errors.AsType[ConnectError] to match value ConnectError, got ok=%v ce=%+v", ok, ce)
 	}
 
 	authNsp := srv.Of("/auth")

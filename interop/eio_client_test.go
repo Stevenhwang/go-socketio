@@ -25,8 +25,6 @@ type eioServerInfo struct {
 	AllowPollingOnlyURL string `json:"allowPollingOnlyUrl"`
 }
 
-func ptrBool(b bool) *bool { return &b }
-
 func startEchoEIOServer(t *testing.T, cfg engineio.Config) (*engineio.Server, *httptest.Server) {
 	t.Helper()
 	if cfg.PingInterval == 0 {
@@ -67,7 +65,7 @@ func TestInteropOfficialEngineIOClient(t *testing.T) {
 		Cookie: &engineio.CookieConfig{
 			Name:     "eio_interop",
 			Path:     "/",
-			HTTPOnly: ptrBool(true),
+			HTTPOnly: new(true),
 		},
 	})
 

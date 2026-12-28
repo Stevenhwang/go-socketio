@@ -18,7 +18,7 @@ var (
 
 var yeastDecodeMap = func() [256]int {
 	var m [256]int
-	for i := 0; i < len(yeastAlphabet); i++ {
+	for i := range len(yeastAlphabet) {
 		m[yeastAlphabet[i]] = i
 	}
 	return m
