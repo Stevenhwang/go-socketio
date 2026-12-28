@@ -387,7 +387,9 @@ func (a *ClusterAdapterWithHeartbeat) applyOffsetAndBroadcast(packet *Packet, op
 
 func (a *ClusterAdapterWithHeartbeat) recordPacket(offset Offset, data []any, opts BroadcastOptions) {
 	if a.sessionStore != nil {
-		_ = a.sessionStore.RecordPacket(context.Background(), a.nspName(), offset, data, opts, a.recoveryMaxDur)
+		if err := a.sessionStore.RecordPacket(context.Background(), a.nspName(), offset, data, opts, a.recoveryMaxDur); err != nil {
+			a.debugLog("socketio cluster sessionStore RecordPacket failed", "uid", a.uid, "nsp", a.nspName(), "offset", offset, "err", err)
+		}
 		return
 	}
 	a.RecordPacketWithOffset(offset, data, opts)
@@ -967,7 +969,13 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 					notVolatile := !opts.Flags.Volatile
 					if isEventPacket && withoutAck && notVolatile && effOffset != "" {
 						if dataSlice, ok := toEventArgsSlice(pktWithOffset.Data); ok {
-							pktWithOffset.Data = append(append([]any(nil), dataSlice...), effOffset)
+							dataWithOffset := append(append([]any(nil), dataSlice...), effOffset)
+							pktWithOffset.Data = dataWithOffset
+							// Standalone ClusterEmitter broadcasts have no publishing server node,
+							// so record idempotently in the shared SessionStore (e.g. RedisSessionStore).
+							if message.UID == EmitterUID {
+								a.recordPacket(effOffset, dataWithOffset, opts)
+							}
 						}
 					}
 					_ = a.broadcastDirect(&pktWithOffset, opts)

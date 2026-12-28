@@ -823,6 +823,12 @@ func (a *SessionAwareAdapter) RecordPacketWithOffset(id string, data []any, opts
 	a.recMu.Unlock()
 }
 
+// ShouldIncludePacket reports whether a persisted broadcast matching opts should be replayed
+// to a client whose recovered session belonged to sessionRooms (matching in-memory-adapter.ts:501-509).
+func ShouldIncludePacket(sessionRooms []Room, opts BroadcastOptions) bool {
+	return shouldIncludePacket(sessionRooms, opts)
+}
+
 // shouldIncludePacket translates official in-memory-adapter.ts:501-509.
 func shouldIncludePacket(sessionRooms []Room, opts BroadcastOptions) bool {
 	included := len(opts.Rooms) == 0

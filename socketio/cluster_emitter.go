@@ -159,9 +159,16 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 		NSP:  op.nsp,
 		Data: data,
 	}
+	var offset string
+	if !op.flags.Volatile {
+		// Pre-generate a shared fallback CSR offset so Pub/Sub buses (whose Publish returns "")
+		// deliver the exact same offset to every node in the cluster.
+		offset = nextOffsetFallback()
+	}
 	wireData, err := MarshalValue(BroadcastMessageData{
 		Opts:   encodeOptions(BroadcastOptions{Rooms: op.rooms, Except: op.exceptRooms, Flags: op.flags}),
 		Packet: ptrWirePacket(toWirePacket(pkt)),
+		Offset: offset,
 	})
 	if err != nil {
 		return err

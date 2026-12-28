@@ -240,6 +240,25 @@ func UnmarshalValue(src any, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
+// EncodeClusterValue encodes an arbitrary Go value to JSON bytes while preserving binary payloads
+// ([]byte / Binary) using the cluster binary sentinel format.
+func EncodeClusterValue(v any) ([]byte, error) {
+	encoded, err := encodeBinarySafeChecked(v)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(encoded)
+}
+
+// DecodeClusterValue decodes JSON bytes encoded by EncodeClusterValue, restoring binary payloads.
+func DecodeClusterValue(raw []byte) (any, error) {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	return decodeBinarySafe(v), nil
+}
+
 func encodeOptions(opts BroadcastOptions) WireBroadcastOptions {
 	rooms := make([]Room, 0, len(opts.Rooms))
 	for r := range opts.Rooms {
