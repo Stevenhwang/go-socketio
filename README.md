@@ -223,6 +223,53 @@ _ = emitter.To("room-1").Emit("notification", map[string]any{"title": "Hello"})
 _ = emitter.ServerSideEmit("reload-config", "v2")
 ```
 
+### Sharing a Standard `net/http` Server (`http.ServeMux`)
+
+Both `*engineio.Server` and `*socketio.Server` implement `http.Handler`, so they mount directly into Go's standard `http.ServeMux` (or any `http.Handler`-compatible router such as `chi` or `gin`):
+
+```go
+mux := http.NewServeMux()
+
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+})
+
+// Broadcast directly from regular HTTP REST handlers.
+mux.HandleFunc("POST /api/notify", func(w http.ResponseWriter, r *http.Request) {
+	_ = sio.To("lobby").Emit("alert", "hello from REST")
+	w.WriteHeader(http.StatusAccepted)
+})
+
+// Register BOTH "/socket.io" and "/socket.io/" (with DisableTrailingSlash: true in socketio.Config)
+// so clients can connect to either /socket.io or /socket.io/ without a ServeMux 301 redirect.
+// With default DisableTrailingSlash: false, clients connect to /socket.io/ and mux.Handle("/socket.io/", sio) suffices.
+mux.Handle("/socket.io", sio)
+mux.Handle("/socket.io/", sio)
+
+// Optional: mount under a custom prefix using http.StripPrefix:
+//   mux.Handle("/ws/", http.StripPrefix("/ws", sio))
+// (clients then connect with { path: "/ws/socket.io" })
+
+httpSrv := &http.Server{Addr: ":8080", Handler: mux}
+
+// Coordinated graceful shutdown when managing your own *http.Server:
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = sio.Shutdown(ctx)
+_ = httpSrv.Shutdown(ctx)
+```
+
+If you need custom Engine.IO middleware or header hooks alongside `net/http`, bind an explicit `*engineio.Server` via `sio.Bind(eio)`:
+
+```go
+eio := engineio.NewServer(engineio.Config{Path: "/socket.io"})
+eio.Use(func(w http.ResponseWriter, r *http.Request) error { /* custom HTTP check */ return nil })
+sio.Bind(eio)
+mux.Handle("/socket.io", eio)
+mux.Handle("/socket.io/", eio)
+```
+
 ## Features
 
 ### Engine.IO v4 (`engineio`)
@@ -284,6 +331,7 @@ If `node`, `interop/js/node_modules`, or `redis-server` / `REDIS_URL` are not pr
 Runnable examples live in [`examples/`](examples/README.md):
 - [`examples/engineio`](examples/engineio/main.go) — Engine.IO v4 server
 - [`examples/chat`](examples/chat/main.go) — Socket.IO v5 chat server with rooms, ACKs, binary, and CSR
+- [`examples/http-server`](examples/http-server/main.go) — Sharing a standard `net/http` `http.ServeMux`, REST API, middleware, and graceful shutdown
 - [`examples/redis-cluster`](examples/redis-cluster/main.go) — Multi-node Socket.IO v5 cluster + standalone `ClusterEmitter` backed by Redis
 
 ## License

@@ -3,10 +3,12 @@ package socketio_test
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"time"
 
+	"github.com/Stevenhwang/go-socketio/engineio"
 	"github.com/Stevenhwang/go-socketio/socketio"
 	"github.com/coder/websocket"
 )
@@ -101,4 +103,58 @@ func ExampleNewClusterEmitter() {
 	}
 	fmt.Println("emitted via ClusterEmitter")
 	// Output: emitted via ClusterEmitter
+}
+
+func ExampleServer_netHTTP() {
+	sio := socketio.NewServer(socketio.Config{
+		Path:                 "/socket.io",
+		DisableTrailingSlash: true,
+	})
+	defer sio.Close()
+
+	sio.OnConnection(func(s *socketio.Socket) {
+		s.On("join", func(args []any, ack socketio.AckFunc) {
+			for _, a := range args {
+				if room, ok := a.(string); ok && room != "" {
+					_ = s.Join(room)
+				}
+			}
+			if ack != nil {
+				ack(s.Rooms())
+			}
+		})
+	})
+
+	// Share a single *http.Server and *http.ServeMux with REST endpoints.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("POST /api/notify", func(w http.ResponseWriter, r *http.Request) {
+		_ = sio.To("lobby").Emit("alert", "from-rest")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	// Register both "/socket.io" and "/socket.io/" to avoid ServeMux 301 redirects.
+	mux.Handle("/socket.io", sio)
+	mux.Handle("/socket.io/", sio)
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// Verify REST endpoint and Socket.IO handshake work together on the same http.Server.
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		panic(err)
+	}
+	buf := make([]byte, 2)
+	_, _ = resp.Body.Read(buf)
+	resp.Body.Close()
+
+	// Also demonstrates Bind(engineio.Server) when custom Engine.IO middleware is desired.
+	eio := engineio.NewServer(engineio.Config{Path: "/realtime"})
+	bound := socketio.NewServer(socketio.Config{}).Bind(eio)
+	defer bound.Close()
+
+	fmt.Printf("health=%s boundPath=%s\n", string(buf), bound.Path())
+	// Output: health=ok boundPath=/realtime
 }

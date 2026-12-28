@@ -18,7 +18,20 @@ go run ./examples/engineio -addr :3001
 go run ./examples/chat -addr :3000 -token secret
 ```
 
-## 3. Redis 多节点集群与独立发射器（`examples/redis-cluster`）
+## 3. 与标准库 `net/http` 共享端口和 REST API（`examples/http-server`）
+
+演示将 Socket.IO v5 挂载到 Go 标准库 `http.ServeMux`，与 REST 接口、HTTP 中间件和优雅停机共享同一个 `http.Server`：
+
+```bash
+go run ./examples/http-server -addr :8080
+
+curl http://localhost:8080/healthz
+curl -X POST http://localhost:8080/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"room":"lobby","event":"alert","message":"hello from REST"}'
+```
+
+## 4. Redis 多节点集群与独立发射器（`examples/redis-cluster`）
 
 启动两个通过 Redis 互联的 Go 节点（Redis 7.0+ 集群环境可加 `-sharded` 启用 `SPUBLISH`/`SSUBSCRIBE`）：
 

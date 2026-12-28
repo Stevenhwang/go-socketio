@@ -223,6 +223,53 @@ _ = emitter.To("room-1").Emit("notification", map[string]any{"title": "Hello"})
 _ = emitter.ServerSideEmit("reload-config", "v2")
 ```
 
+### 与标准库 `net/http` 共享端口（`http.ServeMux`）
+
+`*engineio.Server` 与 `*socketio.Server` 均实现了 `http.Handler`，可直接挂载到 Go 标准库 `http.ServeMux`（以及 `chi`、`gin` 等兼容 `http.Handler` 的路由）：
+
+```go
+mux := http.NewServeMux()
+
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+})
+
+// 直接在普通 HTTP REST 接口中向 Socket.IO 房间推送实时事件。
+mux.HandleFunc("POST /api/notify", func(w http.ResponseWriter, r *http.Request) {
+	_ = sio.To("lobby").Emit("alert", "hello from REST")
+	w.WriteHeader(http.StatusAccepted)
+})
+
+// 在 socketio.Config 中设置 DisableTrailingSlash: true，并同时注册 "/socket.io" 和 "/socket.io/"，
+// 使客户端无论连接 /socket.io 还是 /socket.io/ 都不会触发 Go ServeMux 的 301 重定向。
+// （保持默认 DisableTrailingSlash: false 时，客户端连接 /socket.io/ 并只注册 mux.Handle("/socket.io/", sio) 即可。）
+mux.Handle("/socket.io", sio)
+mux.Handle("/socket.io/", sio)
+
+// 可选：通过 http.StripPrefix 挂载到自定义前缀路径：
+//   mux.Handle("/ws/", http.StripPrefix("/ws", sio))
+// （客户端连接时设置 { path: "/ws/socket.io" }）
+
+httpSrv := &http.Server{Addr: ":8080", Handler: mux}
+
+// 自建 *http.Server 时的优雅停机：先关闭 Socket.IO，再关闭 HTTP Server。
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = sio.Shutdown(ctx)
+_ = httpSrv.Shutdown(ctx)
+```
+
+如需自定义 Engine.IO 中间件或响应头钩子，可通过 `sio.Bind(eio)` 绑定显式的 `*engineio.Server`：
+
+```go
+eio := engineio.NewServer(engineio.Config{Path: "/socket.io"})
+eio.Use(func(w http.ResponseWriter, r *http.Request) error { /* 自定义校验 */ return nil })
+sio.Bind(eio)
+mux.Handle("/socket.io", eio)
+mux.Handle("/socket.io/", eio)
+```
+
 ## 功能特性
 
 ### Engine.IO v4 (`engineio`)
@@ -284,6 +331,7 @@ go vet ./...
 完整可运行代码位于 [`examples/`](examples/README.zh-CN.md)：
 - [`examples/engineio`](examples/engineio/main.go) — Engine.IO v4 服务端
 - [`examples/chat`](examples/chat/main.go) — Socket.IO v5 聊天室服务端（房间、ACK、二进制、CSR）
+- [`examples/http-server`](examples/http-server/main.go) — 与标准库 `net/http` 的 `http.ServeMux`、REST API、中间件及优雅停机共享端口
 - [`examples/redis-cluster`](examples/redis-cluster/main.go) — 基于 Redis 的 Socket.IO v5 多节点集群与独立 `ClusterEmitter`
 
 ## 许可证

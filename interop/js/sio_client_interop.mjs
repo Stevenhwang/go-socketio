@@ -687,5 +687,55 @@ await (async () => {
     });
   });
 
+  // 8. Integration with standard Go net/http (http.ServeMux, REST API, StripPrefix, Bind(eio), middleware)
+  await describe("Socket.IO official client: net/http ServeMux, REST API, StripPrefix & Bind(eio)", async () => {
+    await it("shares one http.Server with REST /healthz, /api/notify, HTTP middleware, /socket.io (with & without trailing slash), StripPrefix /ws, and Bind(eio) /bound", async () => {
+      // 1. REST endpoint works on the same port.
+      const healthResp = await fetch(`${cfg.netHttpUrl}/healthz`);
+      assert.equal(healthResp.status, 200);
+      assert.equal(await healthResp.text(), "ok");
+
+      // 2. Connect official socket.io-client WITHOUT trailing slash (/socket.io) AND WITH trailing slash (/socket.io/).
+      const sNoSlash = await connectSIO(cfg.netHttpUrl, "/", { path: "/socket.io", addTrailingSlash: false, transports: ["websocket"] });
+      const sWithSlash = await connectSIO(cfg.netHttpUrl, "/", { path: "/socket.io/", transports: ["websocket"] });
+      try {
+        const [info1] = await emitAck(sNoSlash, "join", "lobby");
+        assert.equal(info1.user, "http-middleware-user");
+        assert.ok(info1.rooms.includes("lobby"));
+
+        const [info2] = await emitAck(sWithSlash, "join", "lobby");
+        assert.equal(info2.user, "http-middleware-user");
+        assert.ok(info2.rooms.includes("lobby"));
+
+        // REST POST /api/notify broadcasts into room "lobby" -> both official JS clients receive it!
+        const alert1P = onceEvent(sNoSlash, "alert");
+        const alert2P = onceEvent(sWithSlash, "alert");
+        const notifyResp = await fetch(`${cfg.netHttpUrl}/api/notify?room=lobby`, { method: "POST" });
+        assert.equal(notifyResp.status, 202);
+        assert.equal((await alert1P)[0], "from-rest");
+        assert.equal((await alert2P)[0], "from-rest");
+      } finally {
+        sNoSlash.disconnect();
+        sWithSlash.disconnect();
+      }
+
+      // 3. Mounted under a sub-prefix via http.StripPrefix("/ws", sio) -> { path: "/ws/socket.io" }.
+      await withSIO(cfg.netHttpUrl, "/", { path: "/ws/socket.io", transports: ["websocket"] }, async (sWs) => {
+        const [info] = await emitAck(sWs, "join", "ws-room");
+        assert.equal(info.user, "http-middleware-user");
+        const alertP = onceEvent(sWs, "alert");
+        const notifyResp = await fetch(`${cfg.netHttpUrl}/api/notify?room=ws-room`, { method: "POST" });
+        assert.equal(notifyResp.status, 202);
+        assert.equal((await alertP)[0], "from-rest");
+      });
+
+      // 4. Explicit sio.Bind(eio) mounted directly on http.ServeMux at "/bound".
+      await withSIO(cfg.netHttpUrl, "/", { path: "/bound", transports: ["websocket"] }, async (sBound) => {
+        const [who] = await emitAck(sBound, "whoami");
+        assert.equal(who, "bound-eio");
+      });
+    });
+  });
+
   summary();
 })();

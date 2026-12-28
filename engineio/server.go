@@ -481,9 +481,18 @@ func isValidWebSocketUpgradeRequest(r *http.Request) bool {
 // matching official Server.attach / handleRequest / handleUpgrade (engine.io/lib/server.ts:814-1037).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Path matching (server.ts:989-992): exact prefix check on RequestURI runs BEFORE CORS and middlewares.
-	if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
-		http.NotFound(w, r)
-		return
+	// When DisableTrailingSlash is true (s.Path() has no trailing '/'), match exact path with or without '/'.
+	if strings.HasSuffix(s.Path(), "/") {
+		if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
+			http.NotFound(w, r)
+			return
+		}
+	} else {
+		trimmed := s.Path()
+		if r.URL.Path != trimmed && r.URL.Path != trimmed+"/" {
+			http.NotFound(w, r)
+			return
+		}
 	}
 
 	// Reject requests after Server.Close()/Shutdown() instead of processing handshakes.

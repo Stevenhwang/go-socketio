@@ -27,6 +27,7 @@ type sioServerInfo struct {
 	CSRRunMWURL      string `json:"csrRunMwUrl"`
 	RejectAllowURL   string `json:"rejectAllowUrl"`
 	ProtocolCheckURL string `json:"protocolCheckUrl"`
+	NetHTTPURL       string `json:"netHttpUrl"`
 }
 
 func registerInteractiveNamespace(nsp *socketio.Namespace) {
@@ -664,6 +665,81 @@ func TestInteropOfficialSocketIOClient(t *testing.T) {
 	tsProto := httptest.NewServer(srvProto)
 	defer tsProto.Close()
 
+	// 10. Shared net/http ServeMux server: REST API + direct ServeHTTP (/socket.io & /socket.io/)
+	//     + http.StripPrefix (/ws/) + Bind(engineio.Server) (/bound) + HTTP middleware.
+	sioHTTP := socketio.NewServer(socketio.Config{
+		Path:                 "/socket.io",
+		DisableTrailingSlash: true,
+		PingInterval:         15 * time.Second,
+		PingTimeout:          10 * time.Second,
+	})
+	defer sioHTTP.Close()
+	sioHTTP.OnConnection(func(s *socketio.Socket) {
+		s.On("join", func(args []any, ack socketio.AckFunc) {
+			for _, a := range args {
+				if r, ok := a.(string); ok && r != "" {
+					_ = s.Join(r)
+				}
+			}
+			if ack != nil {
+				ack(map[string]any{
+					"rooms": s.Rooms(),
+					"user":  s.Handshake().Headers.Get("X-User-ID"),
+				})
+			}
+		})
+	})
+
+	eioBound := engineio.NewServer(engineio.Config{
+		Path:         "/bound",
+		PingInterval: 15 * time.Second,
+		PingTimeout:  10 * time.Second,
+	})
+	sioBound := socketio.NewServer(socketio.Config{}).Bind(eioBound)
+	defer sioBound.Close()
+	sioBound.OnConnection(func(s *socketio.Socket) {
+		s.On("whoami", func(_ []any, ack socketio.AckFunc) {
+			if ack != nil {
+				ack("bound-eio")
+			}
+		})
+	})
+
+	httpMux := http.NewServeMux()
+	httpMux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	httpMux.HandleFunc("POST /api/notify", func(w http.ResponseWriter, r *http.Request) {
+		room := r.URL.Query().Get("room")
+		if room == "" {
+			room = "lobby"
+		}
+		_ = sioHTTP.To(room).Emit("alert", "from-rest")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	// Direct ServeHTTP on both /socket.io and /socket.io/ (with DisableTrailingSlash: true, no 301 redirect).
+	httpMux.Handle("/socket.io", sioHTTP)
+	httpMux.Handle("/socket.io/", sioHTTP)
+	// Sub-path mounting via http.StripPrefix -> clients use { path: "/ws/socket.io" }.
+	httpMux.Handle("/ws/", http.StripPrefix("/ws", sioHTTP))
+	// Explicit Bind(engineio.Server) mounted directly on ServeMux -> clients use { path: "/bound" }.
+	httpMux.Handle("/bound", eioBound)
+	httpMux.Handle("/bound/", eioBound)
+
+	httpWrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-User-ID", "http-middleware-user")
+		httpMux.ServeHTTP(w, r)
+	})
+	tsNetHTTP := httptest.NewServer(httpWrapped)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = sioHTTP.Shutdown(ctx)
+		_ = sioBound.Shutdown(ctx)
+		tsNetHTTP.Close()
+	}()
+
 	_ = fmt.Sprint(mwDefault.Load(), mwRun.Load())
 
 	info := sioServerInfo{
@@ -677,6 +753,7 @@ func TestInteropOfficialSocketIOClient(t *testing.T) {
 		CSRRunMWURL:      tsCSRRunMW.URL,
 		RejectAllowURL:   tsRejectAllow.URL,
 		ProtocolCheckURL: tsProto.URL,
+		NetHTTPURL:       tsNetHTTP.URL,
 	}
 	raw, err := json.Marshal(info)
 	if err != nil {

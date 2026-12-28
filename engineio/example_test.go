@@ -70,3 +70,36 @@ func ExampleServer() {
 	fmt.Printf("protocol=%d upgrades=%v reply=%s\n", engineio.Protocol, open.Upgrades, string(pollBody))
 	// Output: protocol=4 upgrades=[websocket] reply=4echo: hello
 }
+
+func ExampleServer_netHTTP() {
+	srv := engineio.NewServer(engineio.Config{Path: "/engine.io"})
+	defer srv.Close()
+
+	srv.OnConnection = func(sock *engineio.Socket) {
+		sock.SetOnMessage(func(msg engineio.Message) {
+			if !msg.IsBinary {
+				sock.SendText(string(msg.Data))
+			}
+		})
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.Handle("/engine.io", srv)
+	mux.Handle("/engine.io/", srv)
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		panic(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	fmt.Printf("health=%s path=%s\n", string(body), srv.Path())
+	// Output: health=ok path=/engine.io/
+}

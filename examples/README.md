@@ -18,7 +18,20 @@ Demonstrates authentication middleware, rooms, broadcasting, bidirectional ACKs,
 go run ./examples/chat -addr :3000 -token secret
 ```
 
-## 3. Redis Multi-Node Cluster & Standalone Emitter (`examples/redis-cluster`)
+## 3. Sharing a `net/http` Server & REST API (`examples/http-server`)
+
+Demonstrates mounting Socket.IO v5 onto Go's standard `http.ServeMux` alongside REST API endpoints, HTTP middleware, `http.StripPrefix`, and coordinated graceful shutdown:
+
+```bash
+go run ./examples/http-server -addr :8080
+
+curl http://localhost:8080/healthz
+curl -X POST http://localhost:8080/api/notify \
+  -H 'Content-Type: application/json' \
+  -d '{"room":"lobby","event":"alert","message":"hello from REST"}'
+```
+
+## 4. Redis Multi-Node Cluster & Standalone Emitter (`examples/redis-cluster`)
 
 Start two Go nodes connected via Redis (add `-sharded` on Redis 7.0+ Cluster to enable `SPUBLISH`/`SSUBSCRIBE`):
 

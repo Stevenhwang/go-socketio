@@ -81,6 +81,24 @@ func TestPathMatchingAndTrailingSlash(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on /custom, got %d", resp.StatusCode)
 	}
+
+	// With DisableTrailingSlash: true, both /custom/ and /custom match, while /custom2 returns 404.
+	resp, err = http.Get(ts2.URL + "/custom/?EIO=4&transport=polling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /custom/, got %d", resp.StatusCode)
+	}
+	resp, err = http.Get(ts2.URL + "/custom2?EIO=4&transport=polling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on /custom2, got %d", resp.StatusCode)
+	}
 }
 
 func TestRejectEIO3AndInvalidRequests(t *testing.T) {
