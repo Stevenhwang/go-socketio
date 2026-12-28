@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/Stevenhwang/go-socketio/socketio"
@@ -145,6 +146,19 @@ type RedisSessionStore struct {
 	packetTTL  time.Duration
 	maxPackets int
 	opTimeout  time.Duration
+
+	closed         atomic.Bool
+	persistedCount atomic.Int64
+	recordedCount  atomic.Int64
+	restoredCount  atomic.Int64
+}
+
+// SessionStoreStats is a point-in-time operational snapshot of RedisSessionStore state.
+type SessionStoreStats struct {
+	Closed            bool
+	PersistedSessions int64
+	RecordedPackets   int64
+	RestoredSessions  int64
 }
 
 var _ socketio.SessionStore = (*RedisSessionStore)(nil)
@@ -167,9 +181,36 @@ func NewRedisSessionStore(client redis.UniversalClient, opts SessionStoreOptions
 	}, nil
 }
 
-// Close is a no-op provided for lifecycle symmetry; the caller owns the underlying Redis client.
+// Close marks this session store closed (subsequent operations return ErrStoreClosed).
+// It does NOT close the redis.UniversalClient passed to NewRedisSessionStore.
 func (s *RedisSessionStore) Close() error {
+	s.closed.Store(true)
 	return nil
+}
+
+// Ping verifies connectivity to the underlying Redis server (ideal for /readyz health checks).
+func (s *RedisSessionStore) Ping(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	opCtx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	return s.client.Ping(opCtx).Err()
+}
+
+// Stats returns a thread-safe point-in-time operational snapshot of this RedisSessionStore.
+func (s *RedisSessionStore) Stats() SessionStoreStats {
+	return SessionStoreStats{
+		Closed:            s.closed.Load(),
+		PersistedSessions: s.persistedCount.Load(),
+		RecordedPackets:   s.recordedCount.Load(),
+		RestoredSessions:  s.restoredCount.Load(),
+	}
 }
 
 // SessionKey returns the Redis key used to persist session pid in namespace nsp.
@@ -193,6 +234,9 @@ func (s *RedisSessionStore) PersistSession(ctx context.Context, nsp string, sess
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
 	}
 	if session.PID == "" {
 		return nil
@@ -229,7 +273,11 @@ func (s *RedisSessionStore) PersistSession(ctx context.Context, nsp string, sess
 	if err != nil {
 		return err
 	}
-	return s.client.Set(opCtx, key, raw, s.sessionTTL).Err()
+	if err := s.client.Set(opCtx, key, raw, s.sessionTTL).Err(); err != nil {
+		return err
+	}
+	s.persistedCount.Add(1)
+	return nil
 }
 
 // RecordPacket appends a broadcast packet under offset so disconnected clients can replay missed events.
@@ -246,6 +294,9 @@ func (s *RedisSessionStore) RecordPacket(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
 	}
 	if offset == "" {
 		return nil
@@ -292,7 +343,7 @@ func (s *RedisSessionStore) RecordPacket(
 	defer cancel()
 
 	listKey, hashKey := s.PacketKeys(nsp)
-	return recordPacketLua.Run(
+	if err := recordPacketLua.Run(
 		opCtx,
 		s.client,
 		[]string{listKey, hashKey},
@@ -300,7 +351,11 @@ func (s *RedisSessionStore) RecordPacket(
 		raw,
 		s.maxPackets,
 		effTTL.Milliseconds(),
-	).Err()
+	).Err(); err != nil {
+		return err
+	}
+	s.recordedCount.Add(1)
+	return nil
 }
 
 // RestoreSession restores session pid in namespace nsp and replays all non-expired missed packets
@@ -316,6 +371,9 @@ func (s *RedisSessionStore) RestoreSession(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
 	}
 	if pid == "" || offset == "" {
 		return nil, nil
@@ -390,6 +448,7 @@ func (s *RedisSessionStore) RestoreSession(
 		}
 	}
 
+	s.restoredCount.Add(1)
 	return &socketio.Session{
 		SID:           rec.SID,
 		PID:           rec.PID,

@@ -723,6 +723,20 @@ func TestInteropOfficialSocketIOClient(t *testing.T) {
 	httpMux.Handle("/socket.io/", sioHTTP)
 	// Sub-path mounting via http.StripPrefix -> clients use { path: "/ws/socket.io" }.
 	httpMux.Handle("/ws/", http.StripPrefix("/ws", sioHTTP))
+	// Native IgnorePath: true + http.StripPrefix -> clients use { path: "/stripped/socket.io" } (or any subpath).
+	sioIgnorePath := socketio.NewServer(socketio.Config{
+		IgnorePath:   true,
+		PingInterval: 15 * time.Second,
+		PingTimeout:  10 * time.Second,
+	})
+	sioIgnorePath.OnConnection(func(s *socketio.Socket) {
+		s.On("ping-strip", func(args []any, ack socketio.AckFunc) {
+			if ack != nil {
+				ack(append([]any{"ignored-path-ok"}, args...)...)
+			}
+		})
+	})
+	httpMux.Handle("/stripped/", http.StripPrefix("/stripped", sioIgnorePath))
 	// Explicit Bind(engineio.Server) mounted directly on ServeMux -> clients use { path: "/bound" }.
 	httpMux.Handle("/bound", eioBound)
 	httpMux.Handle("/bound/", eioBound)
@@ -736,6 +750,7 @@ func TestInteropOfficialSocketIOClient(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = sioHTTP.Shutdown(ctx)
+		_ = sioIgnorePath.Shutdown(ctx)
 		_ = sioBound.Shutdown(ctx)
 		tsNetHTTP.Close()
 	}()

@@ -250,8 +250,10 @@ mux.Handle("/socket.io", sio)
 mux.Handle("/socket.io/", sio)
 
 // Optional: mount under a custom prefix using http.StripPrefix:
-//   mux.Handle("/ws/", http.StripPrefix("/ws", sio))
-// (clients then connect with { path: "/ws/socket.io" })
+//   Option 1 (with IgnorePath: true in socketio.Config):
+//     mux.Handle("/ws/", http.StripPrefix("/ws", sio)) // accepts any stripped subpath
+//   Option 2 (keeping default Path: "/socket.io"):
+//     mux.Handle("/ws/", http.StripPrefix("/ws", sio)) // clients connect with { path: "/ws/socket.io" }
 
 httpSrv := &http.Server{Addr: ":8080", Handler: mux}
 
@@ -278,25 +280,25 @@ mux.Handle("/socket.io/", eio)
 - HTTP long-polling and WebSocket transports, seamless polling-to-WebSocket upgrade, `DisableUpgrades`, `tryAllTransports` (client-side compatible)
 - Text and binary packets (`ArrayBuffer` / `Buffer` and base64 `b...` fallback), RS `0x1e` payload framing, `InitialPacket`
 - Heartbeat (`PingInterval` / `PingTimeout`) with single-refresh semantics, orderly and forced close, `connectTimeout`
-- Express `cors` v2.8.5-compatible CORS headers & `OPTIONS` preflight, `CookieConfig` handshake cookies
+- Express `cors` v2.8.5-compatible CORS headers & `OPTIONS` preflight (plus optional `CORS.EnforceOrigin` to reject disallowed origins on HTTP & WS upgrades against CSWSH), `CookieConfig` handshake cookies
 - HTTP long-polling `gzip` / `deflate` compression and RFC 7692 WebSocket `permessage-deflate`
-- `MaxHTTPBufferSize` (HTTP `413` flush & WS RFC 6455 `1009` close code), `MaxBufferedChunks`, `HTTPRequestBodyTimeout`, `AllowRequest`, server middlewares
+- `MaxHTTPBufferSize` (HTTP `413` flush & WS RFC 6455 `1009` close code), `MaxBufferedChunks`, `HTTPRequestBodyTimeout`, `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath` (for `http.StripPrefix`), `AllowRequest`, server middlewares
 - Pluggable `Transport` interface (`TransportCallbackSetter` / `TransportSIDSetter`)
 
 ### Socket.IO v5 (`socketio`)
-- Full Socket.IO v5 wire protocol (`0`..`6`), binary attachments (`BINARY_EVENT` / `BINARY_ACK`) including nested structs, slices, and maps, custom `Replacer` / `Reviver`, configurable decoder limits
+- Full Socket.IO v5 wire protocol (`0`..`6`), binary attachments (`BINARY_EVENT` / `BINARY_ACK`) including nested structs, slices, and maps, custom `Replacer` / `Reviver`, configurable decoder limits, runtime `SetParser`
 - Static namespaces (`Of`), dynamic parent namespaces (`OfRegexp`, `OfFunc`, `OfFuncAsync`, `CleanupEmptyChildNamespaces`), namespace & per-event middlewares, structured `ConnectError` with `.Data`
 - Rooms (`Join`, `Leave`, `Rooms`), `BroadcastOperator` (`To`, `In`, `Except`, `Compress`, `Volatile`, `Local`, `Timeout`), `FetchSockets` & `RemoteSocket`
-- Bidirectional acknowledgements (`AckFunc`, `EmitWithAck`, `EmitWithAckArgs`, broadcast `EmitWithAck`), per-socket FIFO dispatch with deadlock-free in-handler `EmitWithAck`
-- `ServerSideEmit` / `ServerSideEmitWithAck`, typed event listeners (`On`, `Once`, `Off`, `PrependListener`, `OnAny`, `OnAnyOutgoing`, `Socket.Emitter()` immutable fluent API)
-- Connection State Recovery (`RecoveryConfig`, `SessionAwareAdapter`, `SkipMiddlewares`) with automatic missed packet replay
+- Bidirectional acknowledgements (`AckFunc`, `EmitWithAck`, `EmitWithAckArgs`, broadcast `EmitWithAck`), Go generics helpers (`EmitWithAckAs[T]`, `EmitWithAckArgsAs[T]`, `SocketDataAs[T]`, `RemoteSocketDataAs[T]`), per-socket FIFO dispatch with deadlock-free in-handler `EmitWithAck`
+- `ServerSideEmit` / `ServerSideEmitWithAck`, typed event listeners (`On`, `Once`, `Off`, `PrependListener`, `OnAny`, `OnAnyOutgoing`, `Socket.Emitter()` immutable fluent API), `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath`
+- Connection State Recovery (`RecoveryConfig`, `SessionAwareAdapter`, `SkipMiddlewares`, bounded `MaxPacketsPerNamespace`) with automatic missed packet replay
 
 ### Cluster & Redis (`socketio` + `redisbus`)
 - `ClusterAdapterWithHeartbeat`: node discovery (`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + expiry), cross-node broadcasting, `EmitWithAck`, `SocketsJoin` / `SocketsLeave` / `DisconnectSockets`, `FetchSockets`, `ServerSideEmit` / `ServerSideEmitWithAck`
 - Standalone `ClusterEmitter` (no `socketio.Server` required)
 - `InMemoryClusterBus` (zero-dependency, zero-value safe, per-subscriber FIFO async delivery) for tests and single-process multi-instance setups
-- `redisbus.PubSubBus`: works with standalone Redis, Sentinel (`FailoverClient`), and Redis Cluster (`ClusterClient`) via a single `redis.UniversalClient`; supports RESP2 & RESP3, optional Redis 7.0+ Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`) with slot-safe per-UID response channels, synchronous subscribe confirmation, FIFO delivery, and exponential-backoff auto-reconnect
-- `redisbus.RedisSessionStore`: cross-node Connection State Recovery backed by Redis, using namespace-scoped Redis Cluster hash tags, idempotent Lua packet storage, TTL expiry, `MaxPacketsPerNamespace` trimming, and binary-safe session/packet encoding
+- `redisbus.PubSubBus`: works with standalone Redis, Sentinel (`FailoverClient`), and Redis Cluster (`ClusterClient`) via a single `redis.UniversalClient`; supports RESP2 & RESP3, optional Redis 7.0+ Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`) with slot-safe per-UID response channels, synchronous subscribe confirmation, FIFO delivery, exponential-backoff auto-reconnect, plus `Ping(ctx)` health check and `Stats()` snapshot
+- `redisbus.RedisSessionStore`: cross-node Connection State Recovery backed by Redis, using namespace-scoped Redis Cluster hash tags, idempotent Lua packet storage, TTL expiry, `MaxPacketsPerNamespace` trimming, binary-safe session/packet encoding, `Ping(ctx)` health check, and `Stats()` counters
 
 ## Intentional Scope Decisions
 

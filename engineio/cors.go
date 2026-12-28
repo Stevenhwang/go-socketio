@@ -19,20 +19,32 @@ type CORSConfig struct {
 	ExposeHeaders    []string
 	AllowCredentials bool
 	MaxAge           time.Duration
+	// EnforceOrigin, when true alongside a non-empty Origin header that does not match
+	// AllowOrigins, rejects the HTTP/WebSocket request immediately with 403 Forbidden
+	// (including WebSocket upgrades, protecting against Cross-Site WebSocket Hijacking).
+	// Defaults to false to match official Engine.IO CORS behavior (header-only omission).
+	EnforceOrigin bool
 }
 
 // applyCORS writes CORS response headers for w and r according to cfg (matching Express cors v2.8.5).
 // It returns true when r is a CORS OPTIONS preflight request that has been handled
 // and should terminate with http.StatusNoContent (204).
 func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPreflight bool) {
+	preflight, _ := applyCORSChecked(w, r, cfg)
+	return preflight
+}
+
+// applyCORSChecked writes CORS response headers and also reports whether EnforceOrigin
+// rejected a disallowed Origin header.
+func applyCORSChecked(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPreflight bool, originRejected bool) {
 	if cfg == nil {
-		return false
+		return false, false
 	}
 
 	origin := r.Header.Get("Origin")
 	// Express cors v2.8.5: requests without an Origin header are not CORS requests.
 	if origin == "" {
-		return false
+		return false, false
 	}
 
 	allowOrigins := cfg.AllowOrigins
@@ -67,10 +79,14 @@ func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPrefl
 		}
 	}
 
+	if !allowed && cfg.EnforceOrigin {
+		return false, true
+	}
+
 	if r.Method == http.MethodOptions && (origin != "" || r.Header.Get("Access-Control-Request-Method") != "") {
 		// Disallowed Origin omits Allow-Methods / Allow-Headers (Vary: Origin is set above).
 		if !allowed {
-			return true
+			return true, false
 		}
 		methods := cfg.AllowMethods
 		if len(methods) == 0 {
@@ -90,10 +106,19 @@ func applyCORS(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (isPrefl
 			secs := max(1, int(cfg.MaxAge.Seconds()))
 			h.Set("Access-Control-Max-Age", strconv.Itoa(secs))
 		}
-		return true
+		return true, false
 	}
 
-	return false
+	return false, false
+}
+
+func abortOriginRejected(w http.ResponseWriter, isUpgrade bool, origin string) {
+	errCtx := map[string]any{"name": "INVALID_ORIGIN", "origin": origin}
+	if isUpgrade {
+		abortUpgrade(w, ErrCodeForbidden, errCtx)
+		return
+	}
+	abortRequest(w, ErrCodeForbidden, errCtx)
 }
 
 func hasInvalidOriginChars(origin string) bool {

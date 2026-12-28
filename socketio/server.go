@@ -23,6 +23,8 @@ const (
 	defaultPath                = "/socket.io"
 	defaultConnectTimeout      = 45 * time.Second
 	defaultRecoveryMaxDuration = 2 * time.Minute
+	defaultRecoveryMaxPackets  = 1000
+	defaultReadHeaderTimeout   = 10 * time.Second
 )
 
 // AdapterFactory creates an Adapter bound to a Namespace (matching official AdapterConstructor, index.ts:73).
@@ -33,6 +35,9 @@ type RecoveryConfig struct {
 	Enabled                  bool
 	MaxDisconnectionDuration time.Duration // 0 defaults to 2m; negative (e.g. -1) clamps to 0 (immediate expiry)
 	SkipMiddlewares          *bool         // default: true when nil
+	// MaxPacketsPerNamespace caps in-memory broadcast packets retained by SessionAwareAdapter
+	// for Connection State Recovery replay (0 defaults to 1000; negative disables trimming).
+	MaxPacketsPerNamespace int
 }
 
 // CORSConfig mirrors engineio.CORSConfig so callers only need to import package socketio.
@@ -51,6 +56,8 @@ type Config struct {
 	MaxHTTPBufferSize        int64         // default: 1_000_000
 	MaxBufferedChunks        int           // default: 10_000
 	HTTPRequestBodyTimeout   time.Duration // default: 30s
+	ReadHeaderTimeout        time.Duration // used by ListenAndServe / ListenAndServeTLS: 0 defaults to 10s; negative disables
+	IdleTimeout              time.Duration // used by ListenAndServe / ListenAndServeTLS: 0 uses net/http default; negative clamps to 0
 	Transports               []string      // default: ["polling", "websocket"]
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
@@ -58,6 +65,7 @@ type Config struct {
 	HTTPCompressionLevel     *int
 	PerMessageDeflate        *engineio.PerMessageDeflateConfig
 	InitialPacket            *engineio.Message
+	IgnorePath               bool // when true, ServeHTTP skips Path matching (ideal with http.StripPrefix)
 	DisableTrailingSlash     bool
 	DisableDestroyUpgrade    bool
 	DestroyUpgradeTimeout    time.Duration
@@ -84,13 +92,16 @@ type parentNspEntry struct {
 
 // Server translates official Socket.IO Server (socket.io/packages/socket.io/lib/index.ts:159-1219).
 type Server struct {
-	cfg         Config
-	pathVal     string
-	connectTO   time.Duration
-	skipRecMW   bool
-	logger      *slog.Logger
-	parser      Parser
-	decoderOpts DecoderOptions
+	cfg               Config
+	pathVal           string
+	ignorePath        bool
+	readHeaderTimeout time.Duration
+	idleTimeout       time.Duration
+	connectTO         time.Duration
+	skipRecMW         bool
+	logger            *slog.Logger
+	parser            Parser
+	decoderOpts       DecoderOptions
 
 	adapterMu   sync.RWMutex
 	adapterFac  AdapterFactory
@@ -154,14 +165,30 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 		} else if cfg.ConnectionStateRecovery.MaxDisconnectionDuration < 0 {
 			cfg.ConnectionStateRecovery.MaxDisconnectionDuration = 0
 		}
+		if cfg.ConnectionStateRecovery.MaxPacketsPerNamespace == 0 {
+			cfg.ConnectionStateRecovery.MaxPacketsPerNamespace = defaultRecoveryMaxPackets
+		}
+	}
+
+	readHeaderTO := cfg.ReadHeaderTimeout
+	if readHeaderTO < 0 {
+		readHeaderTO = 0
+	} else if readHeaderTO == 0 {
+		readHeaderTO = defaultReadHeaderTimeout
+	}
+	if cfg.IdleTimeout < 0 {
+		cfg.IdleTimeout = 0
 	}
 
 	adapterFac := cfg.Adapter
 	if adapterFac == nil {
 		if cfg.ConnectionStateRecovery.Enabled {
 			maxDur := cfg.ConnectionStateRecovery.MaxDisconnectionDuration
+			maxPkts := cfg.ConnectionStateRecovery.MaxPacketsPerNamespace
 			adapterFac = func(nsp *Namespace) Adapter {
-				return NewSessionAwareAdapter(nsp, maxDur)
+				ad := NewSessionAwareAdapter(nsp, maxDur)
+				ad.SetMaxPacketsPerNamespace(maxPkts)
+				return ad
 			}
 		} else {
 			adapterFac = func(nsp *Namespace) Adapter {
@@ -180,15 +207,18 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:         cfg,
-		pathVal:     cfg.Path,
-		connectTO:   connectTO,
-		skipRecMW:   skipMW,
-		logger:      logger,
-		parser:      parser,
-		decoderOpts: cfg.DecoderOptions,
-		adapterFac:  adapterFac,
-		nsps:        make(map[string]*Namespace),
+		cfg:               cfg,
+		pathVal:           cfg.Path,
+		ignorePath:        cfg.IgnorePath,
+		readHeaderTimeout: readHeaderTO,
+		idleTimeout:       cfg.IdleTimeout,
+		connectTO:         connectTO,
+		skipRecMW:         skipMW,
+		logger:            logger,
+		parser:            parser,
+		decoderOpts:       cfg.DecoderOptions,
+		adapterFac:        adapterFac,
+		nsps:              make(map[string]*Namespace),
 	}
 
 	if createRoot {
@@ -231,10 +261,25 @@ func (s *Server) AdapterFactory() AdapterFactory {
 
 // Parser returns the Parser configured on this server (defaulting to DefaultParser{}).
 func (s *Server) Parser() Parser {
-	if s.parser == nil {
+	s.mu.RLock()
+	p := s.parser
+	s.mu.RUnlock()
+	if p == nil {
 		return DefaultParser{}
 	}
-	return s.parser
+	return p
+}
+
+// SetParser updates the Socket.IO parser used by this server and its namespaces.
+// Passing nil resets the parser to DefaultParser{}.
+func (s *Server) SetParser(p Parser) {
+	s.mu.Lock()
+	if p == nil {
+		s.parser = DefaultParser{}
+	} else {
+		s.parser = p
+	}
+	s.mu.Unlock()
 }
 
 // InitError returns any adapter initialization error recorded during startup or namespace creation.
@@ -430,12 +475,15 @@ func (s *Server) ensureEngine() *engineio.Server {
 func (s *Server) engineConfigLocked() engineio.Config {
 	return engineio.Config{
 		Path:                     s.pathVal,
+		IgnorePath:               s.ignorePath,
 		PingTimeout:              s.cfg.PingTimeout,
 		PingInterval:             s.cfg.PingInterval,
 		UpgradeTimeout:           s.cfg.UpgradeTimeout,
 		MaxHTTPBufferSize:        s.cfg.MaxHTTPBufferSize,
 		MaxBufferedChunks:        s.cfg.MaxBufferedChunks,
 		HTTPRequestBodyTimeout:   s.cfg.HTTPRequestBodyTimeout,
+		ReadHeaderTimeout:        s.readHeaderTimeout,
+		IdleTimeout:              s.idleTimeout,
 		Transports:               s.cfg.Transports,
 		DisableUpgrades:          s.cfg.DisableUpgrades,
 		DisableHTTPCompression:   s.cfg.DisableHTTPCompression,
@@ -460,18 +508,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListenAndServe starts an http.Server bound to addr serving this Socket.IO server.
+// ReadHeaderTimeout defaults to 10s unless overridden via Config.ReadHeaderTimeout.
 func (s *Server) ListenAndServe(addr string) error {
-	eio := s.ensureEngine()
+	_ = s.ensureEngine()
+	s.mu.RLock()
+	rht := s.readHeaderTimeout
+	idle := s.idleTimeout
+	s.mu.RUnlock()
 	httpSrv := &http.Server{
-		Addr:    addr,
-		Handler: s,
+		Addr:              addr,
+		Handler:           s,
+		ReadHeaderTimeout: rht,
+		IdleTimeout:       idle,
 	}
 	s.mu.Lock()
 	s.httpServer = httpSrv
 	s.mu.Unlock()
 
 	err := httpSrv.ListenAndServe()
-	_ = eio
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -479,11 +533,18 @@ func (s *Server) ListenAndServe(addr string) error {
 }
 
 // ListenAndServeTLS starts an HTTPS http.Server bound to addr serving this Socket.IO server.
+// ReadHeaderTimeout defaults to 10s unless overridden via Config.ReadHeaderTimeout.
 func (s *Server) ListenAndServeTLS(addr, certFile, keyFile string) error {
 	_ = s.ensureEngine()
+	s.mu.RLock()
+	rht := s.readHeaderTimeout
+	idle := s.idleTimeout
+	s.mu.RUnlock()
 	httpSrv := &http.Server{
-		Addr:    addr,
-		Handler: s,
+		Addr:              addr,
+		Handler:           s,
+		ReadHeaderTimeout: rht,
+		IdleTimeout:       idle,
 	}
 	s.mu.Lock()
 	s.httpServer = httpSrv

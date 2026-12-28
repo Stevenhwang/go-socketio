@@ -729,6 +729,13 @@ await (async () => {
         assert.equal((await alertP)[0], "from-rest");
       });
 
+      // 3b. Mounted via http.StripPrefix("/stripped", sioIgnorePath) with IgnorePath: true -> { path: "/stripped/socket.io" }.
+      await withSIO(cfg.netHttpUrl, "/", { path: "/stripped/socket.io", transports: ["websocket"] }, async (sStrip) => {
+        const [tag, payload] = await emitAck(sStrip, "ping-strip", "js-client");
+        assert.equal(tag, "ignored-path-ok");
+        assert.equal(payload, "js-client");
+      });
+
       // 4. Explicit sio.Bind(eio) mounted directly on http.ServeMux at "/bound".
       await withSIO(cfg.netHttpUrl, "/", { path: "/bound", transports: ["websocket"] }, async (sBound) => {
         const [who] = await emitAck(sBound, "whoami");

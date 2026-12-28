@@ -17,6 +17,9 @@ import (
 // ErrBusClosed is returned when an operation is invoked on a closed PubSubBus.
 var ErrBusClosed = errors.New("redisbus: bus closed")
 
+// ErrStoreClosed is returned when an operation is invoked on a closed RedisSessionStore.
+var ErrStoreClosed = errors.New("redisbus: session store closed")
+
 // ErrNilClient is returned when constructing a bus or store with a nil Redis client.
 var ErrNilClient = errors.New("redisbus: nil redis client")
 
@@ -171,6 +174,19 @@ type PubSubBus struct {
 	sharedLoop  *subLoop                       // non-sharded mode: single PubSub for main + all resp channels
 	mainLoop    *subLoop                       // sharded mode: PubSub for mainChannel only
 	respLoops   map[socketio.ServerID]*subLoop // sharded mode: dedicated PubSub per node UID's resp channel
+
+	reconnectCount atomic.Int64
+	errorCount     atomic.Int64
+}
+
+// BusStats is a point-in-time operational snapshot of PubSubBus state.
+type BusStats struct {
+	Closed        bool
+	ShardedPubSub bool
+	Subscribers   int
+	TrackedUIDs   int
+	Reconnects    int64
+	Errors        int64
 }
 
 var _ socketio.ClusterBus = (*PubSubBus)(nil)
@@ -490,10 +506,42 @@ func (b *PubSubBus) withTimeout(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(ctx, b.opts.PublishTimeout)
 }
 
+// Ping verifies connectivity to the underlying Redis server (ideal for /readyz health checks).
+func (b *PubSubBus) Ping(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if b.closed.Load() {
+		return ErrBusClosed
+	}
+	pingCtx, cancel := b.withTimeout(ctx)
+	defer cancel()
+	return b.client.Ping(pingCtx).Err()
+}
+
+// Stats returns a thread-safe point-in-time operational snapshot of this PubSubBus.
+func (b *PubSubBus) Stats() BusStats {
+	b.subMu.Lock()
+	subs := len(b.subscribers)
+	uids := len(b.uidCounts)
+	b.subMu.Unlock()
+	return BusStats{
+		Closed:        b.closed.Load(),
+		ShardedPubSub: b.opts.ShardedPubSub,
+		Subscribers:   subs,
+		TrackedUIDs:   uids,
+		Reconnects:    b.reconnectCount.Load(),
+		Errors:        b.errorCount.Load(),
+	}
+}
+
 func (b *PubSubBus) reportError(err error) {
 	if err == nil {
 		return
 	}
+	b.errorCount.Add(1)
 	if b.opts.Logger != nil {
 		b.opts.Logger.Debug("socketio redisbus error", "err", err)
 	}
@@ -774,6 +822,7 @@ func (b *PubSubBus) runSubLoop(loop *subLoop) {
 					}
 				}
 				backoff = b.opts.MinReconnectBackoff
+				b.reconnectCount.Add(1)
 				reconnected = true
 			}
 			continue

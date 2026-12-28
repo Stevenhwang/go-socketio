@@ -24,7 +24,8 @@ func Listen(addr string, cfg Config) (*Server, *http.Server) {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           srv,
-		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadHeaderTimeout: srv.readHeaderTimeout,
+		IdleTimeout:       srv.idleTimeout,
 	}
 	srv.mu.Lock()
 	srv.httpServer = httpSrv
@@ -32,7 +33,9 @@ func Listen(addr string, cfg Config) (*Server, *http.Server) {
 	return srv, httpSrv
 }
 
-// ListenAndServe creates a new Engine.IO v4 Server, binds an http.Server to addr, and serves requests.
+// ListenAndServe creates a new Engine.IO v4 Server, binds an http.Server to addr, and blocks serving requests
+// until the server stops. To retain a *Server handle for graceful Shutdown/Close, call NewServer(cfg) followed by
+// srv.ListenAndServe(addr) (or Listen(addr, cfg)).
 func ListenAndServe(addr string, cfg Config) (*Server, error) {
 	srv, httpSrv := Listen(addr, cfg)
 	err := httpSrv.ListenAndServe()

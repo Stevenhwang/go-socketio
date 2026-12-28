@@ -167,9 +167,6 @@ func TestCovRedisBusAndSessionStoreBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
 
 	// Canceled ctx guards.
 	if err := store.PersistSession(cctx, "/", socketio.SessionToPersist{SID: "s", PID: "p"}); !errors.Is(err, context.Canceled) {
@@ -271,6 +268,13 @@ func TestCovRedisBusAndSessionStoreBranches(t *testing.T) {
 	}
 	if len(sess.MissedPackets) != 1 || sess.MissedPackets[0][0] != "e2" {
 		t.Fatalf("expected only off-keep packet replayed, got %#v", sess.MissedPackets)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil { // idempotent
+		t.Fatal(err)
 	}
 
 	// Server side: closed SubscribeNode check.

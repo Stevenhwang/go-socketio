@@ -144,6 +144,9 @@ func runOfficialMochaSuite(t *testing.T, suiteDir string) {
 	runner := filepath.Join(harnessDir, "run-official-suite.mjs")
 	hookFile := filepath.Join(harnessDir, "resolve-from-harness.mjs")
 	suiteFile := filepath.Join(suiteDir, "test-suite.js")
+	if _, err := os.Stat(suiteFile); err != nil {
+		t.Skipf("official protocol suite not found at %s (clone https://github.com/socketio/socket.io into ./socket.io to run)", suiteFile)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

@@ -601,6 +601,7 @@ type SessionAwareAdapter struct {
 	*MemoryAdapter
 
 	maxDisconnectionDuration time.Duration
+	maxPacketsPerNamespace   int
 
 	recMu      sync.Mutex
 	sessions   map[PrivateSessionID]sessionWithTimestamp
@@ -625,6 +626,7 @@ type sessionWithTimestamp struct {
 // NewSessionAwareAdapter creates an in-memory adapter with Connection State Recovery
 // matching in-memory-adapter.ts:415-438.
 // When maxDisconnectionDuration == 0 it defaults to 2m; negative values clamp to 0 (immediate expiry).
+// Retained broadcast packets default to maxPacketsPerNamespace = 1000 (configurable via SetMaxPacketsPerNamespace).
 // Direct construction without calling Init() still prunes expired sessions and packets lazily.
 func NewSessionAwareAdapter(nsp namespaceAdapterHost, maxDisconnectionDuration time.Duration) *SessionAwareAdapter {
 	if maxDisconnectionDuration == 0 {
@@ -636,10 +638,36 @@ func NewSessionAwareAdapter(nsp namespaceAdapterHost, maxDisconnectionDuration t
 	return &SessionAwareAdapter{
 		MemoryAdapter:            NewMemoryAdapter(nsp),
 		maxDisconnectionDuration: maxDisconnectionDuration,
+		maxPacketsPerNamespace:   defaultRecoveryMaxPackets,
 		sessions:                 make(map[PrivateSessionID]sessionWithTimestamp),
 		lastPruned:               now,
 		stopCh:                   make(chan struct{}),
 	}
+}
+
+// SetMaxPacketsPerNamespace sets the maximum number of recent broadcast packets retained
+// for Connection State Recovery replay. 0 restores the default (1000); negative disables trimming.
+func (a *SessionAwareAdapter) SetMaxPacketsPerNamespace(maxPackets int) {
+	if maxPackets == 0 {
+		maxPackets = defaultRecoveryMaxPackets
+	}
+	a.recMu.Lock()
+	a.maxPacketsPerNamespace = maxPackets
+	if maxPackets > 0 && len(a.packets) > maxPackets {
+		excess := len(a.packets) - maxPackets
+		trimmed := make([]persistedPacket, maxPackets)
+		copy(trimmed, a.packets[excess:])
+		a.packets = trimmed
+	}
+	a.recMu.Unlock()
+}
+
+// MaxPacketsPerNamespace returns the configured maximum retained broadcast packet count
+// (negative means unbounded).
+func (a *SessionAwareAdapter) MaxPacketsPerNamespace() int {
+	a.recMu.Lock()
+	defer a.recMu.Unlock()
+	return a.maxPacketsPerNamespace
 }
 
 func (a *SessionAwareAdapter) pruneExpiredLocked(now time.Time, force bool) {
@@ -817,6 +845,12 @@ func (a *SessionAwareAdapter) RecordPacketWithOffset(id string, data []any, opts
 		data:      cp,
 		opts:      storedOpts,
 	})
+	if a.maxPacketsPerNamespace > 0 && len(a.packets) > a.maxPacketsPerNamespace {
+		excess := len(a.packets) - a.maxPacketsPerNamespace
+		trimmed := make([]persistedPacket, a.maxPacketsPerNamespace)
+		copy(trimmed, a.packets[excess:])
+		a.packets = trimmed
+	}
 	a.recMu.Unlock()
 }
 

@@ -36,7 +36,7 @@ func TestInteropOfficialEngineIOv4ProtocolSuite(t *testing.T) {
 		})
 	}
 
-	httpSrv := &http.Server{Handler: srv}
+	httpSrv := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = httpSrv.Serve(ln) }()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -88,7 +88,7 @@ func TestInteropOfficialSocketIOv5ProtocolSuite(t *testing.T) {
 	registerProtocolNsp(srv.Sockets())
 	registerProtocolNsp(srv.Of("/custom"))
 
-	httpSrv := &http.Server{Handler: srv}
+	httpSrv := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = httpSrv.Serve(ln) }()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

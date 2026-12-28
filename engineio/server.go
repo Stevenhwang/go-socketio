@@ -68,7 +68,9 @@ type Config struct {
 	MaxHTTPBufferSize        int64
 	MaxBufferedChunks        int
 	HTTPRequestBodyTimeout   time.Duration
-	Transports               []string // default: ["polling", "websocket"]
+	ReadHeaderTimeout        time.Duration // used by Listen / ListenAndServe: 0 defaults to 10s; negative disables
+	IdleTimeout              time.Duration // used by Listen / ListenAndServe: 0 uses net/http default; negative clamps to 0
+	Transports               []string      // default: ["polling", "websocket"]
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
@@ -76,6 +78,7 @@ type Config struct {
 	PerMessageDeflate        *PerMessageDeflateConfig
 	InitialPacket            *Message // optional message packet sent immediately after open packet
 	Path                     string   // default: "/engine.io"
+	IgnorePath               bool     // when true, ServeHTTP skips Path prefix matching (ideal with http.StripPrefix)
 	DisableTrailingSlash     bool
 	DisableDestroyUpgrade    bool          // retained for AttachOptions compatibility (Go http.ServeMux owns unhandled upgrades)
 	DestroyUpgradeTimeout    time.Duration // retained for AttachOptions compatibility
@@ -95,6 +98,9 @@ type Server struct {
 	perMessageDeflate      *PerMessageDeflateConfig
 	initialPkt             *Message
 	addTrailingSlash       bool
+	ignorePath             bool
+	readHeaderTimeout      time.Duration
+	idleTimeout            time.Duration
 	pathVal                string
 	cookieCfg              *CookieConfig
 	corsCfg                *CORSConfig
@@ -149,6 +155,14 @@ func NewServer(cfg Config) *Server {
 		cfg.HTTPRequestBodyTimeout = 0
 	} else if cfg.HTTPRequestBodyTimeout == 0 {
 		cfg.HTTPRequestBodyTimeout = defaultHTTPRequestBodyTimeout
+	}
+	if cfg.ReadHeaderTimeout < 0 {
+		cfg.ReadHeaderTimeout = 0
+	} else if cfg.ReadHeaderTimeout == 0 {
+		cfg.ReadHeaderTimeout = defaultReadHeaderTimeout
+	}
+	if cfg.IdleTimeout < 0 {
+		cfg.IdleTimeout = 0
 	}
 	if len(cfg.Transports) == 0 {
 		cfg.Transports = []string{"polling", "websocket"}
@@ -236,6 +250,9 @@ func NewServer(cfg Config) *Server {
 		perMessageDeflate:      pmdCfg,
 		initialPkt:             initPkt,
 		addTrailingSlash:       !cfg.DisableTrailingSlash,
+		ignorePath:             cfg.IgnorePath,
+		readHeaderTimeout:      cfg.ReadHeaderTimeout,
+		idleTimeout:            cfg.IdleTimeout,
 		cookieCfg:              cookieCfg,
 		corsCfg:                corsCfg,
 		logger:                 logger,
@@ -335,6 +352,7 @@ func (s *Server) Close() error {
 
 	for _, c := range clients {
 		c.Close(true)
+		s.unregisterClient(c.ID(), c)
 	}
 
 	if httpSrv != nil {
@@ -356,7 +374,8 @@ func (s *Server) ListenAndServe(addr string) error {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           s,
-		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadHeaderTimeout: s.readHeaderTimeout,
+		IdleTimeout:       s.idleTimeout,
 	}
 	s.mu.Lock()
 	s.httpServer = httpSrv
@@ -381,6 +400,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	for _, c := range clients {
 		c.Close(true)
+		s.unregisterClient(c.ID(), c)
 	}
 
 	if httpSrv != nil {
@@ -481,17 +501,20 @@ func isValidWebSocketUpgradeRequest(r *http.Request) bool {
 // matching official Server.attach / handleRequest / handleUpgrade (engine.io/lib/server.ts:814-1037).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Path matching (server.ts:989-992): exact prefix check on RequestURI runs BEFORE CORS and middlewares.
+	// When IgnorePath is true (e.g. mounted behind http.StripPrefix), skip path matching.
 	// When DisableTrailingSlash is true (s.Path() has no trailing '/'), match exact path with or without '/'.
-	if strings.HasSuffix(s.Path(), "/") {
-		if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
-			http.NotFound(w, r)
-			return
-		}
-	} else {
-		trimmed := s.Path()
-		if r.URL.Path != trimmed && r.URL.Path != trimmed+"/" {
-			http.NotFound(w, r)
-			return
+	if !s.ignorePath {
+		if strings.HasSuffix(s.Path(), "/") {
+			if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
+				http.NotFound(w, r)
+				return
+			}
+		} else {
+			trimmed := s.Path()
+			if r.URL.Path != trimmed && r.URL.Path != trimmed+"/" {
+				http.NotFound(w, r)
+				return
+			}
 		}
 	}
 
@@ -501,14 +524,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isUpgrade := isWebSocketUpgradeRequest(r)
+
 	// Apply CORS headers and handle OPTIONS preflight AFTER path match and BEFORE user middlewares (server.ts:245-247).
-	if applyCORS(w, r, s.corsCfg) {
+	// When CORS.EnforceOrigin is enabled and a non-empty Origin is not allowed, reject immediately (including WS upgrades).
+	if preflight, originRejected := applyCORSChecked(w, r, s.corsCfg); originRejected {
+		abortOriginRejected(w, isUpgrade, r.Header.Get("Origin"))
+		return
+	} else if preflight {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
 	tw := newResponseTrackingWriter(w)
-	isUpgrade := isWebSocketUpgradeRequest(r)
 
 	// Apply middlewares (server.ts:405-422).
 	if err := s.applyMiddlewares(tw, r); err != nil {
