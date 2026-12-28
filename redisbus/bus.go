@@ -759,7 +759,7 @@ func (b *PubSubBus) runSubLoop(loop *subLoop) {
 					}
 				}
 				for ch := range loop.readyWaiters {
-					if _, ok := confirmedSet[ch]; !ok && !containsString(extra, ch) {
+					if _, ok := confirmedSet[ch]; !ok && !slices.Contains(extra, ch) {
 						extra = append(extra, ch)
 					}
 				}
@@ -914,10 +914,6 @@ func (l *subLoop) snapshotChannels() []string {
 		}
 	}
 	return out
-}
-
-func containsString(list []string, target string) bool {
-	return slices.Contains(list, target)
 }
 
 func dedupStrings(in []string) []string {

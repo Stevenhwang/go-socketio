@@ -700,7 +700,9 @@ func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any),
 			ackID = s.nsp.nspNextID()
 		}
 		pkt.ID = &ackID
-		s.registerAckCallback(ackID, ackCb, flags.Timeout)
+		if !s.registerAckCallback(ackID, ackCb, flags.Timeout) {
+			return -1, errors.New("socketio: socket disconnected")
+		}
 	}
 
 	opts := writeOptionsFromFlags(flags)
@@ -851,15 +853,22 @@ func (s *Socket) removeAckAbort(id uint64) {
 	s.mu.Unlock()
 }
 
-func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time.Duration) {
+func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time.Duration) bool {
 	s.mu.Lock()
+	if !s.connected || s.closing {
+		s.mu.Unlock()
+		return false
+	}
+	if s.acks == nil {
+		s.acks = make(map[int]ackEntry)
+	}
 	if prev, exists := s.acks[id]; exists && prev.timer != nil {
 		prev.timer.Stop()
 	}
 	if timeout == nil {
 		s.acks[id] = ackEntry{fn: ack}
 		s.mu.Unlock()
-		return
+		return true
 	}
 	d := max(0, *timeout)
 	var timer *time.Timer
@@ -878,6 +887,7 @@ func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time
 		timer: timer,
 	}
 	s.mu.Unlock()
+	return true
 }
 
 func (s *Socket) deleteAck(id int) {

@@ -781,8 +781,9 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		}
 
 		wsTrans := newWebSocketTransport(conn, er.query)
-		client.maybeUpgrade(wsTrans)
-		wsTrans.enableRead()
+		if client.maybeUpgrade(wsTrans) {
+			wsTrans.enableRead()
+		}
 		return
 	}
 

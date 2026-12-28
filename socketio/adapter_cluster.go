@@ -286,7 +286,15 @@ func (a *ClusterAdapterWithHeartbeat) scheduleHeartbeat() {
 
 func (a *ClusterAdapterWithHeartbeat) nspName() string {
 	if a.SessionAwareAdapter != nil && a.nsp != nil {
-		return a.nsp.nspName()
+		if nsp, ok := a.nsp.(*Namespace); ok {
+			if nsp != nil {
+				return nsp.name
+			}
+			return "/"
+		}
+		if name := a.nsp.nspName(); name != "" {
+			return name
+		}
 	}
 	return "/"
 }

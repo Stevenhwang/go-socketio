@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -156,14 +157,14 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	p.dataAborted = false
 	p.mu.Unlock()
 
-	timedOut := false
+	var timedOut atomic.Bool
 	bodyTimeout := p.opts.HTTPRequestBodyTimeout
 	var timer *time.Timer
 	if bodyTimeout > 0 {
 		timer = time.AfterFunc(bodyTimeout, func() {
 			p.mu.Lock()
 			if p.dataReq == r {
-				timedOut = true
+				timedOut.Store(true)
 			}
 			p.mu.Unlock()
 			rc := http.NewResponseController(w)
@@ -228,14 +229,14 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 		timer.Stop()
 	}
 	// If the read deadline was touched or timed out right as EOF arrived, restore keep-alive read deadline.
-	if timedOut {
+	if timedOut.Load() {
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Time{})
 	}
 
 	if readErr != nil || r.Context().Err() != nil {
 		p.mu.Lock()
-		wasTimedOut := timedOut
+		wasTimedOut := timedOut.Load()
 		p.dataReq = nil
 		p.mu.Unlock()
 		if wasTimedOut {

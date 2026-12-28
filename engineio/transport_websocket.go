@@ -79,6 +79,9 @@ func (t *wsTransport) readLoop() {
 		return
 	}
 	defer t.closeDispatch()
+	if t.conn == nil {
+		return
+	}
 
 	for {
 		msgType, data, err := t.conn.Read(t.closeCtx)
@@ -139,7 +142,7 @@ func (t *wsTransport) readLoop() {
 
 // Send translates official WebSocket.send (websocket.ts:44-105).
 func (t *wsTransport) Send(packets []Packet) {
-	if len(packets) == 0 {
+	if len(packets) == 0 || t.conn == nil {
 		return
 	}
 	t.mu.Lock()
@@ -231,20 +234,23 @@ func (t *wsTransport) Close(fn func()) {
 func (t *wsTransport) doClose(discarded bool) {
 	t.mu.Lock()
 	readErrored := t.readErrored
+	conn := t.conn
 	t.mu.Unlock()
 
-	if discarded || readErrored {
+	if discarded || readErrored || conn == nil {
 		t.enableRead()
 		t.closeCancel()
 		// Connection is discarded or read side has already failed: tear down immediately.
-		_ = t.conn.CloseNow()
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
 	} else {
 		// Perform the RFC 6455 close handshake before canceling t.closeCtx so readLoop can
 		// cleanly process the peer's close reply frame.
 		done := make(chan struct{})
 		go func() {
 			// Official ws.close() sends a close frame with no status code (StatusNoStatusRcvd).
-			_ = t.conn.Close(websocket.StatusNoStatusRcvd, "")
+			_ = conn.Close(websocket.StatusNoStatusRcvd, "")
 			close(done)
 		}()
 		select {
@@ -254,7 +260,7 @@ func (t *wsTransport) doClose(discarded bool) {
 			// so Close()/Shutdown() never stalls for coder/websocket's 5s handshake timeout.
 			t.closeCancel()
 			go func() {
-				_ = t.conn.CloseNow()
+				_ = conn.CloseNow()
 				<-done
 			}()
 		}
