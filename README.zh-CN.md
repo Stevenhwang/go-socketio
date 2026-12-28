@@ -13,13 +13,15 @@
 | `redisbus` | `github.com/Stevenhwang/go-socketio/redisbus` | 可选的 Redis `ClusterBus`（普通 Pub/Sub 与 Redis 7+ Sharded Pub/Sub）及用于跨节点 CSR 的 `RedisSessionStore` |
 | `interop` | `github.com/Stevenhwang/go-socketio/interop` | 官方 Engine.IO v4 / Socket.IO v5 协议合规测试套件与官方 JS 客户端互操作测试 |
 
-核心包 `engineio` 和 `socketio` **仅依赖** [`github.com/coder/websocket`](https://github.com/coder/websocket)；Redis 支持独立封装在 `redisbus` 子包中（基于 [`github.com/redis/go-redis/v9`](https://github.com/redis/go-redis)），不使用集群/Redis 的单机服务零额外依赖开销。
+核心包 `engineio` 和 `socketio` 代码本身**仅导入** [`github.com/coder/websocket`](https://github.com/coder/websocket)；Redis 支持独立封装在同一模块的 `redisbus` 子包中（基于 [`github.com/redis/go-redis/v9`](https://github.com/redis/go-redis)）。单机服务只要不导入 `redisbus`，编译产物不会链接 Redis 相关代码，但由于两者位于同一 Go module 中，项目的 `go.mod` 仍会包含 `go-redis` 依赖。
 
 ## 安装
 
 ```bash
-go get github.com/Stevenhwang/go-socketio
-# 可选：使用 Redis 多节点集群时引入
+# 核心 Engine.IO / Socket.IO 服务端
+go get github.com/Stevenhwang/go-socketio/socketio
+
+# 使用 Redis 多节点集群与跨节点状态恢复（同一模块下的子包）
 go get github.com/Stevenhwang/go-socketio/redisbus
 ```
 

@@ -13,13 +13,15 @@ Idiomatic Go implementations of **Engine.IO v4** and **Socket.IO v5** servers, t
 | `redisbus` | `github.com/Stevenhwang/go-socketio/redisbus` | Optional Redis-backed `ClusterBus` (standard Pub/Sub & Redis 7+ Sharded Pub/Sub) and `RedisSessionStore` for cross-node CSR |
 | `interop` | `github.com/Stevenhwang/go-socketio/interop` | Official Engine.IO v4 / Socket.IO v5 protocol compliance suites and official JS client interoperability tests |
 
-The core `engineio` and `socketio` packages depend **only** on [`github.com/coder/websocket`](https://github.com/coder/websocket). Redis support is isolated in the `redisbus` subpackage via [`github.com/redis/go-redis/v9`](https://github.com/redis/go-redis), so single-node applications incur zero Redis dependency overhead.
+The core `engineio` and `socketio` packages import **only** [`github.com/coder/websocket`](https://github.com/coder/websocket). Redis support is isolated in the `redisbus` subpackage via [`github.com/redis/go-redis/v9`](https://github.com/redis/go-redis) in the same Go module: applications that only import `socketio` / `engineio` will not compile or link Redis code into their binary, though `go.mod` includes `go-redis` as a module-level dependency.
 
 ## Installation
 
 ```bash
-go get github.com/Stevenhwang/go-socketio
-# Optional: for Redis-backed multi-node clusters
+# Core Engine.IO / Socket.IO server
+go get github.com/Stevenhwang/go-socketio/socketio
+
+# Redis-backed cluster bus and session store (same module)
 go get github.com/Stevenhwang/go-socketio/redisbus
 ```
 
