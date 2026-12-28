@@ -1,0 +1,291 @@
+# go-socketio
+
+**English** | [简体中文](README.zh-CN.md)
+
+Idiomatic Go implementations of **Engine.IO v4** and **Socket.IO v5** servers, translated 1:1 from the official TypeScript sources, with optional Redis cluster transport and cross-node Connection State Recovery.
+
+## Packages
+
+| Package | Import Path | Description |
+| --- | --- | --- |
+| `engineio` | `github.com/Stevenhwang/go-socketio/engineio` | Engine.IO v4 server (HTTP long-polling, WebSocket, upgrade, binary/base64, CORS, cookies, gzip & `permessage-deflate`) |
+| `socketio` | `github.com/Stevenhwang/go-socketio/socketio` | Socket.IO v5 server (namespaces, dynamic namespaces, middleware, rooms, broadcasting, bidirectional ACKs, binary packets, Connection State Recovery, pluggable adapters & cluster protocol) |
+| `redisbus` | `github.com/Stevenhwang/go-socketio/redisbus` | Optional Redis-backed `ClusterBus` (standard Pub/Sub & Redis 7+ Sharded Pub/Sub) and `RedisSessionStore` for cross-node CSR |
+| `interop` | `github.com/Stevenhwang/go-socketio/interop` | Official Engine.IO v4 / Socket.IO v5 protocol compliance suites and official JS client interoperability tests |
+
+The core `engineio` and `socketio` packages depend **only** on [`github.com/coder/websocket`](https://github.com/coder/websocket). Redis support is isolated in the `redisbus` subpackage via [`github.com/redis/go-redis/v9`](https://github.com/redis/go-redis), so single-node applications incur zero Redis dependency overhead.
+
+## Installation
+
+```bash
+go get github.com/Stevenhwang/go-socketio
+# Optional: for Redis-backed multi-node clusters
+go get github.com/Stevenhwang/go-socketio/redisbus
+```
+
+## Quick Start
+
+### Engine.IO v4 Server
+
+```go
+package main
+
+import (
+	"log"
+	"time"
+
+	"github.com/Stevenhwang/go-socketio/engineio"
+)
+
+func main() {
+	srv := engineio.NewServer(engineio.Config{
+		Path:              "/engine.io",
+		PingInterval:      25 * time.Second,
+		PingTimeout:       20 * time.Second,
+		MaxHTTPBufferSize: 1_000_000,
+		CORS:              &engineio.CORSConfig{AllowOrigins: []string{"*"}},
+	})
+	defer srv.Close()
+
+	srv.OnConnection = func(sock *engineio.Socket) {
+		log.Printf("connected sid=%s transport=%s", sock.ID(), sock.TransportName())
+
+		sock.SetOnMessage(func(msg engineio.Message) {
+			if msg.IsBinary {
+				sock.SendBinary(msg.Data)
+			} else {
+				sock.SendText("echo: " + string(msg.Data))
+			}
+		})
+	}
+
+	log.Println("listening on :3000")
+	log.Fatal(srv.ListenAndServe(":3000"))
+}
+```
+
+### Socket.IO v5 Server (Rooms, ACKs, Binary, CSR)
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+
+	"github.com/Stevenhwang/go-socketio/socketio"
+)
+
+func main() {
+	srv := socketio.NewServer(socketio.Config{
+		ConnectionStateRecovery: socketio.RecoveryConfig{
+			Enabled:                  true,
+			MaxDisconnectionDuration: 2 * time.Minute,
+		},
+	})
+	defer srv.Close()
+
+	srv.Use(func(s *socketio.Socket, next func(err error)) {
+		if token, _ := s.Handshake().Auth["token"].(string); token != "secret" {
+			next(socketio.ConnectError{
+				Message: "unauthorized",
+				Data:    map[string]any{"code": 401},
+			})
+			return
+		}
+		next(nil)
+	})
+
+	srv.OnConnection(func(s *socketio.Socket) {
+		log.Printf("connected id=%s recovered=%v", s.ID(), s.Recovered())
+
+		s.On("join", func(args []any, ack socketio.AckFunc) {
+			if len(args) > 0 {
+				if room, ok := args[0].(string); ok {
+					_ = s.Join(room)
+				}
+			}
+			if ack != nil {
+				ack(s.Rooms())
+			}
+		})
+
+		s.On("chat", func(args []any, ack socketio.AckFunc) {
+			if len(args) >= 2 {
+				room, _ := args[0].(string)
+				msg := args[1]
+				_ = srv.To(room).Emit("chat", s.ID(), msg)
+			}
+			if ack != nil {
+				ack("delivered")
+			}
+		})
+
+		s.On("ping-peer", func(args []any, ack socketio.AckFunc) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = s.EmitWithAck(ctx, "client-confirm", args...)
+			if ack != nil {
+				ack("ok")
+			}
+		})
+	})
+
+	if err := srv.ListenAndServe(":3000"); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatal(err)
+	}
+}
+```
+
+### Multi-Node Cluster with Redis (`redisbus`)
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"time"
+
+	"github.com/Stevenhwang/go-socketio/redisbus"
+	"github.com/Stevenhwang/go-socketio/socketio"
+	"github.com/redis/go-redis/v9"
+)
+
+func main() {
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
+	defer rdb.Close()
+
+	bus, err := redisbus.NewPubSubBus(rdb, redisbus.Options{
+		ChannelPrefix: "myapp:socket.io",
+		// Set ShardedPubSub: true on Redis 7.0+ Cluster deployments (SPUBLISH / SSUBSCRIBE).
+		ShardedPubSub: false,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer bus.Close()
+
+	store, err := redisbus.NewRedisSessionStore(rdb, redisbus.SessionStoreOptions{
+		KeyPrefix:  "myapp:socketio",
+		SessionTTL: 2 * time.Minute,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	srv := socketio.NewServer(socketio.Config{
+		ConnectionStateRecovery: socketio.RecoveryConfig{
+			Enabled:                  true,
+			MaxDisconnectionDuration: 2 * time.Minute,
+		},
+		Adapter: socketio.NewClusterAdapterFactoryWithSessionStore(
+			bus,
+			socketio.ClusterAdapterOptions{
+				HeartbeatInterval: 5 * time.Second,
+				HeartbeatTimeout:  10 * time.Second,
+			},
+			store,
+		),
+	})
+	defer srv.Close()
+
+	// Cluster-wide server-side events across all Go nodes.
+	srv.OnServerSideEvent("reload-config", func(args []any, ack socketio.AckFunc) {
+		log.Printf("reloading config: %v", args)
+		if ack != nil {
+			ack("reloaded")
+		}
+	})
+
+	_ = srv.To("lobby").Emit("server-online", os.Getenv("HOSTNAME"))
+
+	log.Fatal(srv.ListenAndServe(":3000"))
+}
+```
+
+#### Standalone Process Emitter (`ClusterEmitter`)
+
+Background workers or microservices can broadcast events and mutate rooms across the cluster without starting an HTTP server:
+
+```go
+emitterBus, err := redisbus.NewPubSubBus(rdb, redisbus.Options{ChannelPrefix: "myapp:socket.io"})
+if err != nil {
+	log.Fatal(err)
+}
+defer emitterBus.Close()
+
+emitter := socketio.NewClusterEmitter(emitterBus, "/")
+_ = emitter.To("room-1").Emit("notification", map[string]any{"title": "Hello"})
+_ = emitter.ServerSideEmit("reload-config", "v2")
+```
+
+## Features
+
+### Engine.IO v4 (`engineio`)
+- HTTP long-polling and WebSocket transports, seamless polling-to-WebSocket upgrade, `DisableUpgrades`, `tryAllTransports` (client-side compatible)
+- Text and binary packets (`ArrayBuffer` / `Buffer` and base64 `b...` fallback), RS `0x1e` payload framing, `InitialPacket`
+- Heartbeat (`PingInterval` / `PingTimeout`) with single-refresh semantics, orderly and forced close, `connectTimeout`
+- Express `cors` v2.8.5-compatible CORS headers & `OPTIONS` preflight, `CookieConfig` handshake cookies
+- HTTP long-polling `gzip` / `deflate` compression and RFC 7692 WebSocket `permessage-deflate`
+- `MaxHTTPBufferSize` (HTTP `413` flush & WS RFC 6455 `1009` close code), `MaxBufferedChunks`, `HTTPRequestBodyTimeout`, `AllowRequest`, server middlewares
+- Pluggable `Transport` interface (`TransportCallbackSetter` / `TransportSIDSetter`)
+
+### Socket.IO v5 (`socketio`)
+- Full Socket.IO v5 wire protocol (`0`..`6`), binary attachments (`BINARY_EVENT` / `BINARY_ACK`) including nested structs, slices, and maps, custom `Replacer` / `Reviver`, configurable decoder limits
+- Static namespaces (`Of`), dynamic parent namespaces (`OfRegexp`, `OfFunc`, `OfFuncAsync`, `CleanupEmptyChildNamespaces`), namespace & per-event middlewares, structured `ConnectError` with `.Data`
+- Rooms (`Join`, `Leave`, `Rooms`), `BroadcastOperator` (`To`, `In`, `Except`, `Compress`, `Volatile`, `Local`, `Timeout`), `FetchSockets` & `RemoteSocket`
+- Bidirectional acknowledgements (`AckFunc`, `EmitWithAck`, `EmitWithAckArgs`, broadcast `EmitWithAck`), per-socket FIFO dispatch with deadlock-free in-handler `EmitWithAck`
+- `ServerSideEmit` / `ServerSideEmitWithAck`, typed event listeners (`On`, `Once`, `Off`, `PrependListener`, `OnAny`, `OnAnyOutgoing`, `Socket.Emitter()` immutable fluent API)
+- Connection State Recovery (`RecoveryConfig`, `SessionAwareAdapter`, `SkipMiddlewares`) with automatic missed packet replay
+
+### Cluster & Redis (`socketio` + `redisbus`)
+- `ClusterAdapterWithHeartbeat`: node discovery (`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + expiry), cross-node broadcasting, `EmitWithAck`, `SocketsJoin` / `SocketsLeave` / `DisconnectSockets`, `FetchSockets`, `ServerSideEmit` / `ServerSideEmitWithAck`
+- Standalone `ClusterEmitter` (no `socketio.Server` required)
+- `InMemoryClusterBus` (zero-dependency, zero-value safe, per-subscriber FIFO async delivery) for tests and single-process multi-instance setups
+- `redisbus.PubSubBus`: works with standalone Redis, Sentinel (`FailoverClient`), and Redis Cluster (`ClusterClient`) via a single `redis.UniversalClient`; supports RESP2 & RESP3, optional Redis 7.0+ Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`) with slot-safe per-UID response channels, synchronous subscribe confirmation, FIFO delivery, and exponential-backoff auto-reconnect
+- `redisbus.RedisSessionStore`: cross-node Connection State Recovery backed by Redis, using namespace-scoped Redis Cluster hash tags, idempotent Lua packet storage, TTL expiry, `MaxPacketsPerNamespace` trimming, and binary-safe session/packet encoding
+
+## Intentional Scope Decisions
+
+To keep the Go implementation clean, idiomatic, and free of Node.js-specific baggage, the following official features are intentionally omitted:
+
+- **Engine.IO JSONP polling transport**: legacy cross-domain workaround superseded by standard CORS in modern browsers and Go clients.
+- **Socket.IO `serveClient` static file hosting**: Go services typically serve static assets via `http.FileServer` or a CDN.
+- **Node.js IPC cluster adapter (`NodeClusterAdapter`) & non-sticky `cluster-engine`**: Node.js is single-threaded and requires multi-process IPC to utilize multi-core CPUs; Go is natively multi-core concurrent and achieves high throughput in a single process using `MemoryAdapter`, scaling out horizontally across hosts via `ClusterAdapterWithHeartbeat` + `ClusterBus`.
+- **Redis Streams mode (`StreamsBus`) & Node.js Redis MessagePack wire compatibility**: standalone Redis uses standard Pub/Sub and Redis Cluster uses Sharded Pub/Sub; cluster messages use self-consistent JSON + binary sentinel encoding across Go nodes and Go `ClusterEmitter`s.
+
+## Official Interoperability & Testing
+
+This repository includes four layers of verification in addition to unit and regression tests:
+
+1. **Verbatim Official Protocol Compliance Suites** (`interop/protocol_suites_test.go`): runs the unmodified official Engine.IO v4 (`./socket.io/docs/engine.io-protocol/v4-test-suite`) and Socket.IO v5 (`./socket.io/docs/socket.io-protocol/v5-test-suite`) suites directly against Go servers.
+2. **Official JS Client Interop** (`interop/`): runs official `engine.io-client@6.6.9` and `socket.io-client@4.8.4` against single-node Go servers and a 2-node Redis cluster (standard Pub/Sub, Sharded Pub/Sub, `ClusterEmitter`, and cross-node CSR).
+
+```bash
+# Run all unit, regression, and Redis integration tests with the race detector
+go test -race ./...
+
+# Run official protocol and JS client interoperability tests
+npm --prefix interop/js install
+go test -v -race ./interop/...
+
+# Run static analysis
+go vet ./...
+```
+
+If `node`, `interop/js/node_modules`, or `redis-server` / `REDIS_URL` are not present in a given environment, the corresponding integration/interop tests skip cleanly.
+
+## Examples
+
+Runnable examples live in [`examples/`](examples/README.md):
+- [`examples/engineio`](examples/engineio/main.go) — Engine.IO v4 server
+- [`examples/chat`](examples/chat/main.go) — Socket.IO v5 chat server with rooms, ACKs, binary, and CSR
+- [`examples/redis-cluster`](examples/redis-cluster/main.go) — Multi-node Socket.IO v5 cluster + standalone `ClusterEmitter` backed by Redis
+
+## License
+
+MIT
