@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"sync"
@@ -150,6 +151,13 @@ func (s *Socket) Handshake() Handshake {
 		}
 		h.Query = q
 	}
+	if s.handshake.QueryValues != nil {
+		qv := make(url.Values, len(s.handshake.QueryValues))
+		for k, vals := range s.handshake.QueryValues {
+			qv[k] = append([]string(nil), vals...)
+		}
+		h.QueryValues = qv
+	}
 	if s.handshake.Auth != nil {
 		a := make(map[string]any, len(s.handshake.Auth))
 		for k, v := range s.handshake.Auth {
@@ -264,15 +272,16 @@ func (s *Socket) buildHandshake(auth map[string]any) Handshake {
 	req := s.Request()
 	now := time.Now()
 	h := Handshake{
-		Headers: make(http.Header),
-		Time:    now.String(),
-		Address: "",
-		XDomain: false,
-		Secure:  true,
-		Issued:  now.UnixMilli(),
-		URL:     "",
-		Query:   make(map[string]string),
-		Auth:    auth,
+		Headers:     make(http.Header),
+		Time:        now.Format("Mon Jan 02 2006 15:04:05 GMT-0700 (MST)"),
+		Address:     "",
+		XDomain:     false,
+		Secure:      true,
+		Issued:      now.UnixMilli(),
+		URL:         "",
+		Query:       make(map[string]string),
+		QueryValues: make(url.Values),
+		Auth:        auth,
 	}
 	if h.Auth == nil {
 		h.Auth = make(map[string]any)
@@ -289,23 +298,22 @@ func (s *Socket) buildHandshake(auth map[string]any) Handshake {
 		if req.URL != nil {
 			h.URL = req.URL.RequestURI()
 			q := make(map[string]string)
+			qv := make(url.Values)
 			for k, vals := range req.URL.Query() {
 				if len(vals) > 0 {
 					q[k] = vals[len(vals)-1]
+					qv[k] = append([]string(nil), vals...)
 				}
 			}
 			h.Query = q
+			h.QueryValues = qv
 		}
 	}
 	return h
 }
 
-// On registers a listener for an incoming client event (matching socket.ts + Scheme A).
-func (s *Socket) On(event string, fn EventHandler) *Socket {
-	if fn == nil {
-		return s
-	}
-	s.emitter.on(event, func(args ...any) {
+func (s *Socket) wrapEventHandler(fn EventHandler) func(args ...any) {
+	return func(args ...any) {
 		var evArgs []any
 		var ack AckFunc
 		if len(args) > 0 {
@@ -315,7 +323,25 @@ func (s *Socket) On(event string, fn EventHandler) *Socket {
 			ack, _ = args[1].(AckFunc)
 		}
 		fn(evArgs, ack)
-	})
+	}
+}
+
+// On registers a listener for an incoming client event (matching socket.ts + Scheme A).
+func (s *Socket) On(event string, fn EventHandler) *Socket {
+	if fn == nil {
+		return s
+	}
+	s.emitter.onWithPtr(event, s.wrapEventHandler(fn), funcPtr(fn))
+	return s
+}
+
+// PrependListener prepends a listener for an incoming client event ahead of existing listeners
+// (matching socket.ts StrictEventEmitter.prependListener).
+func (s *Socket) PrependListener(event string, fn EventHandler) *Socket {
+	if fn == nil {
+		return s
+	}
+	s.emitter.prependWithPtr(event, s.wrapEventHandler(fn), funcPtr(fn))
 	return s
 }
 
@@ -345,10 +371,41 @@ func (s *Socket) Once(event string, fn EventHandler) *Socket {
 	return s
 }
 
-// Off removes all listeners registered for event on this socket.
-func (s *Socket) Off(event string) *Socket {
-	s.emitter.offEvent(event)
+// Off removes listeners registered for event on this socket.
+// When no handler is provided (sock.Off("ev")), all listeners for event are removed.
+// When one or more handlers are provided (sock.Off("ev", fn)), only matching listeners are removed.
+func (s *Socket) Off(event string, fn ...EventHandler) *Socket {
+	if len(fn) == 0 {
+		s.emitter.offEvent(event)
+		return s
+	}
+	for _, h := range fn {
+		if h != nil {
+			target := funcPtr(h)
+			s.emitter.offByPtr(event, target)
+		}
+	}
 	return s
+}
+
+// RemoveAllListeners removes all event listeners, catch-all incoming listeners, and catch-all outgoing listeners.
+func (s *Socket) RemoveAllListeners() *Socket {
+	s.emitter.offAll()
+	s.mu.Lock()
+	s.anyListeners = nil
+	s.anyOutgoingListeners = nil
+	s.mu.Unlock()
+	return s
+}
+
+// Listeners returns the number of listeners currently registered for event.
+func (s *Socket) Listeners(event string) int {
+	return s.emitter.listeners(event)
+}
+
+// HasListeners reports whether at least one listener is registered for event.
+func (s *Socket) HasListeners(event string) bool {
+	return s.emitter.hasListeners(event)
 }
 
 // Use adds a per-event middleware for incoming events on this socket (matching socket.ts:851-854).
@@ -450,7 +507,38 @@ func (s *Socket) OffAnyOutgoing(fn OutgoingEventHandler) *Socket {
 	return s
 }
 
+// ListenersAny returns a snapshot of registered catch-all incoming event listeners
+// (matching socket.ts:1003-1005).
+func (s *Socket) ListenersAny() []AnyEventHandler {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.anyListeners) == 0 {
+		return nil
+	}
+	out := make([]AnyEventHandler, len(s.anyListeners))
+	for i, l := range s.anyListeners {
+		out[i] = l.fn
+	}
+	return out
+}
+
+// ListenersAnyOutgoing returns a snapshot of registered catch-all outgoing event listeners
+// (matching socket.ts:1089-1091).
+func (s *Socket) ListenersAnyOutgoing() []OutgoingEventHandler {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.anyOutgoingListeners) == 0 {
+		return nil
+	}
+	out := make([]OutgoingEventHandler, len(s.anyOutgoingListeners))
+	for i, l := range s.anyOutgoingListeners {
+		out[i] = l.fn
+	}
+	return out
+}
+
 // Compress sets the compress flag for the next emit (matching socket.ts:728-731).
+// Note: for goroutine-safe fluent chaining on a shared Socket, use sock.Emitter().Compress(...) instead.
 func (s *Socket) Compress(compress bool) *Socket {
 	s.mu.Lock()
 	c := compress
@@ -460,6 +548,7 @@ func (s *Socket) Compress(compress bool) *Socket {
 }
 
 // Volatile sets the volatile flag for the next emit (matching socket.ts:745-748).
+// Note: for goroutine-safe fluent chaining on a shared Socket, use sock.Emitter().Volatile() instead.
 func (s *Socket) Volatile() *Socket {
 	s.mu.Lock()
 	s.flags.Volatile = true
@@ -468,6 +557,7 @@ func (s *Socket) Volatile() *Socket {
 }
 
 // Timeout sets the ack timeout for the next EmitWithAck (matching socket.ts:796-806).
+// Note: for goroutine-safe fluent chaining on a shared Socket, use sock.Emitter().Timeout(d) instead.
 func (s *Socket) Timeout(d time.Duration) *Socket {
 	if d < 0 {
 		d = 0
@@ -477,6 +567,95 @@ func (s *Socket) Timeout(d time.Duration) *Socket {
 	s.flags.Timeout = &td
 	s.mu.Unlock()
 	return s
+}
+
+// Emitter returns a goroutine-safe, immutable fluent emitter bound to this Socket.
+// Unlike Socket.Compress/Volatile/Timeout, chaining on SocketEmitter never mutates shared Socket state.
+func (s *Socket) Emitter() *SocketEmitter {
+	return &SocketEmitter{socket: s}
+}
+
+// SocketEmitter provides goroutine-safe immutable fluent emission targeting a single Socket.
+type SocketEmitter struct {
+	socket *Socket
+	flags  BroadcastFlags
+}
+
+func (e *SocketEmitter) Compress(compress bool) *SocketEmitter {
+	next := &SocketEmitter{socket: e.socket, flags: e.flags}
+	c := compress
+	next.flags.Compress = &c
+	return next
+}
+
+func (e *SocketEmitter) Volatile() *SocketEmitter {
+	next := &SocketEmitter{socket: e.socket, flags: e.flags}
+	next.flags.Volatile = true
+	return next
+}
+
+func (e *SocketEmitter) Timeout(d time.Duration) *SocketEmitter {
+	if d < 0 {
+		d = 0
+	}
+	next := &SocketEmitter{socket: e.socket, flags: e.flags}
+	td := d
+	next.flags.Timeout = &td
+	return next
+}
+
+func (e *SocketEmitter) Emit(event string, args ...any) error {
+	if e.socket == nil {
+		return errors.New("socketio: nil socket")
+	}
+	_, err := e.socket.emitWithFlags(event, args, nil, e.flags)
+	return err
+}
+
+func (e *SocketEmitter) Send(args ...any) error {
+	return e.Emit("message", args...)
+}
+
+func (e *SocketEmitter) Write(args ...any) error {
+	return e.Emit("message", args...)
+}
+
+func (e *SocketEmitter) EmitWithAck(ctx context.Context, event string, args ...any) (any, error) {
+	all, err := e.EmitWithAckArgs(ctx, event, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return nil, nil
+	}
+	return all[0], nil
+}
+
+func (e *SocketEmitter) EmitWithAckArgs(ctx context.Context, event string, args ...any) ([]any, error) {
+	if e.socket == nil {
+		return nil, errors.New("socketio: nil socket")
+	}
+	return e.socket.emitWithAckArgsWithFlags(ctx, event, args, e.flags)
+}
+
+func (e *SocketEmitter) To(rooms ...Room) *BroadcastOperator {
+	return e.socket.newBroadcastOperatorWithFlags(e.flags).To(rooms...)
+}
+
+func (e *SocketEmitter) In(rooms ...Room) *BroadcastOperator {
+	return e.To(rooms...)
+}
+
+func (e *SocketEmitter) Except(rooms ...Room) *BroadcastOperator {
+	return e.socket.newBroadcastOperatorWithFlags(e.flags).Except(rooms...)
+}
+
+func (e *SocketEmitter) Broadcast() *BroadcastOperator {
+	return e.socket.newBroadcastOperatorWithFlags(e.flags)
+}
+
+func (e *SocketEmitter) Local() *BroadcastOperator {
+	return e.socket.newBroadcastOperatorWithFlags(e.flags).Local()
 }
 
 // Emit sends an event to this client (matching socket.ts:235-274).
@@ -502,6 +681,17 @@ func (s *Socket) emitWithOptionalAck(event string, args []any, ackCb func(args [
 		s.mu.Unlock()
 		return -1, ErrReservedEvent
 	}
+	s.mu.Lock()
+	flags := s.flags
+	s.flags = BroadcastFlags{}
+	s.mu.Unlock()
+	return s.emitWithFlags(event, args, ackCb, flags)
+}
+
+func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any), flags BroadcastFlags) (int, error) {
+	if isReservedEvent(event) {
+		return -1, ErrReservedEvent
+	}
 	data := make([]any, 0, 1+len(args))
 	data = append(data, event)
 	data = append(data, args...)
@@ -510,11 +700,7 @@ func (s *Socket) emitWithOptionalAck(event string, args []any, ackCb func(args [
 		Data: data,
 	}
 
-	s.mu.Lock()
-	flags := s.flags
-	s.flags = BroadcastFlags{}
 	csrEnabled := s.server != nil && s.server.cfg.ConnectionStateRecovery.Enabled
-	s.mu.Unlock()
 
 	ackID := -1
 	if ackCb != nil {
@@ -577,6 +763,30 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 		return nil, err
 	}
 
+	s.mu.Lock()
+	if !s.connected || s.closing {
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
+		return nil, errors.New("socketio: socket disconnected")
+	}
+	flags := s.flags
+	s.flags = BroadcastFlags{}
+	s.mu.Unlock()
+
+	return s.emitWithAckArgsWithFlags(ctx, event, args, flags)
+}
+
+func (s *Socket) emitWithAckArgsWithFlags(ctx context.Context, event string, args []any, flags BroadcastFlags) ([]any, error) {
+	if isReservedEvent(event) {
+		return nil, ErrReservedEvent
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	abortCh := make(chan struct{})
 	var abortOnce sync.Once
 	abortFn := func() {
@@ -587,11 +797,10 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 
 	s.mu.Lock()
 	if !s.connected || s.closing {
-		s.flags = BroadcastFlags{}
 		s.mu.Unlock()
 		return nil, errors.New("socketio: socket disconnected")
 	}
-	timeout := s.flags.Timeout
+	timeout := flags.Timeout
 	s.ackAbortSeq++
 	abortID := s.ackAbortSeq
 	s.ackAborts = append(s.ackAborts, ackAbortEntry{id: abortID, fn: abortFn})
@@ -611,9 +820,9 @@ func (s *Socket) EmitWithAckArgs(ctx context.Context, event string, args ...any)
 	}
 	ch := make(chan ackResult, 1)
 
-	ackID, err := s.emitWithOptionalAck(event, args, func(respArgs []any) {
+	ackID, err := s.emitWithFlags(event, args, func(respArgs []any) {
 		ch <- ackResult{args: respArgs}
-	})
+	}, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -723,6 +932,10 @@ func (s *Socket) newBroadcastOperator() *BroadcastOperator {
 	flags := s.flags
 	s.flags = BroadcastFlags{}
 	s.mu.Unlock()
+	return s.newBroadcastOperatorWithFlags(flags)
+}
+
+func (s *Socket) newBroadcastOperatorWithFlags(flags BroadcastFlags) *BroadcastOperator {
 	return newBroadcastOperator(
 		s.getAdapter(),
 		nil,

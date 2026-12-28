@@ -97,8 +97,8 @@ type Client struct {
 	conn    *engineio.Socket
 	id      string
 	server  *Server
-	encoder *Encoder
-	decoder *Decoder
+	encoder PacketEncoder
+	decoder PacketDecoder
 	queue   *dispatchQueue
 
 	mu              sync.Mutex
@@ -113,12 +113,13 @@ type Client struct {
 }
 
 func newClient(server *Server, conn *engineio.Socket) *Client {
+	parser := server.Parser()
 	c := &Client{
 		conn:           conn,
 		id:             conn.ID(),
 		server:         server,
-		encoder:        &Encoder{},
-		decoder:        NewDecoder(DecoderOptions{}),
+		encoder:        parser.NewEncoder(),
+		decoder:        parser.NewDecoder(server.decoderOpts),
 		queue:          newDispatchQueue(),
 		sockets:        make(map[SocketID]*Socket),
 		nsps:           make(map[string]*Socket),
@@ -128,6 +129,9 @@ func newClient(server *Server, conn *engineio.Socket) *Client {
 	c.setup()
 	return c
 }
+
+// ID returns the underlying Engine.IO session ID for this client (matching client.ts:46, 81).
+func (c *Client) ID() string { return c.id }
 
 // Request returns the originating HTTP request (matching client.ts:90-92).
 func (c *Client) request() *http.Request {
@@ -174,18 +178,19 @@ func (c *Client) connect(name string, auth map[string]any) {
 		c.doConnect(name, auth)
 		return
 	}
-	child := c.server.checkNamespace(name, auth)
-	if child != nil {
-		c.doConnect(name, auth)
-		return
-	}
-	c.packet(Packet{
-		Type: PacketConnectError,
-		NSP:  name,
-		Data: map[string]any{
-			"message": "Invalid namespace",
-		},
-	}, writeOptions{})
+	c.server.checkNamespace(name, auth, func(child *Namespace) {
+		if child != nil {
+			c.doConnect(name, auth)
+			return
+		}
+		c.packet(Packet{
+			Type: PacketConnectError,
+			NSP:  name,
+			Data: map[string]any{
+				"message": "Invalid namespace",
+			},
+		}, writeOptions{})
+	})
 }
 
 func (c *Client) clearConnectingNsp(name string) {

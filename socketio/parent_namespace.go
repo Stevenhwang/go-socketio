@@ -256,7 +256,8 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 		p.server.registerNamespace(name, child)
 	}
 
-	// Notify any new_namespace listeners registered on server.sockets (parent-namespace.ts:96).
+	// Notify any new_namespace listeners registered on parent namespace and server.sockets (parent-namespace.ts:96).
+	p.Namespace.emitNewNamespace(child)
 	if p.server != nil && p.server.sockets != nil {
 		p.server.sockets.emitNewNamespace(child)
 	}

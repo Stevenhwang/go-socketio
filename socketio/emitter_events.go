@@ -1,13 +1,17 @@
 package socketio
 
-import "sync"
+import (
+	"reflect"
+	"sync"
+)
 
 // Direct translation of @socket.io/component-emitter
 // (socket.io/packages/socket.io-component-emitter/lib/esm/index.js).
 
 type eventListenerEntry struct {
-	id int64
-	fn func(args ...any)
+	id    int64
+	fn    func(args ...any)
+	fnPtr uintptr
 }
 
 // eventEmitter translates @socket.io/component-emitter with mutex protection for Go concurrency.
@@ -18,6 +22,22 @@ type eventEmitter struct {
 }
 
 func (e *eventEmitter) on(event string, fn func(args ...any)) int64 {
+	return e.onMode(event, fn, reflect.ValueOf(fn).Pointer(), false)
+}
+
+func (e *eventEmitter) onWithPtr(event string, fn func(args ...any), origPtr uintptr) int64 {
+	return e.onMode(event, fn, origPtr, false)
+}
+
+func (e *eventEmitter) prepend(event string, fn func(args ...any)) int64 {
+	return e.onMode(event, fn, reflect.ValueOf(fn).Pointer(), true)
+}
+
+func (e *eventEmitter) prependWithPtr(event string, fn func(args ...any), origPtr uintptr) int64 {
+	return e.onMode(event, fn, origPtr, true)
+}
+
+func (e *eventEmitter) onMode(event string, fn func(args ...any), origPtr uintptr, front bool) int64 {
 	if fn == nil {
 		return 0
 	}
@@ -28,7 +48,12 @@ func (e *eventEmitter) on(event string, fn func(args ...any)) int64 {
 	e.nextID++
 	id := e.nextID
 	key := "$" + event
-	e.callbacks[key] = append(e.callbacks[key], eventListenerEntry{id: id, fn: fn})
+	entry := eventListenerEntry{id: id, fn: fn, fnPtr: origPtr}
+	if front {
+		e.callbacks[key] = append([]eventListenerEntry{entry}, e.callbacks[key]...)
+	} else {
+		e.callbacks[key] = append(e.callbacks[key], entry)
+	}
 	e.mu.Unlock()
 	return id
 }
@@ -40,7 +65,9 @@ func (e *eventEmitter) offByID(event string, id int64) {
 	list := e.callbacks[key]
 	for i, item := range list {
 		if item.id == id {
-			list = append(list[:i], list[i+1:]...)
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = eventListenerEntry{}
+			list = list[:len(list)-1]
 			if len(list) == 0 {
 				delete(e.callbacks, key)
 			} else {
@@ -49,6 +76,27 @@ func (e *eventEmitter) offByID(event string, id int64) {
 			return
 		}
 	}
+}
+
+func (e *eventEmitter) offByPtr(event string, ptr uintptr) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	key := "$" + event
+	list := e.callbacks[key]
+	for i, item := range list {
+		if item.fnPtr == ptr {
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = eventListenerEntry{}
+			list = list[:len(list)-1]
+			if len(list) == 0 {
+				delete(e.callbacks, key)
+			} else {
+				e.callbacks[key] = list
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (e *eventEmitter) offEvent(event string) {

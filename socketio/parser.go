@@ -1,6 +1,7 @@
 package socketio
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -48,7 +49,20 @@ type EncodedItem struct {
 }
 
 // Encoder translates official socket.io-parser Encoder (socket.io-parser/lib/index.ts:45-129).
-type Encoder struct{}
+type Encoder struct {
+	// Replacer optionally transforms each key/value pair before JSON marshaling
+	// (matching official Encoder constructor replacer, socket.io-parser/lib/index.ts:51-53).
+	Replacer func(key string, value any) any
+}
+
+// NewEncoder creates a new Encoder with an optional JSON replacer function.
+func NewEncoder(replacer ...func(key string, value any) any) *Encoder {
+	var r func(key string, value any) any
+	if len(replacer) > 0 {
+		r = replacer[0]
+	}
+	return &Encoder{Replacer: r}
+}
 
 // Encode encodes packet into either a single text item OR [header text, binary1, binary2, ...]
 // (matching official Encoder.encode, index.ts:60-77).
@@ -109,14 +123,90 @@ func (e *Encoder) encodeAsString(obj Packet) (string, error) {
 	}
 
 	if !isNilAny(obj.Data) {
-		raw, err := json.Marshal(obj.Data)
-		if err != nil {
-			return "", err
+		val := obj.Data
+		if e != nil && e.Replacer != nil {
+			val = applyReplacer("", val, e.Replacer)
 		}
-		b.Write(raw)
+		if !isNilAny(val) {
+			raw, err := json.Marshal(val)
+			if err != nil {
+				return "", err
+			}
+			b.Write(raw)
+		}
 	}
 
 	return b.String(), nil
+}
+
+func applyReplacer(key string, val any, replacer func(key string, value any) any) any {
+	if replacer == nil {
+		return val
+	}
+	val = replacer(key, val)
+	if val == nil {
+		return nil
+	}
+	switch v := val.(type) {
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			r := applyReplacer(strconv.Itoa(i), item, replacer)
+			out[i] = r
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			orig := replacer(k, item)
+			if orig == nil {
+				// Matching JS JSON.stringify(val, replacer): returning undefined/nil omits the key.
+				continue
+			}
+			out[k] = applyReplacer(k, orig, replacer)
+		}
+		return out
+	default:
+		rv := reflect.ValueOf(val)
+		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() != reflect.Uint8 {
+			out := make([]any, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				out[i] = applyReplacer(strconv.Itoa(i), rv.Index(i).Interface(), replacer)
+			}
+			return out
+		}
+		if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+			out := make(map[string]any, rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				k := iter.Key().String()
+				orig := replacer(k, iter.Value().Interface())
+				if orig == nil {
+					continue
+				}
+				out[k] = applyReplacer(k, orig, replacer)
+			}
+			return out
+		}
+		return val
+	}
+}
+
+func applyReviver(key string, val any, reviver func(key string, value any) any) any {
+	if reviver == nil {
+		return val
+	}
+	switch v := val.(type) {
+	case []any:
+		for i, item := range v {
+			v[i] = applyReviver(strconv.Itoa(i), item, reviver)
+		}
+	case map[string]any:
+		for k, item := range v {
+			v[k] = applyReviver(k, item, reviver)
+		}
+	}
+	return reviver(key, val)
 }
 
 func (e *Encoder) encodeAsBinary(obj Packet) ([]EncodedItem, error) {
@@ -138,15 +228,20 @@ func (e *Encoder) encodeAsBinary(obj Packet) ([]EncodedItem, error) {
 
 // DecoderOptions translates official DecoderOptions (socket.io-parser/lib/index.ts:137-157).
 type DecoderOptions struct {
-	MaxAttachments     int
-	MaxPayloadElements int
-	MaxBinaryDepth     int
+	MaxAttachments          int
+	MaxAttachmentsLimit     *int // optional explicit limit (including 0), overrides MaxAttachments when non-nil
+	MaxPayloadElements      int
+	MaxPayloadElementsLimit *int // optional explicit limit (including 0), overrides MaxPayloadElements when non-nil
+	MaxBinaryDepth          int
+	MaxBinaryDepthLimit     *int // optional explicit limit (including 0), overrides MaxBinaryDepth when non-nil
+	Reviver                 func(key string, value any) any
 }
 
 // Decoder translates official socket.io-parser Decoder (socket.io-parser/lib/index.ts:164-400).
 type Decoder struct {
 	mu            sync.Mutex
 	opts          DecoderOptions
+	reviver       func(key string, value any) any
 	reconstructor *binaryReconstructor
 	cbMu          sync.RWMutex
 	onDecoded     func(Packet)
@@ -170,16 +265,36 @@ func (d *Decoder) emitDecoded(pkt Packet) {
 
 // NewDecoder creates a new Decoder with zero-value-safe defaults matching index.ts:174-182.
 func NewDecoder(opts DecoderOptions) *Decoder {
-	if opts.MaxAttachments <= 0 {
+	if opts.MaxAttachmentsLimit != nil {
+		if *opts.MaxAttachmentsLimit < 0 {
+			opts.MaxAttachments = 0
+		} else {
+			opts.MaxAttachments = *opts.MaxAttachmentsLimit
+		}
+	} else if opts.MaxAttachments <= 0 {
 		opts.MaxAttachments = DefaultMaxAttachments
 	}
-	if opts.MaxPayloadElements <= 0 {
+
+	if opts.MaxPayloadElementsLimit != nil {
+		if *opts.MaxPayloadElementsLimit < 0 {
+			opts.MaxPayloadElements = 0
+		} else {
+			opts.MaxPayloadElements = *opts.MaxPayloadElementsLimit
+		}
+	} else if opts.MaxPayloadElements <= 0 {
 		opts.MaxPayloadElements = MaxPayloadElements
 	}
-	if opts.MaxBinaryDepth <= 0 {
+
+	if opts.MaxBinaryDepthLimit != nil {
+		if *opts.MaxBinaryDepthLimit < 0 {
+			opts.MaxBinaryDepth = 0
+		} else {
+			opts.MaxBinaryDepth = *opts.MaxBinaryDepthLimit
+		}
+	} else if opts.MaxBinaryDepth <= 0 {
 		opts.MaxBinaryDepth = MaxBinaryDepth
 	}
-	return &Decoder{opts: opts}
+	return &Decoder{opts: opts, reviver: opts.Reviver}
 }
 
 // AddString decodes an incoming plaintext Engine.IO message into a Socket.IO packet
@@ -235,6 +350,58 @@ func (d *Decoder) AddBinary(data []byte) error {
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+// AddBase64 decodes a base64-encoded binary attachment and feeds it into AddBinary
+// (matching official Decoder.add for obj.base64, socket.io-parser/lib/index.ts:207).
+func (d *Decoder) AddBase64(b64 string) error {
+	decoded, ok := decodeBase64Flexible(b64)
+	if !ok {
+		return ErrInvalidPayload
+	}
+	return d.AddBinary(decoded)
+}
+
+func decodeBase64Flexible(s string) ([]byte, bool) {
+	if s == "" {
+		return []byte{}, true
+	}
+	hasURL := strings.ContainsAny(s, "-_")
+	hasStd := strings.ContainsAny(s, "+/")
+	if hasURL && hasStd {
+		return nil, false
+	}
+	firstPad := strings.IndexByte(s, '=')
+	if firstPad >= 0 {
+		padLen := len(s) - firstPad
+		if padLen > 2 || len(s)%4 != 0 {
+			return nil, false
+		}
+		for i := firstPad; i < len(s); i++ {
+			if s[i] != '=' {
+				return nil, false
+			}
+		}
+	}
+	var enc *base64.Encoding
+	if hasURL {
+		if firstPad >= 0 {
+			enc = base64.URLEncoding.Strict()
+		} else {
+			enc = base64.RawURLEncoding.Strict()
+		}
+	} else {
+		if firstPad >= 0 {
+			enc = base64.StdEncoding.Strict()
+		} else {
+			enc = base64.RawStdEncoding.Strict()
+		}
+	}
+	b, err := enc.DecodeString(s)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 // Destroy releases any in-progress binary reconstruction state (matching index.ts:343-348).
@@ -323,6 +490,9 @@ func (d *Decoder) decodeString(str string) (Packet, error) {
 		rawData := str[i:]
 		var parsed any
 		if err := json.Unmarshal([]byte(rawData), &parsed); err == nil {
+			if d.reviver != nil && parsed != nil {
+				parsed = applyReviver("", parsed, d.reviver)
+			}
 			p.Data = parsed
 			if parsed == nil {
 				isJSONNull = true
@@ -388,12 +558,59 @@ func isPayloadValid(pt PacketType, payload any, maxPayloadElements int) bool {
 	}
 }
 
-// IsPacketValid translates official isPacketValid (socket.io-parser/lib/index.ts:449-455).
-func IsPacketValid(packet Packet) bool {
-	if packet.ID != nil && *packet.ID < 0 {
+func isJSONObject(v any) bool {
+	if v == nil {
 		return false
 	}
-	return isPayloadValid(packet.Type, packet.Data, MaxPayloadElements)
+	if _, ok := v.(map[string]any); ok {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	return rv.Kind() == reflect.Struct
+}
+
+// isPacketDataValid translates official isDataValid (socket.io-parser/lib/index.ts:426-447).
+func isPacketDataValid(pt PacketType, payload any, maxPayloadElements int) bool {
+	switch pt {
+	case PacketConnect:
+		return payload == nil || isJSONObject(payload)
+	case PacketDisconnect:
+		return payload == nil
+	case PacketEvent:
+		arr, ok := toEventArgsSlice(payload)
+		if !ok || len(arr) == 0 || len(arr) > maxPayloadElements {
+			return false
+		}
+		if isNumericEventName(arr[0]) {
+			return true
+		}
+		if first, ok := arr[0].(string); ok {
+			return !isReservedEvent(first)
+		}
+		return false
+	case PacketAck:
+		arr, ok := toEventArgsSlice(payload)
+		return ok && len(arr) <= maxPayloadElements
+	case PacketConnectError:
+		if _, ok := payload.(string); ok {
+			return true
+		}
+		return isJSONObject(payload)
+	default:
+		return false
+	}
+}
+
+// IsPacketValid translates official isPacketValid (socket.io-parser/lib/index.ts:449-455).
+// Note: in official socket.io-parser, BINARY_EVENT and BINARY_ACK are internal wire types and return false.
+func IsPacketValid(packet Packet) bool {
+	return isPacketDataValid(packet.Type, packet.Data, MaxPayloadElements)
 }
 
 type binaryReconstructor struct {

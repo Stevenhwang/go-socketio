@@ -151,6 +151,7 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 	timedOut := false
 	done := false
 	var responses []any
+	var serverCountErr error
 	var expectedServerCount = -1
 	var actualServerCount = 0
 	var expectedClientCount = 0
@@ -222,14 +223,16 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		} else {
 			sc, scErr = b.adapter.ServerCount(waitCtx)
 		}
-		if scErr != nil {
-			sc = 1
-		}
 		mu.Lock()
 		if !timedOut {
-			expectedServerCount = sc
-			if actualServerCount >= expectedServerCount && len(responses) >= expectedClientCount {
+			if scErr != nil {
+				serverCountErr = scErr
 				closeDone()
+			} else {
+				expectedServerCount = sc
+				if actualServerCount >= expectedServerCount && len(responses) >= expectedClientCount {
+					closeDone()
+				}
 			}
 		}
 		mu.Unlock()
@@ -251,15 +254,24 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		mu.Lock()
 		timedOut = true
 		out := formatOut()
+		scErr := serverCountErr
+		id := pktID
 		mu.Unlock()
+		if scErr != nil {
+			if id >= 0 && b.adapter != nil {
+				b.adapter.ClearAck(id)
+			}
+			return out, scErr
+		}
 		return out, nil
 	case <-waitCtx.Done():
 		mu.Lock()
 		if done {
 			timedOut = true
 			out := formatOut()
+			scErr := serverCountErr
 			mu.Unlock()
-			return out, nil
+			return out, scErr
 		}
 		timedOut = true
 		out := append([]any(nil), responses...)

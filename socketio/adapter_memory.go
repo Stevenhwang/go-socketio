@@ -129,6 +129,13 @@ func (a *MemoryAdapter) Namespace() *Namespace {
 	return nsp
 }
 
+func (a *MemoryAdapter) newEncoder() PacketEncoder {
+	if nsp := a.Namespace(); nsp != nil && nsp.server != nil {
+		return nsp.server.Parser().NewEncoder()
+	}
+	return &Encoder{}
+}
+
 // ClearAck removes a pending broadcast ACK id from all local sockets in this namespace.
 func (a *MemoryAdapter) ClearAck(id int) {
 	if nsp := a.Namespace(); nsp != nil {
@@ -256,7 +263,7 @@ func (a *MemoryAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
 	if pktCopy.NSP == "" && a.nsp != nil {
 		pktCopy.NSP = a.nsp.nspName()
 	}
-	var enc Encoder
+	enc := a.newEncoder()
 	encoded, err := enc.Encode(pktCopy)
 	if err != nil {
 		return err
@@ -296,7 +303,7 @@ func (a *MemoryAdapter) BroadcastWithAck(
 	pktCopy.ID = &id
 	packet.ID = &id
 
-	var enc Encoder
+	enc := a.newEncoder()
 	encoded, err := enc.Encode(pktCopy)
 	if err != nil {
 		return err

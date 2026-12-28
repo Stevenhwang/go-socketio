@@ -23,6 +23,9 @@ type Namespace struct {
 	adapterMu sync.RWMutex
 	adapter   Adapter
 
+	initErrMu sync.RWMutex
+	initErr   error
+
 	mu                sync.RWMutex
 	sockets           map[SocketID]*Socket
 	preConnectSockets map[SocketID]*Socket
@@ -67,6 +70,32 @@ func (n *Namespace) setAdapter(a Adapter) {
 	n.adapterMu.Unlock()
 }
 
+func (n *Namespace) setInitErr(err error) {
+	if err == nil {
+		return
+	}
+	n.initErrMu.Lock()
+	if n.initErr == nil {
+		n.initErr = err
+	}
+	n.initErrMu.Unlock()
+}
+
+// InitError returns any adapter initialization error encountered when this namespace was created.
+func (n *Namespace) InitError() error {
+	n.initErrMu.RLock()
+	defer n.initErrMu.RUnlock()
+	return n.initErr
+}
+
+// Parser returns the Parser configured on this namespace's server.
+func (n *Namespace) Parser() Parser {
+	if n != nil && n.server != nil {
+		return n.server.Parser()
+	}
+	return DefaultParser{}
+}
+
 func (n *Namespace) initAdapter() error {
 	if n.server == nil {
 		return nil
@@ -80,7 +109,13 @@ func (n *Namespace) initAdapter() error {
 	n.setAdapter(ad)
 	if ad != nil {
 		if err := ad.Init(); err != nil {
-			n.server.setInitErr(err)
+			n.setInitErr(err)
+			if n.name == "/" {
+				n.server.setInitErr(err)
+			} else {
+				// Close failed dynamic/extra namespace adapter so background goroutines do not leak.
+				_ = ad.Close()
+			}
 			return err
 		}
 	}
@@ -175,6 +210,26 @@ func (n *Namespace) OffConnection() *Namespace {
 	return n
 }
 
+// OnNewNamespace registers a callback invoked whenever a new namespace is created
+// (matching official io.of("/").on("new_namespace"), namespace.ts:54-61, 825).
+func (n *Namespace) OnNewNamespace(fn func(*Namespace)) *Namespace {
+	if fn == nil {
+		return n
+	}
+	n.mu.Lock()
+	n.onNewNspFns = append(n.onNewNspFns, fn)
+	n.mu.Unlock()
+	return n
+}
+
+// OffNewNamespace removes all new_namespace callbacks on this namespace.
+func (n *Namespace) OffNewNamespace() *Namespace {
+	n.mu.Lock()
+	n.onNewNspFns = nil
+	n.mu.Unlock()
+	return n
+}
+
 // OnServerSideEvent registers a listener for incoming serverSideEmit events from cluster peers
 // (matching namespace.ts:516-531, 596-598).
 func (n *Namespace) OnServerSideEvent(event string, fn EventHandler) *Namespace {
@@ -195,10 +250,41 @@ func (n *Namespace) OnServerSideEvent(event string, fn EventHandler) *Namespace 
 	return n
 }
 
+// OnceServerSideEvent registers a one-time listener for an incoming serverSideEmit event.
+func (n *Namespace) OnceServerSideEvent(event string, fn EventHandler) *Namespace {
+	if fn == nil {
+		return n
+	}
+	var fired atomic.Bool
+	var listenerID atomic.Int64
+	id := n.serverSideEmitter.on(event, func(args ...any) {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		n.serverSideEmitter.offByID(event, listenerID.Load())
+		var evArgs []any
+		var ack AckFunc
+		if len(args) > 0 {
+			evArgs, _ = args[0].([]any)
+		}
+		if len(args) > 1 {
+			ack, _ = args[1].(AckFunc)
+		}
+		fn(evArgs, ack)
+	})
+	listenerID.Store(id)
+	return n
+}
+
 // OffServerSideEvent removes all serverSideEmit listeners registered for event on this namespace.
 func (n *Namespace) OffServerSideEvent(event string) *Namespace {
 	n.serverSideEmitter.offEvent(event)
 	return n
+}
+
+// HasServerSideListeners reports whether any serverSideEmit listeners are registered for event.
+func (n *Namespace) HasServerSideListeners(event string) bool {
+	return n.serverSideEmitter.hasListeners(event)
 }
 
 // To targets rooms when emitting on this namespace (matching namespace.ts:278-283).
@@ -468,6 +554,14 @@ func buildConnectErrorPayload(err error) map[string]any {
 		out := map[string]any{"message": ce.Message}
 		if ce.Data != nil {
 			out["data"] = ce.Data
+		}
+		return out
+	}
+	var ceVal ConnectError
+	if errors.As(err, &ceVal) {
+		out := map[string]any{"message": ceVal.Message}
+		if ceVal.Data != nil {
+			out["data"] = ceVal.Data
 		}
 		return out
 	}

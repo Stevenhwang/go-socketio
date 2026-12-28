@@ -70,23 +70,27 @@ type Config struct {
 	ConnectionStateRecovery     RecoveryConfig
 	CleanupEmptyChildNamespaces bool
 	Adapter                     AdapterFactory
+	Parser                      Parser // default: DefaultParser{}
+	DecoderOptions              DecoderOptions
 	Logger                      *slog.Logger
 }
 
 type parentNspEntry struct {
-	matchFn func(name string, auth map[string]any) bool
-	regexp  *regexp.Regexp
-	parent  *ParentNamespace
+	matchFn      func(name string, auth map[string]any) bool
+	asyncMatchFn func(name string, auth map[string]any, done func(err error, allow bool))
+	regexp       *regexp.Regexp
+	parent       *ParentNamespace
 }
 
 // Server translates official Socket.IO Server (socket.io/packages/socket.io/lib/index.ts:159-1219).
 type Server struct {
-	cfg       Config
-	pathVal   string
-	connectTO time.Duration
-	skipRecMW bool
-	logger    *slog.Logger
-	encoder   Encoder
+	cfg          Config
+	pathVal      string
+	connectTO    time.Duration
+	skipRecMW    bool
+	logger       *slog.Logger
+	parser       Parser
+	decoderOpts  DecoderOptions
 
 	adapterMu   sync.RWMutex
 	adapterFac  AdapterFactory
@@ -166,15 +170,21 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	parser := cfg.Parser
+	if parser == nil {
+		parser = DefaultParser{}
+	}
 
 	s := &Server{
-		cfg:        cfg,
-		pathVal:    cfg.Path,
-		connectTO:  connectTO,
-		skipRecMW:  skipMW,
-		logger:     logger,
-		adapterFac: adapterFac,
-		nsps:       make(map[string]*Namespace),
+		cfg:         cfg,
+		pathVal:     cfg.Path,
+		connectTO:   connectTO,
+		skipRecMW:   skipMW,
+		logger:      logger,
+		parser:      parser,
+		decoderOpts: cfg.DecoderOptions,
+		adapterFac:  adapterFac,
+		nsps:        make(map[string]*Namespace),
 	}
 
 	if createRoot {
@@ -201,6 +211,26 @@ func (s *Server) Engine() *engineio.Server {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.boundEio
+}
+
+// HTTPServer returns the http.Server created by ListenAndServe/ListenAndServeTLS, if any.
+func (s *Server) HTTPServer() *http.Server {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.httpServer
+}
+
+// AdapterFactory returns the active AdapterFactory configured on this server.
+func (s *Server) AdapterFactory() AdapterFactory {
+	return s.getAdapterFactory()
+}
+
+// Parser returns the Parser configured on this server (defaulting to DefaultParser{}).
+func (s *Server) Parser() Parser {
+	if s.parser == nil {
+		return DefaultParser{}
+	}
+	return s.parser
 }
 
 // InitError returns any adapter initialization error recorded during startup or namespace creation.
@@ -562,6 +592,25 @@ func (s *Server) OfFunc(matchFn func(name string, auth map[string]any) bool, fn 
 	return parent
 }
 
+// OfFuncAsync registers a dynamic parent namespace matched by an asynchronous callback function
+// (matching official ParentNspNameMatchFn, socket.io/lib/index.ts:67-71, 379-413).
+func (s *Server) OfFuncAsync(matchFn func(name string, auth map[string]any, done func(err error, allow bool)), fn ...func(*Socket)) *ParentNamespace {
+	if matchFn == nil {
+		return nil
+	}
+	parent := newParentNamespace(s)
+	s.mu.Lock()
+	s.parentNsps = append(s.parentNsps, &parentNspEntry{
+		asyncMatchFn: matchFn,
+		parent:       parent,
+	})
+	s.mu.Unlock()
+	for _, cb := range fn {
+		parent.OnConnection(cb)
+	}
+	return parent
+}
+
 func (s *Server) hasNamespace(name string) bool {
 	if !strings.HasPrefix(name, "/") {
 		name = "/" + name
@@ -598,37 +647,73 @@ func (s *Server) cleanupPreConnectForClient(client *Client) {
 	}
 }
 
-// checkNamespace translates official Server._checkNamespace (index.ts:379-413).
-func (s *Server) checkNamespace(name string, auth map[string]any) *Namespace {
-	if !strings.HasPrefix(name, "/") {
-		name = "/" + name
-	}
+func (s *Server) getOrCreateDynamicChild(parent *ParentNamespace, name string) *Namespace {
 	s.nspCreateMu.Lock()
 	defer s.nspCreateMu.Unlock()
 
 	s.mu.RLock()
+	existing := s.nsps[name]
+	s.mu.RUnlock()
+	if existing != nil {
+		return existing
+	}
+	return parent.CreateChild(name)
+}
+
+// checkNamespace translates official Server._checkNamespace (index.ts:379-413),
+// supporting both synchronous (OfFunc/OfRegexp) and asynchronous (OfFuncAsync) matchers.
+func (s *Server) checkNamespace(name string, auth map[string]any, fn func(*Namespace)) {
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	if fn == nil {
+		return
+	}
+	s.mu.RLock()
 	if existing := s.nsps[name]; existing != nil {
 		s.mu.RUnlock()
-		return existing
+		fn(existing)
+		return
 	}
 	entries := make([]*parentNspEntry, len(s.parentNsps))
 	copy(entries, s.parentNsps)
 	s.mu.RUnlock()
 
-	for _, pe := range entries {
-		if !pe.matchFn(name, auth) {
-			continue
-		}
-		// Re-check if created concurrently (index.ts:401-405).
-		s.mu.RLock()
-		existing := s.nsps[name]
-		s.mu.RUnlock()
-		if existing != nil {
-			return existing
-		}
-		return pe.parent.CreateChild(name)
+	if len(entries) == 0 {
+		fn(nil)
+		return
 	}
-	return nil
+
+	var run func(idx int)
+	run = func(idx int) {
+		for idx < len(entries) {
+			pe := entries[idx]
+			if pe.asyncMatchFn != nil {
+				var once sync.Once
+				pe.asyncMatchFn(name, auth, func(err error, allow bool) {
+					once.Do(func() {
+						if err != nil || !allow {
+							run(idx + 1)
+							return
+						}
+						fn(s.getOrCreateDynamicChild(pe.parent, name))
+					})
+				})
+				return
+			}
+			matched := false
+			if pe.matchFn != nil {
+				matched = pe.matchFn(name, auth)
+			}
+			if matched {
+				fn(s.getOrCreateDynamicChild(pe.parent, name))
+				return
+			}
+			idx++
+		}
+		fn(nil)
+	}
+	run(0)
 }
 
 // Use registers a connection middleware on the root "/" namespace (matching index.ts:879-887).
@@ -665,20 +750,13 @@ func (s *Server) OffServerSideEvent(event string) *Server {
 // OnNewNamespace registers a callback invoked whenever a new namespace is created
 // (matching official io.of("/").on("new_namespace"), index.ts:54-61, 825).
 func (s *Server) OnNewNamespace(fn func(*Namespace)) *Server {
-	if fn == nil {
-		return s
-	}
-	s.sockets.mu.Lock()
-	s.sockets.onNewNspFns = append(s.sockets.onNewNspFns, fn)
-	s.sockets.mu.Unlock()
+	s.sockets.OnNewNamespace(fn)
 	return s
 }
 
 // OffNewNamespace removes all new_namespace callbacks on the root "/" namespace.
 func (s *Server) OffNewNamespace() *Server {
-	s.sockets.mu.Lock()
-	s.sockets.onNewNspFns = nil
-	s.sockets.mu.Unlock()
+	s.sockets.OffNewNamespace()
 	return s
 }
 

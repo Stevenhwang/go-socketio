@@ -51,3 +51,37 @@ func isServerReservedEvent(name string) bool {
 	_, ok := serverReservedEvents[name]
 	return ok
 }
+
+// PacketEncoder encodes a Socket.IO Packet into wire items (text and optional binary attachments).
+type PacketEncoder interface {
+	Encode(obj Packet) ([]EncodedItem, error)
+}
+
+// PacketDecoder decodes incoming text and binary Engine.IO messages into Socket.IO Packets.
+type PacketDecoder interface {
+	AddString(str string) error
+	AddBinary(data []byte) error
+	AddBase64(b64 string) error
+	SetOnDecoded(fn func(Packet))
+	Destroy()
+}
+
+// Parser constructs per-connection PacketEncoders and PacketDecoders
+// (matching official ServerOptions.parser, socket.io/lib/index.ts:101, 326).
+type Parser interface {
+	NewEncoder() PacketEncoder
+	NewDecoder(opts DecoderOptions) PacketDecoder
+}
+
+// DefaultParser is the built-in Socket.IO v5 JSON+binary parser.
+type DefaultParser struct{}
+
+// NewEncoder creates a new built-in Encoder.
+func (DefaultParser) NewEncoder() PacketEncoder {
+	return &Encoder{}
+}
+
+// NewDecoder creates a new built-in Decoder with opts.
+func (DefaultParser) NewDecoder(opts DecoderOptions) PacketDecoder {
+	return NewDecoder(opts)
+}
