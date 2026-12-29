@@ -200,6 +200,10 @@ func (c *Client) clearConnectingNsp(name string) {
 }
 
 func (c *Client) doConnect(name string, auth map[string]any) {
+	c.doConnectAttempt(name, auth, true)
+}
+
+func (c *Client) doConnectAttempt(name string, auth map[string]any, retryOnCleanup bool) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -213,7 +217,11 @@ func (c *Client) doConnect(name string, auth map[string]any) {
 	c.mu.Unlock()
 
 	nsp := c.server.Of(name)
-	nsp.add(
+	if nsp == nil {
+		c.clearConnectingNsp(name)
+		return
+	}
+	ok := nsp.add(
 		c,
 		auth,
 		func(sock *Socket) bool {
@@ -236,6 +244,10 @@ func (c *Client) doConnect(name string, auth map[string]any) {
 			c.clearConnectingNsp(name)
 		},
 	)
+	if !ok && retryOnCleanup {
+		// Dynamic child namespace was concurrently cleaned up as it emptied; re-resolve once.
+		c.connect(name, auth)
+	}
 }
 
 func (c *Client) disconnect() {

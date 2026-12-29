@@ -215,25 +215,42 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 	child.onConnectionFns = append(child.onConnectionFns, connFns...)
 	if p.server != nil && p.server.cfg.CleanupEmptyChildNamespaces {
 		child.onSocketRemoved = func(c *Namespace, _ *Socket) {
-			c.mu.Lock()
-			if len(c.sockets) != 0 || len(c.preConnectSockets) != 0 {
-				c.mu.Unlock()
-				return
-			}
-			onRemoved := c.onSocketRemoved
-			c.onSocketRemoved = nil
-			c.mu.Unlock()
-			if onRemoved == nil {
+			if c.cleanedUp {
 				return
 			}
 
-			// Remove references BEFORE closing adapter, guarded against ABA replacement.
-			p.server.deleteNamespace(c.name, c)
+			// Acquire locks in strict hierarchy: server.mu -> parent.mu -> child.mu
+			// so we atomically verify emptiness, mark c.cleanedUp, and remove references
+			// before closing the adapter, preventing new connections from racing onto a dying child.
+			var srv *Server
+			if p.server != nil {
+				srv = p.server
+				srv.mu.Lock()
+			}
 			p.mu.Lock()
+			c.mu.Lock()
+			if c.cleanedUp || len(c.sockets) != 0 || len(c.preConnectSockets) != 0 {
+				c.mu.Unlock()
+				p.mu.Unlock()
+				if srv != nil {
+					srv.mu.Unlock()
+				}
+				return
+			}
+			c.cleanedUp = true
+			c.onSocketRemoved = nil
+			if srv != nil && srv.nsps[c.name] == c {
+				delete(srv.nsps, c.name)
+			}
 			if p.children[c.name] == c {
 				delete(p.children, c.name)
 			}
+			c.mu.Unlock()
 			p.mu.Unlock()
+			if srv != nil {
+				srv.mu.Unlock()
+			}
+
 			if ad := c.getAdapter(); ad != nil {
 				_ = ad.Close()
 			}
@@ -253,7 +270,22 @@ func (p *ParentNamespace) CreateChild(name string) *Namespace {
 	p.mu.Unlock()
 
 	if p.server != nil {
-		p.server.registerNamespace(name, child)
+		registered, cur := p.server.tryRegisterNamespace(name, child)
+		if !registered {
+			p.mu.Lock()
+			if p.children[name] == child {
+				delete(p.children, name)
+			}
+			p.mu.Unlock()
+			if ad := child.getAdapter(); ad != nil {
+				_ = ad.Close()
+				child.setAdapter(nil)
+			}
+			if cur != nil {
+				return cur
+			}
+			return child
+		}
 	}
 
 	// Notify any new_namespace listeners registered on parent namespace and server.sockets (parent-namespace.ts:96).
@@ -382,11 +414,14 @@ func (op *ParentBroadcastOperator) Emit(event string, args ...any) error {
 	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
+	ad := op.parent.getAdapter()
+	if ad == nil {
+		return ErrUnsupported
+	}
 	data := make([]any, 0, 1+len(args))
 	data = append(data, event)
 	data = append(data, args...)
 	pkt := Packet{Type: PacketEvent, Data: data}
-	ad := op.parent.getAdapter()
 	return ad.Broadcast(&pkt, BroadcastOptions{
 		Rooms:  op.rooms,
 		Except: op.exceptRooms,
@@ -518,13 +553,18 @@ func (a *parentBroadcastAdapter) Broadcast(packet *Packet, opts BroadcastOptions
 	if packet == nil {
 		return nil
 	}
+	var firstErr error
 	for _, child := range a.parent.childNamespaces() {
 		if ad := child.getAdapter(); ad != nil {
 			pktCopy := *packet
-			_ = ad.Broadcast(&pktCopy, opts)
+			if err := ad.Broadcast(&pktCopy, opts); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else if firstErr == nil {
+			firstErr = ErrUnsupported
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (a *parentBroadcastAdapter) BroadcastWithAck(packet *Packet, opts BroadcastOptions, clientCountCallback func(int), ack func([]any)) error {

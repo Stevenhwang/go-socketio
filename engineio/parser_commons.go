@@ -31,7 +31,7 @@ type Packet struct {
 	Type     PacketType
 	Data     []byte
 	IsBinary bool
-	Compress *bool // nil defaults to true (matching official options.compress !== false)
+	Compress *bool // nil defaults to false in ShouldCompress; Socket.Send/SendText/SendBinary default to true
 }
 
 // ShouldCompress reports whether HTTP polling compression is enabled for this packet

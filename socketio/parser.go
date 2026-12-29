@@ -147,27 +147,36 @@ func applyReplacer(key string, val any, replacer func(key string, value any) any
 	if val == nil {
 		return nil
 	}
+	return applyReplacerChildren(val, replacer)
+}
+
+func applyReplacerChildren(val any, replacer func(key string, value any) any) any {
 	switch v := val.(type) {
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			r := applyReplacer(strconv.Itoa(i), item, replacer)
-			out[i] = r
+			out[i] = applyReplacer(strconv.Itoa(i), item, replacer)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, item := range v {
-			orig := replacer(k, item)
-			if orig == nil {
+			transformed := replacer(k, item)
+			if transformed == nil {
 				// Matching JS JSON.stringify(val, replacer): returning undefined/nil omits the key.
 				continue
 			}
-			out[k] = applyReplacer(k, orig, replacer)
+			out[k] = applyReplacerChildren(transformed, replacer)
 		}
 		return out
 	default:
 		rv := reflect.ValueOf(val)
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return val
+			}
+			return applyReplacerChildren(rv.Elem().Interface(), replacer)
+		}
 		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() != reflect.Uint8 {
 			out := make([]any, rv.Len())
 			for i := 0; i < rv.Len(); i++ {
@@ -180,15 +189,123 @@ func applyReplacer(key string, val any, replacer func(key string, value any) any
 			iter := rv.MapRange()
 			for iter.Next() {
 				k := iter.Key().String()
-				orig := replacer(k, iter.Value().Interface())
-				if orig == nil {
+				transformed := replacer(k, iter.Value().Interface())
+				if transformed == nil {
 					continue
 				}
-				out[k] = applyReplacer(k, orig, replacer)
+				out[k] = applyReplacerChildren(transformed, replacer)
 			}
 			return out
 		}
+		if rv.Kind() == reflect.Struct {
+			out := make(map[string]any)
+			applyReplacerStruct(rv, rv.Type(), out, replacer, make(map[uintptr]bool), 0)
+			return out
+		}
 		return val
+	}
+}
+
+func applyReplacerStruct(rv reflect.Value, t reflect.Type, out map[string]any, replacer func(key string, value any) any, visited map[uintptr]bool, depth int) {
+	if depth > maxEncodeBinaryDepth {
+		return
+	}
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" || !sf.IsExported() {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		name := parts[0]
+		omitempty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitempty = true
+			}
+		}
+		fv := rv.Field(i)
+		if !fv.CanInterface() || (omitempty && isEmptyJSONValue(fv)) {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if name == "" {
+			continue
+		}
+		transformed := replacer(name, fv.Interface())
+		if transformed == nil {
+			continue
+		}
+		out[name] = applyReplacerChildren(transformed, replacer)
+	}
+	for i := 0; i < rv.NumField(); i++ {
+		sf := t.Field(i)
+		if !sf.Anonymous {
+			continue
+		}
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		name := parts[0]
+		omitempty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" {
+				omitempty = true
+			}
+		}
+		fv := rv.Field(i)
+		if name == "" {
+			ft := sf.Type
+			fval := fv
+			if fval.Kind() == reflect.Pointer {
+				if fval.IsNil() {
+					continue
+				}
+				ptr := fval.Pointer()
+				if visited[ptr] {
+					continue
+				}
+				visited[ptr] = true
+				ft = fval.Type().Elem()
+				fval = fval.Elem()
+				if ft.Kind() == reflect.Struct {
+					applyReplacerStruct(fval, ft, out, replacer, visited, depth+1)
+					delete(visited, ptr)
+					continue
+				}
+				delete(visited, ptr)
+				if !sf.IsExported() || !fv.CanInterface() {
+					continue
+				}
+			} else if ft.Kind() == reflect.Struct {
+				applyReplacerStruct(fval, ft, out, replacer, visited, depth+1)
+				continue
+			}
+		}
+		if !sf.IsExported() || !fv.CanInterface() || (omitempty && isEmptyJSONValue(fv)) {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		if name == "" {
+			continue
+		}
+		if _, exists := out[name]; exists {
+			continue
+		}
+		transformed := replacer(name, fv.Interface())
+		if transformed == nil {
+			continue
+		}
+		out[name] = applyReplacerChildren(transformed, replacer)
 	}
 }
 

@@ -107,13 +107,14 @@ type Server struct {
 	logger                 *slog.Logger
 
 	mu           sync.RWMutex
+	cbMu         sync.RWMutex
 	clients      map[string]*Socket
 	clientsCount int
 	middlewares  []func(http.ResponseWriter, *http.Request) error
 	closed       bool
 	httpServer   *http.Server
 
-	// Callbacks (Go-idiomatic typed handlers, invoked outside mu).
+	// Callbacks (Go-idiomatic typed handlers; use SetOn* / SetAllowRequest / SetGenerateID for concurrent updates).
 	OnConnection      func(*Socket)
 	OnConnectionError func(*ConnectionError)
 	OnFlush           func(*Socket, []Packet)
@@ -367,6 +368,22 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// closeClients marks the server closed and tears down all active clients without calling http.Server.Shutdown.
+func (s *Server) closeClients() {
+	s.mu.Lock()
+	s.closed = true
+	clients := make([]*Socket, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.Unlock()
+
+	for _, c := range clients {
+		c.Close(true)
+		s.unregisterClient(c.ID(), c)
+	}
+}
+
 // ListenAndServe starts a dedicated http.Server bound to addr serving this Engine.IO server.
 // Unlike the package-level ListenAndServe helper, configuring this method lets callers register
 // middlewares and callbacks (OnConnection, AllowRequest, Use) on srv beforehand.
@@ -381,6 +398,7 @@ func (s *Server) ListenAndServe(addr string) error {
 	s.httpServer = httpSrv
 	s.mu.Unlock()
 	err := httpSrv.ListenAndServe()
+	s.closeClients()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -674,12 +692,15 @@ func (s *Server) verifyOK(er *engineRequest, upgrade bool, fn func(ok bool, code
 		return
 	}
 
-	if s.AllowRequest == nil {
+	s.cbMu.RLock()
+	allowFn := s.AllowRequest
+	s.cbMu.RUnlock()
+	if allowFn == nil {
 		fn(true, 0, nil)
 		return
 	}
 
-	allow, msg := s.AllowRequest(er.req)
+	allow, msg := allowFn(er.req)
 	if !allow {
 		fn(false, ErrCodeForbidden, map[string]any{"message": msg})
 		return
@@ -752,6 +773,10 @@ func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
 	// before emitting connection, while deferring any early incoming packets until OnConnection installs its handler.
 	sock.beginDeferMessages()
 	pollTrans.OnRequest(w, er.req)
+	if sock.ReadyState() == SocketReadyClosed {
+		sock.endDeferMessages()
+		return
+	}
 	s.fireConnection(sock)
 	sock.endDeferMessages()
 }
@@ -764,6 +789,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err == nil {
 			_ = conn.CloseNow()
+		} else {
+			s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
 		}
 		return
 	}
@@ -779,6 +806,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err == nil {
 				closeWSNormal(conn)
+			} else {
+				s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
 			}
 			return
 		}
@@ -786,6 +815,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 			conn, err := websocket.Accept(w, er.req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err == nil {
 				closeWSNormal(conn)
+			} else {
+				s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
 			}
 			return
 		}
@@ -801,6 +832,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 		if err != nil {
 			client.cancelUpgrading()
+			s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
 			return
 		}
 		maxSize := s.opts.MaxHTTPBufferSize
@@ -850,6 +882,7 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 
 	conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 	if err != nil {
+		s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
 		return
 	}
 	maxSize := s.opts.MaxHTTPBufferSize
@@ -869,7 +902,10 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		s.unregisterClient(id, sock)
 	})
 	sock.beginDeferMessages()
-	sock.onOpen()
+	if !sock.onOpen() {
+		sock.endDeferMessages()
+		return
+	}
 	wsTrans.enableRead()
 	s.fireConnection(sock)
 	sock.endDeferMessages()
@@ -899,10 +935,69 @@ func (s *Server) unregisterClient(id string, sock *Socket) {
 }
 
 func (s *Server) generateSocketID(r *http.Request) (string, error) {
-	if s.GenerateID != nil {
-		return s.GenerateID(r)
+	s.cbMu.RLock()
+	gen := s.GenerateID
+	s.cbMu.RUnlock()
+	if gen != nil {
+		return gen(r)
 	}
 	return generateID(), nil
+}
+
+// SetOnConnection safely sets the connection callback.
+func (s *Server) SetOnConnection(fn func(*Socket)) {
+	s.cbMu.Lock()
+	s.OnConnection = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnConnectionError safely sets the connection_error callback.
+func (s *Server) SetOnConnectionError(fn func(*ConnectionError)) {
+	s.cbMu.Lock()
+	s.OnConnectionError = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnFlush safely sets the flush callback.
+func (s *Server) SetOnFlush(fn func(*Socket, []Packet)) {
+	s.cbMu.Lock()
+	s.OnFlush = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnDrain safely sets the drain callback.
+func (s *Server) SetOnDrain(fn func(*Socket)) {
+	s.cbMu.Lock()
+	s.OnDrain = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnInitialHeaders safely sets the initial_headers callback.
+func (s *Server) SetOnInitialHeaders(fn func(http.Header, *http.Request)) {
+	s.cbMu.Lock()
+	s.OnInitialHeaders = fn
+	s.cbMu.Unlock()
+}
+
+// SetOnHeaders safely sets the headers callback.
+func (s *Server) SetOnHeaders(fn func(http.Header, *http.Request)) {
+	s.cbMu.Lock()
+	s.OnHeaders = fn
+	s.cbMu.Unlock()
+}
+
+// SetAllowRequest safely sets the handshake allowRequest hook.
+func (s *Server) SetAllowRequest(fn func(*http.Request) (allow bool, errMsg string)) {
+	s.cbMu.Lock()
+	s.AllowRequest = fn
+	s.cbMu.Unlock()
+}
+
+// SetGenerateID safely sets the custom session ID generator.
+func (s *Server) SetGenerateID(fn func(*http.Request) (string, error)) {
+	s.cbMu.Lock()
+	s.GenerateID = fn
+	s.cbMu.Unlock()
 }
 
 func closeWSNormal(conn *websocket.Conn) {
@@ -955,10 +1050,13 @@ func (s *Server) maxHTTPBufferSize() int64      { return s.opts.MaxHTTPBufferSiz
 func (s *Server) initialPacket() *Message       { return s.initialPkt }
 
 func (s *Server) emitConnectionError(er *engineRequest, code ErrorCode, errCtx map[string]any) {
-	if s.OnConnectionError == nil {
+	s.cbMu.RLock()
+	fn := s.OnConnectionError
+	s.cbMu.RUnlock()
+	if fn == nil {
 		return
 	}
-	s.OnConnectionError(&ConnectionError{
+	fn(&ConnectionError{
 		Request: er.req,
 		Code:    code,
 		Message: errorMessages[code],
@@ -967,32 +1065,47 @@ func (s *Server) emitConnectionError(er *engineRequest, code ErrorCode, errCtx m
 }
 
 func (s *Server) fireConnection(sock *Socket) {
-	if s.OnConnection != nil {
-		s.OnConnection(sock)
+	s.cbMu.RLock()
+	fn := s.OnConnection
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(sock)
 	}
 }
 
 func (s *Server) fireInitialHeaders(h http.Header, r *http.Request) {
-	if s.OnInitialHeaders != nil {
-		s.OnInitialHeaders(h, r)
+	s.cbMu.RLock()
+	fn := s.OnInitialHeaders
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(h, r)
 	}
 }
 
 func (s *Server) fireHeaders(h http.Header, r *http.Request) {
-	if s.OnHeaders != nil {
-		s.OnHeaders(h, r)
+	s.cbMu.RLock()
+	fn := s.OnHeaders
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(h, r)
 	}
 }
 
 func (s *Server) fireFlush(sock *Socket, buf []Packet) {
-	if s.OnFlush != nil {
-		s.OnFlush(sock, buf)
+	s.cbMu.RLock()
+	fn := s.OnFlush
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(sock, buf)
 	}
 }
 
 func (s *Server) fireDrain(sock *Socket) {
-	if s.OnDrain != nil {
-		s.OnDrain(sock)
+	s.cbMu.RLock()
+	fn := s.OnDrain
+	s.cbMu.RUnlock()
+	if fn != nil {
+		fn(sock)
 	}
 }
 

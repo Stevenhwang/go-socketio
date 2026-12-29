@@ -82,6 +82,9 @@ func NewClusterAdapterWithHeartbeat(
 	if opts.HeartbeatTimeout <= 0 {
 		opts.HeartbeatTimeout = defaultHeartbeatTimeout
 	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultClusterTimeout
+	}
 
 	var recEnabled bool
 	var recMaxDur = defaultRecoveryMaxDuration
@@ -307,11 +310,11 @@ func (a *ClusterAdapterWithHeartbeat) ServerCount(ctx context.Context) (int, err
 	return count, nil
 }
 
-func (a *ClusterAdapterWithHeartbeat) hasPeers() bool {
-	a.hbMu.Lock()
-	n := len(a.nodesMap)
-	a.hbMu.Unlock()
-	return n > 0
+func (a *ClusterAdapterWithHeartbeat) rpcTimeout() time.Duration {
+	if a.opts.Timeout > 0 {
+		return a.opts.Timeout
+	}
+	return defaultClusterTimeout
 }
 
 func (a *ClusterAdapterWithHeartbeat) debugLog(msg string, args ...any) {
@@ -425,6 +428,22 @@ func (a *ClusterAdapterWithHeartbeat) RestoreSession(ctx context.Context, pid Pr
 	return a.SessionAwareAdapter.RestoreSession(ctx, pid, offset)
 }
 
+// recordLocalBroadcast delivers a single-socket emit locally and records it for CSR
+// (local SessionAwareAdapter or external SessionStore) without publishing a unicast ClusterMessage
+// across the cluster bus.
+func (a *ClusterAdapterWithHeartbeat) recordLocalBroadcast(packet *Packet, opts BroadcastOptions) error {
+	if packet == nil {
+		return nil
+	}
+	if a.closed.Load() {
+		return ErrClusterClosed
+	}
+	if a.recoveryEnabled {
+		return a.applyOffsetAndBroadcast(packet, opts, "")
+	}
+	return a.broadcastDirect(packet, opts)
+}
+
 // BroadcastWithAck translates official ClusterAdapter.broadcastWithAck (cluster-adapter.ts:476-508).
 func (a *ClusterAdapterWithHeartbeat) BroadcastWithAck(
 	packet *Packet,
@@ -456,7 +475,7 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 	}
 	onlyLocal := opts.Flags.Local
 	var cancel func()
-	if !onlyLocal && a.hasPeers() {
+	if !onlyLocal {
 		requestID := randomClusterID()
 		entry := &clusterAckRequest{
 			clientCountCallback: clientCountCallback,
@@ -612,7 +631,7 @@ func (a *ClusterAdapterWithHeartbeat) FetchSockets(opts BroadcastOptions) ([]Soc
 		return localSockets, nil
 	}
 
-	timeout := defaultClusterTimeout
+	timeout := a.rpcTimeout()
 	if opts.Flags.Timeout != nil {
 		timeout = max(0, *opts.Flags.Timeout)
 	}
@@ -726,7 +745,7 @@ func (a *ClusterAdapterWithHeartbeat) ServerSideEmit(packet []any) error {
 	}
 	if ackFn != nil {
 		go func() {
-			resps, err := a.ServerSideEmitWithAck(context.Background(), defaultClusterTimeout, payload)
+			resps, err := a.ServerSideEmitWithAck(context.Background(), a.rpcTimeout(), payload)
 			if err != nil {
 				ackFn(append(resps, err)...)
 				return
@@ -777,7 +796,7 @@ func (a *ClusterAdapterWithHeartbeat) ServerSideEmitWithAck(ctx context.Context,
 	}
 
 	if timeout <= 0 {
-		timeout = defaultClusterTimeout
+		timeout = a.rpcTimeout()
 	}
 	requestID := randomClusterID()
 	resCh := make(chan struct {
@@ -1075,6 +1094,16 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 				})
 			})
 		})
+		var eventName string
+		if len(pktArgs) > 0 {
+			eventName = formatEventName(pktArgs[0])
+		}
+		if len(pktArgs) == 0 || isServerReservedEvent(eventName) || !nsp.HasServerSideListeners(eventName) {
+			// No listener registered on this node: reply immediately with nil so cluster peers
+			// do not hang until ErrClusterTimeout waiting for a node that does not handle this event.
+			cb()
+			return
+		}
 		full := make([]any, 0, len(pktArgs)+1)
 		full = append(full, pktArgs...)
 		full = append(full, cb)

@@ -34,6 +34,7 @@ type Namespace struct {
 	onConnectionFns   []func(*Socket)
 	onNewNspFns       []func(*Namespace)
 	onSocketRemoved   func(nsp *Namespace, sock *Socket)
+	cleanedUp         bool
 
 	serverSideEmitter eventEmitter
 	ids               atomic.Int64
@@ -114,8 +115,10 @@ func (n *Namespace) initAdapter() error {
 			if n.name == "/" {
 				n.server.setInitErr(err)
 			} else {
-				// Close failed dynamic/extra namespace adapter so background goroutines do not leak.
+				// Close and detach failed dynamic/extra namespace adapter so goroutines do not leak
+				// and subsequent calls do not invoke methods on a closed broken adapter.
 				_ = ad.Close()
+				n.setAdapter(nil)
 			}
 			return err
 		}
@@ -346,10 +349,14 @@ func (n *Namespace) ServerSideEmit(event string, args ...any) error {
 	if isServerReservedEvent(event) {
 		return ErrReservedEvent
 	}
+	ad := n.getAdapter()
+	if ad == nil {
+		return ErrUnsupported
+	}
 	pkt := make([]any, 0, 1+len(args))
 	pkt = append(pkt, event)
 	pkt = append(pkt, args...)
-	return n.getAdapter().ServerSideEmit(pkt)
+	return ad.ServerSideEmit(pkt)
 }
 
 // ServerSideEmitWithAck sends a message to cluster peers and waits for acknowledgements
@@ -423,10 +430,18 @@ func (n *Namespace) DisconnectSockets(closeConn ...bool) error {
 // add translates official Namespace._add & _createSocket (namespace.ts:335-406).
 // onRegistered registers the socket on Client BEFORE writing the CONNECT packet (returns false if client closed);
 // onFinish is invoked whenever add finishes or aborts.
-func (n *Namespace) add(client *Client, auth map[string]any, onRegistered func(*Socket) bool, onFinish func()) {
+// Returns false if this namespace was concurrently cleaned up (caller should re-resolve the namespace).
+func (n *Namespace) add(client *Client, auth map[string]any, onRegistered func(*Socket) bool, onFinish func()) bool {
 	sock := n.createSocket(client, auth)
 
 	n.mu.Lock()
+	if n.cleanedUp {
+		n.mu.Unlock()
+		if onFinish != nil {
+			onFinish()
+		}
+		return false
+	}
 	n.preConnectSockets[sock.id] = sock
 	skipMiddlewares := n.server != nil &&
 		n.server.cfg.ConnectionStateRecovery.Enabled &&
@@ -446,7 +461,7 @@ func (n *Namespace) add(client *Client, auth map[string]any, onRegistered func(*
 	if skipMiddlewares {
 		n.doConnect(sock, onRegistered)
 		finish()
-		return
+		return true
 	}
 
 	var runNext func(i int, err error)
@@ -477,6 +492,7 @@ func (n *Namespace) add(client *Client, auth map[string]any, onRegistered func(*
 	}
 
 	runNext(0, nil)
+	return true
 }
 
 func (n *Namespace) createSocket(client *Client, auth map[string]any) *Socket {

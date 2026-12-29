@@ -208,6 +208,9 @@ func collectStructFields(rv reflect.Value, t reflect.Type, out map[string]any, b
 		if err != nil {
 			return err
 		}
+		if _, exists := out[name]; exists {
+			continue
+		}
 		if stringOpt && val != nil {
 			if s, ok := formatJSONStringOption(val); ok {
 				val = s
@@ -376,7 +379,7 @@ func extractBinaryBytes(rv reflect.Value) ([]byte, bool) {
 		copy(cp, b)
 		return cp, true
 	}
-	if rv.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && t != rawJSONType {
+	if rv.Kind() == reflect.Slice && !rv.IsNil() && t.Elem().Kind() == reflect.Uint8 && t != rawJSONType {
 		b := rv.Bytes()
 		cp := make([]byte, len(b))
 		copy(cp, b)

@@ -20,8 +20,8 @@ func TestCovServerNamespaceAndParentNamespaceAPIs(t *testing.T) {
 	srv := New()
 	defer srv.Close()
 
-	if srv.Engine() != nil {
-		t.Fatal("expected nil Engine before ServeHTTP")
+	if srv.Engine() == nil {
+		t.Fatal("expected non-nil Engine before ServeHTTP")
 	}
 	srv.SetPath("/custom-sio/")
 	if srv.Path() != "/custom-sio" {

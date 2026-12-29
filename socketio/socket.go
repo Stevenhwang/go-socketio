@@ -684,6 +684,13 @@ func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any),
 	if isReservedEvent(event) {
 		return -1, ErrReservedEvent
 	}
+	s.mu.Lock()
+	connected := s.connected && !s.closing
+	s.mu.Unlock()
+	if !connected {
+		return -1, errors.New("socketio: socket disconnected")
+	}
+
 	data := make([]any, 0, 1+len(args))
 	data = append(data, event)
 	data = append(data, args...)
@@ -709,11 +716,19 @@ func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any),
 	ad := s.getAdapter()
 
 	if csrEnabled && ad != nil {
-		if err := ad.Broadcast(&pkt, BroadcastOptions{
+		bcastOpts := BroadcastOptions{
 			Rooms:  map[string]struct{}{s.id: {}},
 			Except: map[string]struct{}{},
 			Flags:  flags,
-		}); err != nil {
+		}
+		var err error
+		if recorder, ok := ad.(localCSRRecorder); ok {
+			err = recorder.recordLocalBroadcast(&pkt, bcastOpts)
+		} else {
+			bcastOpts.Flags.Local = true
+			err = ad.Broadcast(&pkt, bcastOpts)
+		}
+		if err != nil {
 			if ackID >= 0 {
 				s.deleteAck(ackID)
 			}
@@ -1164,7 +1179,6 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	onDisconnecting := s.OnDisconnecting
 	onDisconnectFn := s.OnDisconnect
 	csrEnabled := s.server != nil && s.server.cfg.ConnectionStateRecovery.Enabled
-	data := s.data
 	s.mu.Unlock()
 
 	if onDisconnecting != nil {
@@ -1178,6 +1192,7 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 	if csrEnabled && s.pid != "" {
 		if _, recoverable := recoverableDisconnectReasons[reason]; recoverable && ad != nil {
 			rooms := s.Rooms()
+			data := s.Data()
 			_ = ad.PersistSession(SessionToPersist{
 				SID:   s.id,
 				PID:   s.pid,

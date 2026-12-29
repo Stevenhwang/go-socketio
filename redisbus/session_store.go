@@ -343,6 +343,7 @@ func (s *RedisSessionStore) RecordPacket(
 	defer cancel()
 
 	listKey, hashKey := s.PacketKeys(nsp)
+	ttlMs := max(int64(1), effTTL.Milliseconds())
 	if err := recordPacketLua.Run(
 		opCtx,
 		s.client,
@@ -350,7 +351,7 @@ func (s *RedisSessionStore) RecordPacket(
 		offset,
 		raw,
 		s.maxPackets,
-		effTTL.Milliseconds(),
+		ttlMs,
 	).Err(); err != nil {
 		return err
 	}

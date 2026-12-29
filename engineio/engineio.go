@@ -39,6 +39,7 @@ func Listen(addr string, cfg Config) (*Server, *http.Server) {
 func ListenAndServe(addr string, cfg Config) (*Server, error) {
 	srv, httpSrv := Listen(addr, cfg)
 	err := httpSrv.ListenAndServe()
+	srv.closeClients()
 	if err == http.ErrServerClosed {
 		return srv, nil
 	}

@@ -238,7 +238,7 @@ func (b *transportBase) emitHeaders(h http.Header, r *http.Request) {
 // is not stolen so that Close(fn)'s completion callback determines the close reason (e.g. "forced close").
 func (b *transportBase) markClosedAndTakeCallback() (func(), bool) {
 	b.mu.Lock()
-	wasOpen := b.readyState == TransportReadyOpen
+	wasOpen := b.readyState == TransportReadyOpen && !b.discarded
 	b.readyState = TransportReadyClosed
 	b.writable = false
 	if !wasOpen || b.closedNotified {

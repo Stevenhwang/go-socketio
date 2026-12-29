@@ -105,6 +105,9 @@ func (b *BroadcastOperator) Emit(event string, args ...any) error {
 	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
+	if b.adapter == nil {
+		return ErrUnsupported
+	}
 	data := make([]any, 0, 1+len(args))
 	data = append(data, event)
 	data = append(data, args...)
@@ -130,6 +133,9 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if b.adapter == nil {
+		return nil, ErrUnsupported
 	}
 
 	data := make([]any, 0, 1+len(args))
@@ -174,7 +180,7 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		mu.Lock()
 		expectedClientCount += clientCount
 		actualServerCount++
-		if !timedOut && expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
+		if !timedOut && expectedServerCount >= 0 && actualServerCount >= expectedServerCount && len(responses) >= expectedClientCount {
 			closeDone()
 		}
 		mu.Unlock()
@@ -189,7 +195,7 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 		mu.Lock()
 		if !timedOut {
 			responses = append(responses, resp)
-			if expectedServerCount >= 0 && expectedServerCount == actualServerCount && len(responses) == expectedClientCount {
+			if expectedServerCount >= 0 && actualServerCount >= expectedServerCount && len(responses) >= expectedClientCount {
 				closeDone()
 			}
 		}
@@ -291,6 +297,9 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 
 // AllSockets returns matching socket IDs (matching broadcast-operator.ts:347-354).
 func (b *BroadcastOperator) AllSockets() (map[SocketID]struct{}, error) {
+	if b.adapter == nil {
+		return nil, ErrUnsupported
+	}
 	return b.adapter.Sockets(b.rooms)
 }
 
@@ -306,6 +315,9 @@ func (b *BroadcastOperator) FetchSocketsContext(ctx context.Context) ([]*RemoteS
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if b.adapter == nil {
+		return nil, ErrUnsupported
 	}
 	details, err := b.adapter.FetchSockets(BroadcastOptions{
 		Rooms:   b.rooms,
@@ -333,6 +345,9 @@ func (b *BroadcastOperator) FetchSocketsContext(ctx context.Context) ([]*RemoteS
 
 // SocketsJoin makes matching sockets join rooms (matching broadcast-operator.ts:416-425).
 func (b *BroadcastOperator) SocketsJoin(rooms ...Room) error {
+	if b.adapter == nil {
+		return ErrUnsupported
+	}
 	return b.adapter.AddSockets(BroadcastOptions{
 		Rooms:  b.rooms,
 		Except: b.exceptRooms,
@@ -342,6 +357,9 @@ func (b *BroadcastOperator) SocketsJoin(rooms ...Room) error {
 
 // SocketsLeave makes matching sockets leave rooms (matching broadcast-operator.ts:441-450).
 func (b *BroadcastOperator) SocketsLeave(rooms ...Room) error {
+	if b.adapter == nil {
+		return ErrUnsupported
+	}
 	return b.adapter.DelSockets(BroadcastOptions{
 		Rooms:  b.rooms,
 		Except: b.exceptRooms,
@@ -351,6 +369,9 @@ func (b *BroadcastOperator) SocketsLeave(rooms ...Room) error {
 
 // DisconnectSockets disconnects matching sockets (matching broadcast-operator.ts:466-475).
 func (b *BroadcastOperator) DisconnectSockets(closeConn ...bool) error {
+	if b.adapter == nil {
+		return ErrUnsupported
+	}
 	cls := false
 	if len(closeConn) > 0 {
 		cls = closeConn[0]

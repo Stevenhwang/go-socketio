@@ -49,6 +49,8 @@ type Socket struct {
 	pingDeadline            time.Time
 	upgradeCancel           func()
 	transportGen            uint64
+	flushing                bool
+	flushingTrans           Transport
 
 	deferMessages   bool
 	pendingMessages []pendingMsgEntry
@@ -377,8 +379,13 @@ func (s *Socket) TransportName() string {
 }
 
 // onOpen translates official Socket.onOpen (socket.ts:128-157).
-func (s *Socket) onOpen() {
+// Returns true if the socket transitioned to open, or false if it was already closed.
+func (s *Socket) onOpen() bool {
 	s.mu.Lock()
+	if s.readyState != SocketReadyOpening {
+		s.mu.Unlock()
+		return false
+	}
 	s.readyState = SocketReadyOpen
 	trans := s.transport
 	s.mu.Unlock()
@@ -396,28 +403,35 @@ func (s *Socket) onOpen() {
 	}
 
 	upgrades := s.getAvailableUpgrades(trans)
+	var pingIntervalMs, pingTimeoutMs, maxPayload int64
+	if s.server != nil {
+		pingIntervalMs = s.server.pingIntervalMs()
+		pingTimeoutMs = s.server.pingTimeoutMs()
+		maxPayload = s.server.maxHTTPBufferSize()
+	}
 	openPkt, err := EncodeOpenPacket(OpenPayload{
 		SID:          s.id,
 		Upgrades:     upgrades,
-		PingInterval: s.server.pingIntervalMs(),
-		PingTimeout:  s.server.pingTimeoutMs(),
-		MaxPayload:   s.server.maxHTTPBufferSize(),
+		PingInterval: pingIntervalMs,
+		PingTimeout:  pingTimeoutMs,
+		MaxPayload:   maxPayload,
 	})
 	if err == nil {
 		s.sendRawPacket(openPkt, nil)
 	}
 
-	if initPkt := s.server.initialPacket(); initPkt != nil {
-		pkt := Packet{
-			Type:     PacketMessage,
-			Data:     append([]byte(nil), initPkt.Data...),
-			IsBinary: initPkt.IsBinary,
+	if s.server != nil {
+		if initPkt := s.server.initialPacket(); initPkt != nil {
+			pkt := Packet{
+				Type:     PacketMessage,
+				Data:     append([]byte(nil), initPkt.Data...),
+				IsBinary: initPkt.IsBinary,
+			}
+			s.sendRawPacket(pkt, nil)
 		}
-		s.sendRawPacket(pkt, nil)
-	}
-
-	if s.server != nil && s.server.logger != nil {
-		s.server.logger.Debug("engineio socket opened", "sid", s.id, "transport", s.TransportName())
+		if s.server.logger != nil {
+			s.server.logger.Debug("engineio socket opened", "sid", s.id, "transport", s.TransportName())
+		}
 	}
 
 	if onOpenFn != nil {
@@ -425,6 +439,7 @@ func (s *Socket) onOpen() {
 	}
 
 	s.schedulePing()
+	return true
 }
 
 // onPacket translates official Socket.onPacket (socket.ts:165-217).
@@ -435,7 +450,7 @@ func (s *Socket) onPacket(pkt Packet) {
 		return
 	}
 
-	if s.pingTimeoutTimer != nil && !s.hasRefreshedPingTimeout && pkt.Type != PacketPong {
+	if s.pingTimeoutTimer != nil && !s.hasRefreshedPingTimeout && pkt.Type != PacketPong && s.server != nil {
 		// Official socket.ts:173-182: got packet while waiting for pong - refresh ping timeout once.
 		s.hasRefreshedPingTimeout = true
 		s.pingTimeoutGen++
@@ -446,6 +461,11 @@ func (s *Socket) onPacket(pkt Packet) {
 		s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
 			s.onPingTimeout(gen)
 		})
+	}
+
+	var pingIntervalVal time.Duration
+	if s.server != nil {
+		pingIntervalVal = s.server.pingInterval()
 	}
 
 	s.cbMu.RLock()
@@ -484,11 +504,11 @@ func (s *Socket) onPacket(pkt Packet) {
 		s.pingTimeoutGen++
 		s.hasRefreshedPingTimeout = false
 		s.pingDeadline = time.Time{}
-		if s.pingIntervalTimer != nil {
+		if s.pingIntervalTimer != nil && s.server != nil {
 			s.pingIntervalGen++
 			igen := s.pingIntervalGen
 			s.pingIntervalTimer.Stop()
-			interval := s.server.pingInterval()
+			interval := pingIntervalVal
 			s.pingIntervalTimer = time.AfterFunc(interval, func() {
 				s.onPingInterval(igen)
 			})
@@ -582,6 +602,9 @@ func (s *Socket) onError(err error) {
 
 // schedulePing translates official Socket.schedulePing (socket.ts:236-246).
 func (s *Socket) schedulePing() {
+	if s.server == nil {
+		return
+	}
 	interval := s.server.pingInterval()
 	s.mu.Lock()
 	if s.readyState != SocketReadyOpen {
@@ -600,6 +623,9 @@ func (s *Socket) schedulePing() {
 }
 
 func (s *Socket) onPingInterval(gen uint64) {
+	if s.server == nil {
+		return
+	}
 	timeout := s.server.pingTimeout()
 	s.mu.Lock()
 	if s.readyState != SocketReadyOpen || s.pingIntervalGen != gen {
@@ -873,7 +899,10 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 		}
 	}
 
-	upgradeTimeout := s.server.upgradeTimeout()
+	var upgradeTimeout time.Duration
+	if s.server != nil {
+		upgradeTimeout = s.server.upgradeTimeout()
+	}
 
 	// Register callbacks before releasing s.mu / arming timer so newTrans is fully wired.
 	type callbackSetter interface {
@@ -1227,43 +1256,92 @@ func (s *Socket) sendRawPacket(pkt Packet, onSent func(Transport)) {
 	s.flush()
 }
 
-// flush translates official Socket.flush (socket.ts:535-558).
+// flush translates official Socket.flush (socket.ts:535-558) with single-flight write serialization
+// and unsent-packet recovery across concurrent sends and transport upgrades.
 func (s *Socket) flush() {
-	s.mu.Lock()
-	if s.readyState == SocketReadyClosed || s.transport == nil || !s.transport.IsWritable() || len(s.writeBuffer) == 0 {
+	for {
+		s.mu.Lock()
+		if s.flushing || s.readyState == SocketReadyClosed || s.transport == nil || !s.transport.IsWritable() || len(s.writeBuffer) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		wbuf := s.writeBuffer
+		s.writeBuffer = nil
+		trans := s.transport
+		s.flushing = true
+		s.flushingTrans = trans
+		var batchFns []func(Transport)
+		if len(s.packetsFn) > 0 {
+			batchFns = s.packetsFn
+			s.sentCallbackFn = append(s.sentCallbackFn, batchFns)
+			s.packetsFn = nil
+		} else {
+			s.sentCallbackFn = append(s.sentCallbackFn, nil)
+		}
 		s.mu.Unlock()
-		return
-	}
-	wbuf := s.writeBuffer
-	s.writeBuffer = nil
-	trans := s.transport
-	if len(s.packetsFn) > 0 {
-		s.sentCallbackFn = append(s.sentCallbackFn, s.packetsFn)
-		s.packetsFn = nil
-	} else {
-		s.sentCallbackFn = append(s.sentCallbackFn, nil)
-	}
-	s.mu.Unlock()
 
-	s.cbMu.RLock()
-	onFlushFn := s.OnFlush
-	onDrainFn := s.OnDrain
-	s.cbMu.RUnlock()
+		s.cbMu.RLock()
+		onFlushFn := s.OnFlush
+		onDrainFn := s.OnDrain
+		s.cbMu.RUnlock()
 
-	if onFlushFn != nil {
-		onFlushFn(wbuf)
-	}
-	if s.server != nil {
-		s.server.fireFlush(s, wbuf)
-	}
+		if onFlushFn != nil {
+			onFlushFn(wbuf)
+		}
+		if s.server != nil {
+			s.server.fireFlush(s, wbuf)
+		}
 
-	trans.Send(wbuf)
+		wrote := true
+		if pt, ok := trans.(*pollingTransport); ok {
+			wrote = pt.sendChecked(wbuf)
+		} else {
+			trans.Send(wbuf)
+		}
 
-	if onDrainFn != nil {
-		onDrainFn()
-	}
-	if s.server != nil {
-		s.server.fireDrain(s)
+		if !wrote {
+			// Polling transport had no live pollSlot (e.g. discarded during upgrade or aborted GET poll).
+			// Restore unsent packets unless already closed so they are sent on the active transport.
+			s.mu.Lock()
+			if s.readyState != SocketReadyClosed {
+				s.writeBuffer = append(append([]Packet(nil), wbuf...), s.writeBuffer...)
+				if len(s.sentCallbackFn) > 0 {
+					s.sentCallbackFn = s.sentCallbackFn[:len(s.sentCallbackFn)-1]
+				}
+				if len(batchFns) > 0 {
+					restored := make([]func(Transport), 0, len(batchFns)+len(s.packetsFn))
+					restored = append(restored, batchFns...)
+					restored = append(restored, s.packetsFn...)
+					s.packetsFn = restored
+				}
+			}
+			s.flushing = false
+			s.flushingTrans = nil
+			s.mu.Unlock()
+			continue
+		}
+
+		s.mu.Lock()
+		stillOpen := s.readyState != SocketReadyClosed
+		s.mu.Unlock()
+
+		if stillOpen {
+			if onDrainFn != nil {
+				onDrainFn()
+			}
+			if s.server != nil {
+				s.server.fireDrain(s)
+			}
+		}
+
+		s.mu.Lock()
+		s.flushing = false
+		s.flushingTrans = nil
+		more := s.readyState != SocketReadyClosed && s.transport != nil && s.transport.IsWritable() && len(s.writeBuffer) > 0
+		s.mu.Unlock()
+		if !more {
+			return
+		}
 	}
 }
 
@@ -1277,13 +1355,13 @@ func (s *Socket) getAvailableUpgrades(trans Transport) []string {
 // Close translates official Socket.close (socket.ts:585-611).
 func (s *Socket) Close(discard bool) {
 	s.mu.Lock()
-	if discard && (s.readyState == SocketReadyOpen || s.readyState == SocketReadyClosing) {
+	if discard && (s.readyState == SocketReadyOpening || s.readyState == SocketReadyOpen || s.readyState == SocketReadyClosing) {
 		s.readyState = SocketReadyClosing
 		s.mu.Unlock()
 		s.closeTransport(true)
 		return
 	}
-	if s.readyState != SocketReadyOpen {
+	if s.readyState != SocketReadyOpen && s.readyState != SocketReadyOpening {
 		s.mu.Unlock()
 		return
 	}

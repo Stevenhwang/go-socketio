@@ -29,6 +29,7 @@ type pollingTransport struct {
 	transportBase
 	opts TransportOptions
 
+	writeMu     sync.Mutex
 	dataReq     *http.Request
 	dataAborted bool
 	pollSlot    *pollSlot
@@ -165,10 +166,12 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 			p.mu.Lock()
 			if p.dataReq == r {
 				timedOut.Store(true)
+				p.mu.Unlock()
+				rc := http.NewResponseController(w)
+				_ = rc.SetReadDeadline(time.Now())
+				return
 			}
 			p.mu.Unlock()
-			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now())
 		})
 		defer timer.Stop()
 	}
@@ -252,13 +255,24 @@ func (p *pollingTransport) onDataRequest(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Check if transport was aborted or fully closed while reading request body before delivering packets.
-	// Note: TransportReadyClosing must still accept a POST "1" close packet to finish orderly close.
+	// When TransportReadyClosing, only allow a POST "1" close packet to finish orderly close (never deliver data packets).
 	p.mu.Lock()
 	abortedBeforeData := p.dataAborted || p.readyState == TransportReadyClosed
+	isClosing := p.readyState == TransportReadyClosing
 	p.mu.Unlock()
 	if !abortedBeforeData {
-		// Official polling.ts:175: deliver payload before writing "ok" response.
-		p.onData(buf.String())
+		if isClosing {
+			packets, _ := DecodePayload(buf.String())
+			for _, pkt := range packets {
+				if pkt.Type == PacketClose {
+					p.handleClientClose()
+					break
+				}
+			}
+		} else {
+			// Official polling.ts:175: deliver payload before writing "ok" response.
+			p.onData(buf.String())
+		}
 	}
 
 	p.mu.Lock()
@@ -296,32 +310,36 @@ func (p *pollingTransport) onData(data string) {
 	packets, _ := DecodePayload(data)
 	for _, pkt := range packets {
 		if pkt.Type == PacketClose {
-			// Guard against loopback scheduling where a concurrent GET poll (e.g. Promise.all([GET, POST "1"]))
-			// arrives microseconds after POST "1": give a brief window for an in-flight GET to attach so it
-			// receives the "6" noop response before the session is removed.
-			p.mu.Lock()
-			var waitCh chan struct{}
-			if !p.writable && p.readyState == TransportReadyOpen {
-				waitCh = make(chan struct{})
-				p.pollWaitCh = waitCh
-			}
-			p.mu.Unlock()
-			if waitCh != nil {
-				select {
-				case <-waitCh:
-				case <-time.After(10 * time.Millisecond):
-				}
-				p.mu.Lock()
-				if p.pollWaitCh == waitCh {
-					p.pollWaitCh = nil
-				}
-				p.mu.Unlock()
-			}
-			p.onClose()
+			p.handleClientClose()
 			return
 		}
 		p.emitPacket(pkt)
 	}
+}
+
+func (p *pollingTransport) handleClientClose() {
+	// Guard against loopback scheduling where a concurrent GET poll (e.g. Promise.all([GET, POST "1"]))
+	// arrives microseconds after POST "1": give a brief window for an in-flight GET to attach so it
+	// receives the "6" noop response before the session is removed.
+	p.mu.Lock()
+	var waitCh chan struct{}
+	if !p.writable && p.readyState == TransportReadyOpen {
+		waitCh = make(chan struct{})
+		p.pollWaitCh = waitCh
+	}
+	p.mu.Unlock()
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+		case <-time.After(10 * time.Millisecond):
+		}
+		p.mu.Lock()
+		if p.pollWaitCh == waitCh {
+			p.pollWaitCh = nil
+		}
+		p.mu.Unlock()
+	}
+	p.onClose()
 }
 
 // onClose translates official Polling.onClose (polling.ts:224-230).
@@ -358,64 +376,91 @@ func (p *pollingTransport) onClose() {
 
 // Send translates official Polling.send (polling.ts:232-258).
 func (p *pollingTransport) Send(packets []Packet) {
+	_ = p.sendChecked(packets)
+}
+
+// sendChecked serializes writes against concurrent Send/doClose calls and reports whether
+// a live pollSlot actually consumed and wrote the payload (emitting drain only when written).
+func (p *pollingTransport) sendChecked(packets []Packet) bool {
+	wrote, closeCb, err := p.sendCheckedInner(packets, false)
+	if closeCb != nil {
+		closeCb()
+	}
+	if err != nil {
+		p.emitError(err)
+		return true
+	}
+	if !wrote {
+		return false
+	}
+	p.emitDrain()
+	return true
+}
+
+func (p *pollingTransport) sendCheckedInner(packets []Packet, allowDiscarded bool) (wrote bool, closeCb func(), err error) {
+	p.writeMu.Lock()
+	wrote, closeCb, err = p.sendCheckedLocked(packets, allowDiscarded)
+	p.writeMu.Unlock()
+	return wrote, closeCb, err
+}
+
+func (p *pollingTransport) sendCheckedLocked(packets []Packet, allowDiscarded bool) (wrote bool, closeCb func(), err error) {
 	p.mu.Lock()
-	p.writable = false
-	var closeCb func()
-	if p.shouldClose != nil {
+	if p.discarded && !allowDiscarded {
+		p.mu.Unlock()
+		return false, nil, nil
+	}
+	slot := p.pollSlot
+	if slot != nil && slot.written {
+		slot = nil
+	}
+	pendingClose := p.shouldClose
+	p.mu.Unlock()
+
+	// Encode before consuming slot so invalid packets always report ErrInvalidPacket even without an attached pollSlot.
+	encodePkts := packets
+	if pendingClose != nil && (len(packets) == 0 || packets[len(packets)-1].Type != PacketClose) {
 		copied := make([]Packet, len(packets), len(packets)+1)
 		copy(copied, packets)
 		copied = append(copied, Packet{Type: PacketClose})
-		packets = copied
+		encodePkts = copied
+	}
+	data, encErr := EncodePayload(encodePkts)
+	if encErr != nil {
+		return true, nil, encErr
+	}
+
+	if slot == nil {
+		return false, nil, nil
+	}
+
+	p.mu.Lock()
+	if (p.discarded && !allowDiscarded) || p.pollSlot != slot || slot.written {
+		p.mu.Unlock()
+		return false, nil, nil
+	}
+	p.writable = false
+	slot.written = true
+	p.pollSlot = nil
+	if p.shouldClose != nil {
 		closeCb = p.shouldClose
 		p.shouldClose = nil
 	}
 	p.mu.Unlock()
 
-	if closeCb != nil {
-		closeCb()
-	}
-
 	compress := false
-	for _, pkt := range packets {
+	for _, pkt := range encodePkts {
 		if pkt.ShouldCompress() {
 			compress = true
 			break
 		}
 	}
 
-	data, err := EncodePayload(packets)
-	if err != nil {
-		p.mu.Lock()
-		if p.pollSlot != nil && !p.pollSlot.written {
-			slot := p.pollSlot
-			slot.written = true
-			p.pollSlot = nil
-			close(slot.done)
-		}
-		p.mu.Unlock()
-		p.emitError(err)
-		return
-	}
-	p.write(data, compress)
+	p.doWriteSlot(slot, data, compress)
+	return true, closeCb, nil
 }
 
-func (p *pollingTransport) write(data string, compress bool) {
-	p.doWrite(data, compress)
-	p.emitDrain()
-}
-
-// doWrite translates official Polling.doWrite (polling.ts:280-348).
-func (p *pollingTransport) doWrite(data string, compress bool) {
-	p.mu.Lock()
-	slot := p.pollSlot
-	if slot == nil || slot.written {
-		p.mu.Unlock()
-		return
-	}
-	slot.written = true
-	p.pollSlot = nil
-	p.mu.Unlock()
-
+func (p *pollingTransport) doWriteSlot(slot *pollSlot, data string, compress bool) {
 	req := slot.req
 	w := slot.w
 	h := w.Header()
@@ -617,9 +662,47 @@ func (p *pollingTransport) doClose(fn func()) {
 	writable := p.writable
 	discarded := p.discarded
 	if writable {
+		p.shouldClose = onClose
 		p.mu.Unlock()
-		p.Send([]Packet{{Type: PacketClose}})
-		onClose()
+		p.writeMu.Lock()
+		p.mu.Lock()
+		stillPending := p.shouldClose != nil && p.writable && p.pollSlot != nil && !p.pollSlot.written
+		p.mu.Unlock()
+		if !stillPending {
+			p.writeMu.Unlock()
+			p.mu.Lock()
+			leftover := p.shouldClose
+			p.shouldClose = nil
+			p.mu.Unlock()
+			if leftover != nil {
+				leftover()
+			} else {
+				onClose()
+			}
+			return
+		}
+		wrote, closeCb, err := p.sendCheckedLocked([]Packet{{Type: PacketClose}}, true)
+		p.writeMu.Unlock()
+		if closeCb != nil {
+			closeCb()
+		} else if !wrote {
+			p.mu.Lock()
+			leftover := p.shouldClose
+			p.shouldClose = nil
+			p.mu.Unlock()
+			if leftover != nil {
+				leftover()
+			} else {
+				onClose()
+			}
+		}
+		if err != nil {
+			p.emitError(err)
+			return
+		}
+		if wrote {
+			p.emitDrain()
+		}
 		return
 	}
 	if discarded {

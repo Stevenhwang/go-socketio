@@ -57,6 +57,7 @@ const (
 type ClusterAdapterOptions struct {
 	HeartbeatInterval time.Duration // default: 5s
 	HeartbeatTimeout  time.Duration // default: 10s
+	Timeout           time.Duration // cluster RPC default timeout (default: 5s)
 }
 
 // WireBroadcastFlags is the JSON-serializable representation of BroadcastFlags (cluster-adapter.ts:68-75).
@@ -563,9 +564,13 @@ func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any, vi
 		parts := splitComma(tag)
 		name := parts[0]
 		omitempty := false
+		stringOpt := false
 		for _, opt := range parts[1:] {
-			if opt == "omitempty" {
+			switch opt {
+			case "omitempty":
 				omitempty = true
+			case "string":
+				stringOpt = true
 			}
 		}
 		fv := rv.Field(i)
@@ -579,6 +584,14 @@ func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any, vi
 			enc, err := encodeBinarySafeRec(fv.Interface(), visited, depth+1)
 			if err != nil {
 				return err
+			}
+			if _, exists := out[name]; exists {
+				continue
+			}
+			if stringOpt && enc != nil {
+				if s, ok := formatJSONStringOption(enc); ok {
+					enc = s
+				}
 			}
 			out[name] = enc
 		}

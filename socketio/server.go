@@ -240,11 +240,10 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 // Sockets returns the default "/" Namespace (matching official io.sockets, index.ts:233).
 func (s *Server) Sockets() *Namespace { return s.sockets }
 
-// Engine returns the bound Engine.IO v4 server (matching official io.engine, index.ts:246).
+// Engine returns the bound Engine.IO v4 server, initializing it on demand so callers can
+// configure middlewares or callbacks before starting the HTTP server (matching official io.engine, index.ts:246).
 func (s *Server) Engine() *engineio.Server {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.boundEio
+	return s.ensureEngine()
 }
 
 // HTTPServer returns the http.Server created by ListenAndServe/ListenAndServeTLS, if any.
@@ -404,6 +403,9 @@ func (s *Server) Path() string {
 // SetPath updates the Socket.IO HTTP path (matching index.ts:427).
 func (s *Server) SetPath(p string) {
 	norm := strings.TrimSuffix(p, "/")
+	if norm == "" {
+		norm = defaultPath
+	}
 	s.mu.Lock()
 	s.pathVal = norm
 	eio := s.boundEio
@@ -443,17 +445,21 @@ func (s *Server) Bind(eio *engineio.Server) *Server {
 		return s
 	}
 	s.mu.Lock()
+	if s.boundEio == eio {
+		s.mu.Unlock()
+		return s
+	}
 	s.boundEio = eio
 	s.pathVal = strings.TrimSuffix(eio.Path(), "/")
 	s.mu.Unlock()
 
 	prev := eio.OnConnection
-	eio.OnConnection = func(conn *engineio.Socket) {
+	eio.SetOnConnection(func(conn *engineio.Socket) {
 		if prev != nil {
 			prev(conn)
 		}
 		s.onConnection(conn)
-	}
+	})
 	return s
 }
 
@@ -466,7 +472,7 @@ func (s *Server) ensureEngine() *engineio.Server {
 	}
 	eioCfg := s.engineConfigLocked()
 	eio := engineio.NewServer(eioCfg)
-	eio.OnConnection = s.onConnection
+	eio.SetOnConnection(s.onConnection)
 	s.boundEio = eio
 	s.mu.Unlock()
 	return eio
@@ -503,6 +509,10 @@ func (s *Server) engineConfigLocked() engineio.Config {
 
 // ServeHTTP implements http.Handler by delegating to the underlying Engine.IO v4 server.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.InitError() != nil {
+		http.Error(w, s.InitError().Error(), http.StatusServiceUnavailable)
+		return
+	}
 	eio := s.ensureEngine()
 	eio.ServeHTTP(w, r)
 }
@@ -510,6 +520,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ListenAndServe starts an http.Server bound to addr serving this Socket.IO server.
 // ReadHeaderTimeout defaults to 10s unless overridden via Config.ReadHeaderTimeout.
 func (s *Server) ListenAndServe(addr string) error {
+	if err := s.InitError(); err != nil {
+		return err
+	}
 	_ = s.ensureEngine()
 	s.mu.RLock()
 	rht := s.readHeaderTimeout
@@ -535,6 +548,9 @@ func (s *Server) ListenAndServe(addr string) error {
 // ListenAndServeTLS starts an HTTPS http.Server bound to addr serving this Socket.IO server.
 // ReadHeaderTimeout defaults to 10s unless overridden via Config.ReadHeaderTimeout.
 func (s *Server) ListenAndServeTLS(addr, certFile, keyFile string) error {
+	if err := s.InitError(); err != nil {
+		return err
+	}
 	_ = s.ensureEngine()
 	s.mu.RLock()
 	rht := s.readHeaderTimeout
@@ -602,10 +618,28 @@ func (s *Server) Of(name string, fn ...func(*Socket)) *Namespace {
 		}
 		return nsp
 	}
+	s.mu.RLock()
+	closedBeforeCreate := s.closed
+	s.mu.RUnlock()
+	if closedBeforeCreate {
+		s.nspCreateMu.Unlock()
+		return nil
+	}
 	nsp = newNamespace(s, name)
-	s.mu.Lock()
-	s.nsps[name] = nsp
-	s.mu.Unlock()
+	registered, cur := s.tryRegisterNamespace(name, nsp)
+	if !registered {
+		if ad := nsp.getAdapter(); ad != nil {
+			_ = ad.Close()
+		}
+		s.nspCreateMu.Unlock()
+		if cur != nil {
+			for _, cb := range fn {
+				cur.OnConnection(cb)
+			}
+			return cur
+		}
+		return nil
+	}
 	s.nspCreateMu.Unlock()
 
 	if name != "/" && s.sockets != nil {
@@ -686,18 +720,17 @@ func (s *Server) hasNamespace(name string) bool {
 	return ok
 }
 
-func (s *Server) registerNamespace(name string, nsp *Namespace) {
+func (s *Server) tryRegisterNamespace(name string, nsp *Namespace) (registered bool, existing *Namespace) {
 	s.mu.Lock()
-	s.nsps[name] = nsp
-	s.mu.Unlock()
-}
-
-func (s *Server) deleteNamespace(name string, expected *Namespace) {
-	s.mu.Lock()
-	if expected == nil || s.nsps[name] == expected {
-		delete(s.nsps, name)
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, nil
 	}
-	s.mu.Unlock()
+	if cur := s.nsps[name]; cur != nil {
+		return false, cur
+	}
+	s.nsps[name] = nsp
+	return true, nsp
 }
 
 func (s *Server) cleanupPreConnectForClient(client *Client) {
@@ -717,6 +750,10 @@ func (s *Server) getOrCreateDynamicChild(parent *ParentNamespace, name string) *
 	defer s.nspCreateMu.Unlock()
 
 	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil
+	}
 	existing := s.nsps[name]
 	s.mu.RUnlock()
 	if existing != nil {
@@ -870,6 +907,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	s.nspCreateMu.Lock()
 	s.mu.Lock()
 	s.closed = true
 	nsps := make([]*Namespace, 0, len(s.nsps))
@@ -879,6 +917,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	eio := s.boundEio
 	httpSrv := s.httpServer
 	s.mu.Unlock()
+	s.nspCreateMu.Unlock()
 
 	// Official index.ts:838-846: disconnect all sockets in each namespace, then close EVERY adapter.
 	for _, nsp := range nsps {

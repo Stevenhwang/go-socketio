@@ -21,9 +21,9 @@ func newTestEchoServer(t *testing.T, cfg Config) (*Server, *httptest.Server) {
 	t.Helper()
 	srv := NewServer(cfg)
 	srv.OnConnection = func(sock *Socket) {
-		sock.OnMessage = func(msg Message) {
+		sock.SetOnMessage(func(msg Message) {
 			sock.Send(msg.Data, msg.IsBinary)
-		}
+		})
 	}
 	ts := httptest.NewServer(srv)
 	t.Cleanup(func() {

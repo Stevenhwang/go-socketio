@@ -17,6 +17,7 @@ const wsWriteTimeout = 10 * time.Second
 type wsTransport struct {
 	transportBase
 	conn            *websocket.Conn
+	sendMu          sync.Mutex
 	writeMu         sync.Mutex
 	closeCtx        context.Context
 	closeCancel     context.CancelFunc
@@ -145,7 +146,13 @@ func (t *wsTransport) Send(packets []Packet) {
 	if len(packets) == 0 || t.conn == nil {
 		return
 	}
+	t.sendMu.Lock()
 	t.mu.Lock()
+	if t.readyState != TransportReadyOpen {
+		t.mu.Unlock()
+		t.sendMu.Unlock()
+		return
+	}
 	t.writable = false
 	t.mu.Unlock()
 
@@ -171,10 +178,10 @@ func (t *wsTransport) Send(packets []Packet) {
 	t.writeMu.Unlock()
 
 	if writeErr != nil {
-		// Do not report context cancellation from our own Close() as a transport error.
 		t.mu.Lock()
 		closedOrClosing := t.readyState != TransportReadyOpen
 		t.mu.Unlock()
+		t.sendMu.Unlock()
 		if !closedOrClosing {
 			// Official websocket.ts:98-99: this.onError("write error", err.stack).
 			t.emitError(writeErr)
@@ -186,6 +193,7 @@ func (t *wsTransport) Send(packets []Packet) {
 	t.mu.Lock()
 	if t.readyState != TransportReadyOpen {
 		t.mu.Unlock()
+		t.sendMu.Unlock()
 		return
 	}
 	t.mu.Unlock()
@@ -195,10 +203,12 @@ func (t *wsTransport) Send(packets []Packet) {
 	t.mu.Lock()
 	if t.readyState != TransportReadyOpen {
 		t.mu.Unlock()
+		t.sendMu.Unlock()
 		return
 	}
 	t.writable = true
 	t.mu.Unlock()
+	t.sendMu.Unlock()
 
 	t.emitReady()
 }

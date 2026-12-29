@@ -432,8 +432,19 @@ func (a *MemoryAdapter) BroadcastWithAck(
 
 	clientCount := 0
 	a.apply(opts, func(sock *Socket) {
+		if opts.Flags.Volatile {
+			if sock.client == nil || sock.client.conn == nil {
+				return
+			}
+			trans := sock.client.conn.Transport()
+			if trans == nil || !trans.IsWritable() {
+				return
+			}
+		}
+		if !sock.registerAckCallback(id, ack, nil) {
+			return
+		}
 		clientCount++
-		sock.registerAckCallback(id, ack, nil)
 		sock.notifyOutgoingListeners(&pktCopy)
 		if sock.client != nil {
 			sock.client.writeToEngine(encoded, wOpts)
@@ -722,12 +733,28 @@ func (a *SessionAwareAdapter) Close() error {
 	return a.MemoryAdapter.Close()
 }
 
+func (a *SessionAwareAdapter) evictionInterval() time.Duration {
+	a.recMu.Lock()
+	maxDur := a.maxDisconnectionDuration
+	a.recMu.Unlock()
+	if maxDur <= 0 {
+		return time.Second
+	}
+	return min(60*time.Second, max(50*time.Millisecond, maxDur))
+}
+
 func (a *SessionAwareAdapter) evictionLoop(stop <-chan struct{}) {
-	ticker := time.NewTicker(60 * time.Second)
+	interval := a.evictionInterval()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			nextInterval := a.evictionInterval()
+			if nextInterval != interval {
+				ticker.Reset(nextInterval)
+				interval = nextInterval
+			}
 			a.recMu.Lock()
 			a.pruneExpiredLocked(time.Now(), true)
 			a.recMu.Unlock()
@@ -803,8 +830,22 @@ func (a *SessionAwareAdapter) RestoreSession(ctx context.Context, pid PrivateSes
 	}, nil
 }
 
+// localCSRRecorder is an optional internal interface implemented by CSR-aware adapters so
+// single-socket Emit() records the event for Connection State Recovery without broadcasting
+// a unicast packet across the entire cluster bus.
+type localCSRRecorder interface {
+	recordLocalBroadcast(packet *Packet, opts BroadcastOptions) error
+}
+
+func (a *SessionAwareAdapter) recordLocalBroadcast(packet *Packet, opts BroadcastOptions) error {
+	return a.Broadcast(packet, opts)
+}
+
 // Broadcast translates official SessionAwareAdapter.broadcast (in-memory-adapter.ts:479-498).
 func (a *SessionAwareAdapter) Broadcast(packet *Packet, opts BroadcastOptions) error {
+	if packet == nil {
+		return nil
+	}
 	isEventPacket := packet.Type == PacketEvent
 	withoutAck := packet.ID == nil
 	notVolatile := !opts.Flags.Volatile

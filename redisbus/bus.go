@@ -518,6 +518,10 @@ func (b *PubSubBus) Ping(ctx context.Context) error {
 	}
 	pingCtx, cancel := b.withTimeout(ctx)
 	defer cancel()
+	if ctx != b.baseCtx {
+		stop := context.AfterFunc(b.baseCtx, cancel)
+		defer stop()
+	}
 	return b.client.Ping(pingCtx).Err()
 }
 
@@ -870,6 +874,9 @@ func (l *subLoop) addChannel(ctx context.Context, ch string) error {
 
 	select {
 	case <-waitCh:
+		if l.ctx.Err() != nil {
+			return ErrBusClosed
+		}
 		return nil
 	case <-ctx.Done():
 		l.mu.Lock()
