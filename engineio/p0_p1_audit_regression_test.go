@@ -121,14 +121,9 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 	srvUpg := NewServer(Config{PingInterval: 5 * time.Second, PingTimeout: 5 * time.Second})
 	defer srvUpg.Close()
 	const totalMsgs = 20
+	sockCh := make(chan *Socket, 1)
 	srvUpg.OnConnection = func(sock *Socket) {
-		sock.SetOnMessage(func(m Message) {
-			if m.Text() == "burst" {
-				for i := range totalMsgs {
-					sock.SendText("msg-" + itoa(i))
-				}
-			}
-		})
+		sockCh <- sock
 	}
 	tsUpg := httptest.NewServer(srvUpg)
 	defer tsUpg.Close()
@@ -139,6 +134,7 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 	}
 	var open OpenPayload
 	_ = json.Unmarshal(mustReadBody(t, resp)[1:], &open)
+	serverSock := <-sockCh
 
 	// Attach a polling GET BEFORE triggering burst + upgrade so oldTrans can race with upgrade.
 	pollDone := make(chan string, 1)
@@ -152,15 +148,6 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 	}()
 	time.Sleep(15 * time.Millisecond)
 
-	// Trigger server burst via POST and simultaneously upgrade to WebSocket.
-	go func() {
-		pr, err := http.Post(tsUpg.URL+"/engine.io/?EIO=4&transport=polling&sid="+open.SID, "text/plain", strings.NewReader("4burst"))
-		if err == nil {
-			_, _ = io.ReadAll(pr.Body)
-			pr.Body.Close()
-		}
-	}()
-
 	upgURL := "ws" + strings.TrimPrefix(tsUpg.URL, "http") + "/engine.io/?EIO=4&transport=websocket&sid=" + open.SID
 	wsConn, _, err := websocket.Dial(ctx, upgURL, nil)
 	if err != nil {
@@ -168,7 +155,7 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 	}
 	defer wsConn.CloseNow()
 
-	// Complete upgrade protocol (2probe -> 3probe -> 5).
+	// Complete upgrade protocol (2probe -> 3probe -> 5) while simultaneously firing server sends.
 	if err := wsConn.Write(ctx, websocket.MessageText, []byte("2probe")); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +163,11 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 	if err != nil || string(probeResp) != "3probe" {
 		t.Fatalf("expected 3probe, got %q err=%v", string(probeResp), err)
 	}
+	go func() {
+		for i := range totalMsgs {
+			serverSock.SendText("msg-" + itoa(i))
+		}
+	}()
 	if err := wsConn.Write(ctx, websocket.MessageText, []byte("5")); err != nil {
 		t.Fatal(err)
 	}

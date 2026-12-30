@@ -76,9 +76,9 @@ func main() {
 			}
 		})
 
-		s.OnDisconnect = func(reason socketio.DisconnectReason, _ any) {
+		s.SetOnDisconnect(func(reason socketio.DisconnectReason, _ any) {
 			log.Printf("[socketio] disconnected id=%s reason=%s", s.ID(), reason)
-		}
+		})
 	})
 
 	// 2. Build standard net/http ServeMux sharing the same port with REST endpoints.
@@ -166,8 +166,10 @@ func main() {
 	}
 }
 
-// httpMiddleware propagates a user ID into both request headers (visible in Socket.Handshake().Headers)
-// and request context (visible in Socket.Request().Context()).
+// httpMiddleware propagates a user ID into request headers (persisted in Socket.Handshake().Headers
+// across the entire Socket.IO connection lifetime) and request context (available to HTTP REST handlers
+// and during the initial HTTP handshake; note net/http cancels Request.Context() once the handshake or
+// WebSocket hijack completes, so Socket.IO event handlers should read identity from Handshake().Headers).
 func httpMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		userID := r.Header.Get("X-User-ID")

@@ -179,7 +179,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	srv := socketio.NewServer(socketio.Config{
+	srv, err := socketio.NewServerWithError(socketio.Config{
 		ConnectionStateRecovery: socketio.RecoveryConfig{
 			Enabled:                  true,
 			MaxDisconnectionDuration: 2 * time.Minute,
@@ -193,6 +193,9 @@ func main() {
 			store,
 		),
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 	defer srv.Close()
 
 	// Cluster-wide server-side events across all Go nodes.

@@ -28,6 +28,7 @@ type clusterAckRequest struct {
 	clientCountCallback func(int)
 	ack                 func([]any)
 	timer               *time.Timer
+	abortCh             chan struct{}
 }
 
 type customClusterRequest struct {
@@ -406,12 +407,23 @@ func (a *ClusterAdapterWithHeartbeat) recordPacket(offset Offset, data []any, op
 	a.RecordPacketWithOffset(offset, data, opts)
 }
 
+// ttlAwareSessionStore is an optional extension implemented by external SessionStore backends
+// (such as redisbus.RedisSessionStore) so Connection State Recovery enforces the server's
+// RecoveryConfig.MaxDisconnectionDuration in addition to any explicitly configured store TTL.
+type ttlAwareSessionStore interface {
+	PersistSessionWithTTL(ctx context.Context, nsp string, session SessionToPersist, ttl time.Duration) error
+	RestoreSessionWithTTL(ctx context.Context, nsp string, pid PrivateSessionID, offset Offset, maxDur time.Duration) (*Session, error)
+}
+
 // PersistSession stores session in external SessionStore when configured, else local SessionAwareAdapter.
 func (a *ClusterAdapterWithHeartbeat) PersistSession(session SessionToPersist) error {
 	if !a.recoveryEnabled {
 		return nil
 	}
 	if a.sessionStore != nil {
+		if store, ok := a.sessionStore.(ttlAwareSessionStore); ok {
+			return store.PersistSessionWithTTL(context.Background(), a.nspName(), session, a.recoveryMaxDur)
+		}
 		return a.sessionStore.PersistSession(context.Background(), a.nspName(), session)
 	}
 	return a.SessionAwareAdapter.PersistSession(session)
@@ -423,6 +435,9 @@ func (a *ClusterAdapterWithHeartbeat) RestoreSession(ctx context.Context, pid Pr
 		return nil, nil
 	}
 	if a.sessionStore != nil {
+		if store, ok := a.sessionStore.(ttlAwareSessionStore); ok {
+			return store.RestoreSessionWithTTL(ctx, a.nspName(), pid, offset, a.recoveryMaxDur)
+		}
 		return a.sessionStore.RestoreSession(ctx, a.nspName(), pid, offset)
 	}
 	return a.SessionAwareAdapter.RestoreSession(ctx, pid, offset)
@@ -451,35 +466,38 @@ func (a *ClusterAdapterWithHeartbeat) BroadcastWithAck(
 	clientCountCallback func(int),
 	ack func([]any),
 ) error {
-	_, err := a.broadcastWithAckCancelable(packet, opts, clientCountCallback, ack)
+	_, _, err := a.broadcastWithAckCancelable(packet, opts, clientCountCallback, ack)
 	return err
 }
 
 // broadcastWithAckCancelable implements broadcastWithAckCancelable so BroadcastOperator.EmitWithAck
-// cleans up pending ackRequests immediately upon completion/cancellation, and never prematurely drops
-// ack requests after 5s when no explicit timeout was set.
+// cleans up pending ackRequests immediately upon completion/cancellation, unblocks promptly if the
+// adapter closes, and never prematurely drops ack requests after 5s when no explicit timeout was set.
 func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 	packet *Packet,
 	opts BroadcastOptions,
 	clientCountCallback func(int),
 	ack func([]any),
-) (func(), error) {
+) (func(), <-chan struct{}, error) {
 	if packet == nil {
 		if clientCountCallback != nil {
 			clientCountCallback(0)
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if a.closed.Load() {
-		return nil, ErrClusterClosed
+		return nil, nil, ErrClusterClosed
 	}
 	onlyLocal := opts.Flags.Local
 	var cancel func()
+	var abortCh chan struct{}
 	if !onlyLocal {
 		requestID := randomClusterID()
+		abortCh = make(chan struct{})
 		entry := &clusterAckRequest{
 			clientCountCallback: clientCountCallback,
 			ack:                 ack,
+			abortCh:             abortCh,
 		}
 		if opts.Flags.Timeout != nil && *opts.Flags.Timeout > 0 {
 			timeout := *opts.Flags.Timeout
@@ -511,19 +529,23 @@ func (a *ClusterAdapterWithHeartbeat) broadcastWithAckCancelable(
 		})
 		if err != nil {
 			cancel()
-			return nil, err
+			return nil, nil, err
 		}
 		if _, err := a.publishAndReturnOffset(context.Background(), ClusterMessage{
 			Type: MessageTypeBroadcast,
 			Data: wireData,
 		}); err != nil {
 			cancel()
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	err := a.SessionAwareAdapter.BroadcastWithAck(packet, opts, clientCountCallback, ack)
-	return cancel, err
+	if err != nil && cancel != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return cancel, abortCh, err
 }
 
 // AddSockets translates official ClusterAdapter.addSockets (cluster-adapter.ts:510-528).
@@ -1269,6 +1291,10 @@ func (a *ClusterAdapterWithHeartbeat) cancelAllPending(err error) {
 	for id, entry := range a.ackRequests {
 		if entry.timer != nil {
 			entry.timer.Stop()
+		}
+		if entry.abortCh != nil {
+			close(entry.abortCh)
+			entry.abortCh = nil
 		}
 		delete(a.ackRequests, id)
 	}

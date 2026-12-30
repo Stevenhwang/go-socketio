@@ -1014,7 +1014,6 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 
 					s.mu.Lock()
 					isClosed := s.readyState == SocketReadyClosed
-					closing := s.readyState == SocketReadyClosing
 					s.mu.Unlock()
 					if isClosed {
 						newTrans.Close(nil)
@@ -1030,11 +1029,6 @@ func (s *Socket) maybeUpgrade(newTrans Transport) bool {
 						onUpgradeFn(newTrans)
 					}
 					s.flush()
-					if closing {
-						newTrans.Close(func() {
-							s.onClose(CloseReasonForcedClose, nil)
-						})
-					}
 				} else if claimAbort() {
 					cleanup()
 					newTrans.Close(nil)

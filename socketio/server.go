@@ -587,21 +587,38 @@ func (s *Server) Of(name string, fn ...func(*Socket)) *Namespace {
 		name = "/" + name
 	}
 
-	// Serialize creation under nspCreateMu (without holding s.mu during AdapterFactory/Init)
+	// Serialize creation under nspCreateMu (without holding s.mu during AdapterFactory/Init/matchFn)
 	// so concurrent Of()/checkNamespace()/SetAdapter() calls never create duplicate namespaces or deadlock.
 	s.nspCreateMu.Lock()
 	s.mu.RLock()
 	nsp := s.nsps[name]
+	var parentEntries []*parentNspEntry
+	if nsp == nil && len(s.parentNsps) > 0 {
+		parentEntries = make([]*parentNspEntry, len(s.parentNsps))
+		copy(parentEntries, s.parentNsps)
+	}
+	s.mu.RUnlock()
+
 	var matchedParent *ParentNamespace
-	if nsp == nil {
-		for _, pe := range s.parentNsps {
+	if nsp == nil && len(parentEntries) > 0 {
+		for _, pe := range parentEntries {
 			if pe.regexp != nil && pe.regexp.MatchString(name) {
+				matchedParent = pe.parent
+				break
+			}
+			if pe.matchFn != nil && pe.matchFn(name, nil) {
 				matchedParent = pe.parent
 				break
 			}
 		}
 	}
-	s.mu.RUnlock()
+
+	if nsp == nil && matchedParent != nil {
+		// Re-check s.nsps[name] in case a concurrent caller created it while matchFn ran.
+		s.mu.RLock()
+		nsp = s.nsps[name]
+		s.mu.RUnlock()
+	}
 
 	if nsp != nil {
 		s.nspCreateMu.Unlock()

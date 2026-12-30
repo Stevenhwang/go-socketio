@@ -84,6 +84,7 @@ type Socket struct {
 	ackAborts            []ackAbortEntry
 
 	// Reserved lifecycle callbacks (Go-idiomatic typed handlers).
+	// Use SetOnDisconnect / SetOnDisconnecting / SetOnError for concurrent updates.
 	OnDisconnect    func(reason DisconnectReason, description any)
 	OnDisconnecting func(reason DisconnectReason, description any)
 	OnError         func(err error)

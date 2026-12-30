@@ -101,6 +101,9 @@ func hasBinaryValue(rv reflect.Value, marshaled bool, visited map[uintptr]bool, 
 		}
 		return false, nil
 	case reflect.Array:
+		if t.Elem().Kind() == reflect.Uint8 && t != rawJSONType {
+			return true, nil
+		}
 		for i := 0; i < rv.Len(); i++ {
 			bin, err := hasBinaryValue(rv.Index(i), marshaled, visited, depth+1)
 			if err != nil || bin {

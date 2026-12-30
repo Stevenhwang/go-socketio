@@ -108,7 +108,7 @@ func main() {
 				}
 				room, _ := args[0].(string)
 				text := args[1]
-				_ = srv.Of(nsp.Name()).To(room).Emit("chat", map[string]any{
+				_ = nsp.To(room).Emit("chat", map[string]any{
 					"from": s.ID(),
 					"text": text,
 				})
@@ -142,9 +142,9 @@ func main() {
 				}
 			})
 
-			s.OnDisconnect = func(reason socketio.DisconnectReason, _ any) {
+			s.SetOnDisconnect(func(reason socketio.DisconnectReason, _ any) {
 				log.Printf("[chat] disconnected id=%s reason=%s", s.ID(), reason)
-			}
+			})
 		})
 	}
 

@@ -590,6 +590,7 @@ func (d *Decoder) decodeString(str string) (Packet, error) {
 	i++
 	hasData := false
 	isJSONNull := false
+	invalidJSON := false
 	if i < len(str) {
 		hasData = true
 		rawData := str[i:]
@@ -602,11 +603,13 @@ func (d *Decoder) decodeString(str string) (Packet, error) {
 			if parsed == nil {
 				isJSONNull = true
 			}
+		} else {
+			invalidJSON = true
 		}
 	}
 
-	// Official index.ts:319-322 rejects literal JSON null (including whitespace) for CONNECT and DISCONNECT.
-	if hasData && isJSONNull && (p.Type == PacketConnect || p.Type == PacketDisconnect) {
+	// Reject literal JSON null (including whitespace) or malformed JSON for CONNECT and DISCONNECT.
+	if hasData && (isJSONNull || invalidJSON) && (p.Type == PacketConnect || p.Type == PacketDisconnect) {
 		return Packet{}, ErrInvalidPayload
 	}
 

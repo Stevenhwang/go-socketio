@@ -391,14 +391,14 @@ func TestBoostParentBroadcastWithAckAndClusterAdapterMoreBranches(t *testing.T) 
 	adC.onMessage(ClusterMessage{UID: "peer-b", NSP: "/cboost", Type: MessageTypeHeartbeat}, "")
 	ackTimer := 20 * time.Millisecond
 	var gotCount atomic.Int32
-	cancelFn, err := adC.broadcastWithAckCancelable(
+	cancelFn, abortCh, err := adC.broadcastWithAckCancelable(
 		&Packet{Type: PacketEvent, Data: []any{"ev"}},
 		BroadcastOptions{Flags: BroadcastFlags{Timeout: &ackTimer}},
 		func(n int) { gotCount.Add(int32(n)) },
 		func([]any) {},
 	)
-	if err != nil || cancelFn == nil {
-		t.Fatalf("unexpected broadcastWithAckCancelable: cancelNil=%v err=%v", cancelFn == nil, err)
+	if err != nil || cancelFn == nil || abortCh == nil {
+		t.Fatalf("unexpected broadcastWithAckCancelable: cancelNil=%v abortNil=%v err=%v", cancelFn == nil, abortCh == nil, err)
 	}
 	// Exercise onMessage error reply BroadcastClientCount when BroadcastWithAck fails locally.
 	bus.setErrors(nil, errors.New("resp fail"))

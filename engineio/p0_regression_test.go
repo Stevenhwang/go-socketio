@@ -141,12 +141,12 @@ func TestP0SocketOnDrainFiresOncePerFlush(t *testing.T) {
 
 	var drains atomic.Int32
 	srv.OnConnection = func(sock *Socket) {
-		sock.SetOnMessage(func(msg Message) {
-			sock.Send(msg.Data, msg.IsBinary)
-		})
 		sock.OnDrain = func() {
 			drains.Add(1)
 		}
+		sock.SetOnMessage(func(msg Message) {
+			sock.Send(msg.Data, msg.IsBinary)
+		})
 	}
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/engine.io/?EIO=4&transport=websocket"

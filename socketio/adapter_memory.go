@@ -114,10 +114,39 @@ type MemoryAdapter struct {
 	nextListener uint64
 
 	// Optional room lifecycle hooks (Go-idiomatic counterparts to emit("create-room") etc.).
+	// Use SetOnCreateRoom / SetOnDeleteRoom / SetOnJoinRoom / SetOnLeaveRoom for concurrent updates.
 	OnCreateRoom func(room Room)
 	OnDeleteRoom func(room Room)
 	OnJoinRoom   func(room Room, id SocketID)
 	OnLeaveRoom  func(room Room, id SocketID)
+}
+
+// SetOnCreateRoom safely sets the room creation lifecycle hook.
+func (a *MemoryAdapter) SetOnCreateRoom(fn func(room Room)) {
+	a.mu.Lock()
+	a.OnCreateRoom = fn
+	a.mu.Unlock()
+}
+
+// SetOnDeleteRoom safely sets the room deletion lifecycle hook.
+func (a *MemoryAdapter) SetOnDeleteRoom(fn func(room Room)) {
+	a.mu.Lock()
+	a.OnDeleteRoom = fn
+	a.mu.Unlock()
+}
+
+// SetOnJoinRoom safely sets the socket room-join lifecycle hook.
+func (a *MemoryAdapter) SetOnJoinRoom(fn func(room Room, id SocketID)) {
+	a.mu.Lock()
+	a.OnJoinRoom = fn
+	a.mu.Unlock()
+}
+
+// SetOnLeaveRoom safely sets the socket room-leave lifecycle hook.
+func (a *MemoryAdapter) SetOnLeaveRoom(fn func(room Room, id SocketID)) {
+	a.mu.Lock()
+	a.OnLeaveRoom = fn
+	a.mu.Unlock()
 }
 
 // NewMemoryAdapter creates an in-memory Adapter bound to nsp.

@@ -22,10 +22,11 @@ const (
 	// EmitterUID mirrors official EMITTER_UID (cluster-adapter.ts:11).
 	EmitterUID = "emitter"
 
-	defaultClusterTimeout     = 5 * time.Second
-	defaultHeartbeatInterval  = 5 * time.Second
-	defaultHeartbeatTimeout   = 10 * time.Second
-	inMemoryBinarySentinelKey = "__socketio_bin_v1__"
+	defaultClusterTimeout            = 5 * time.Second
+	defaultHeartbeatInterval         = 5 * time.Second
+	defaultHeartbeatTimeout          = 10 * time.Second
+	inMemoryBinarySentinelKey        = "__socketio_bin_v1__"
+	inMemoryBinaryLiteralSentinelKey = "__socketio_bin_lit_v1__"
 )
 
 // ServerID is the unique identifier of a cluster server node (cluster-adapter.ts:25).
@@ -165,7 +166,7 @@ func toWirePacket(pkt Packet) WirePacket {
 	return WirePacket{
 		Type: pkt.Type,
 		NSP:  pkt.NSP,
-		Data: encodeBinarySafe(pkt.Data),
+		Data: pkt.Data,
 		ID:   pkt.ID,
 	}
 }
@@ -429,6 +430,9 @@ func encodeBinarySafeRec(v any, visited map[uintptr]bool, depth int) (any, error
 			}
 			out[k] = enc
 		}
+		if needsBinaryLiteralEscape(out) {
+			return map[string]any{inMemoryBinaryLiteralSentinelKey: out}, nil
+		}
 		return out, nil
 	case Packet:
 		data, err := encodeBinarySafeRec(x.Data, visited, depth+1)
@@ -529,6 +533,9 @@ func encodeBinarySafeRec(v any, visited map[uintptr]bool, depth int) (any, error
 				return nil, err
 			}
 			out[mapKeyToString(iter.Key())] = enc
+		}
+		if needsBinaryLiteralEscape(out) {
+			return map[string]any{inMemoryBinaryLiteralSentinelKey: out}, nil
 		}
 		return out, nil
 	case reflect.Struct:
@@ -665,7 +672,29 @@ func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any, vi
 			out[name] = enc
 		}
 	}
+	if needsBinaryLiteralEscape(out) {
+		wrapped := map[string]any{inMemoryBinaryLiteralSentinelKey: out}
+		for k := range out {
+			delete(out, k)
+		}
+		for k, v := range wrapped {
+			out[k] = v
+		}
+	}
 	return nil
+}
+
+func needsBinaryLiteralEscape(m map[string]any) bool {
+	if len(m) != 1 {
+		return false
+	}
+	if _, ok := m[inMemoryBinarySentinelKey]; ok {
+		return true
+	}
+	if _, ok := m[inMemoryBinaryLiteralSentinelKey]; ok {
+		return true
+	}
+	return false
 }
 
 func splitComma(s string) []string {
@@ -704,6 +733,18 @@ func decodeBinarySafe(v any) any {
 		}
 		return out
 	case map[string]any:
+		if lit, ok := x[inMemoryBinaryLiteralSentinelKey].(map[string]any); ok && len(x) == 1 {
+			// User map that legitimately contained a sentinel key: decode its entries verbatim without unwrapping sentinel keys.
+			out := make(map[string]any, len(lit))
+			for k, val := range lit {
+				if k == inMemoryBinarySentinelKey || k == inMemoryBinaryLiteralSentinelKey {
+					out[k] = decodeLiteralValue(val)
+				} else {
+					out[k] = decodeBinarySafe(val)
+				}
+			}
+			return out
+		}
 		if rawB64, ok := x[inMemoryBinarySentinelKey].(string); ok && len(x) == 1 {
 			if rawB64 == "" {
 				return []byte{}
@@ -720,4 +761,23 @@ func decodeBinarySafe(v any) any {
 		return out
 	}
 	return v
+}
+
+func decodeLiteralValue(v any) any {
+	switch x := v.(type) {
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = decodeLiteralValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = decodeLiteralValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }

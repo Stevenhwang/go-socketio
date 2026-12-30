@@ -139,13 +139,14 @@ type persistedPacketRecord struct {
 // so atomic Lua scripts and commands work seamlessly across standalone Redis, Sentinel,
 // and Redis Cluster deployments.
 type RedisSessionStore struct {
-	client     redis.UniversalClient
-	opts       SessionStoreOptions
-	keyPrefix  string
-	sessionTTL time.Duration
-	packetTTL  time.Duration
-	maxPackets int
-	opTimeout  time.Duration
+	client             redis.UniversalClient
+	opts               SessionStoreOptions
+	keyPrefix          string
+	sessionTTL         time.Duration
+	explicitSessionTTL bool
+	packetTTL          time.Duration
+	maxPackets         int
+	opTimeout          time.Duration
 
 	closed         atomic.Bool
 	persistedCount atomic.Int64
@@ -171,13 +172,14 @@ func NewRedisSessionStore(client redis.UniversalClient, opts SessionStoreOptions
 	}
 	cfg := opts.withDefaults()
 	return &RedisSessionStore{
-		client:     client,
-		opts:       cfg,
-		keyPrefix:  cfg.KeyPrefix,
-		sessionTTL: cfg.SessionTTL,
-		packetTTL:  cfg.DefaultPacketTTL,
-		maxPackets: cfg.MaxPacketsPerNamespace,
-		opTimeout:  cfg.OpTimeout,
+		client:             client,
+		opts:               cfg,
+		keyPrefix:          cfg.KeyPrefix,
+		sessionTTL:         cfg.SessionTTL,
+		explicitSessionTTL: opts.SessionTTL != 0,
+		packetTTL:          cfg.DefaultPacketTTL,
+		maxPackets:         cfg.MaxPacketsPerNamespace,
+		opTimeout:          cfg.OpTimeout,
 	}, nil
 }
 
@@ -228,8 +230,27 @@ func (s *RedisSessionStore) nspTag(nsp string) string {
 	return "{" + s.keyPrefix + ":nsp:" + encodeKeyPart(normalizeNSP(nsp)) + "}"
 }
 
+func (s *RedisSessionStore) effectiveSessionTTL(recoveryMaxDur time.Duration) time.Duration {
+	if recoveryMaxDur < 0 {
+		return 0
+	}
+	if recoveryMaxDur == 0 {
+		return s.sessionTTL
+	}
+	if s.explicitSessionTTL {
+		return min(s.sessionTTL, recoveryMaxDur)
+	}
+	return recoveryMaxDur
+}
+
 // PersistSession stores a disconnected client's session in Redis with TTL.
 func (s *RedisSessionStore) PersistSession(ctx context.Context, nsp string, session socketio.SessionToPersist) error {
+	return s.PersistSessionWithTTL(ctx, nsp, session, 0)
+}
+
+// PersistSessionWithTTL stores a disconnected client's session in Redis, coordinating the TTL
+// with recoveryMaxDur (from socketio.RecoveryConfig.MaxDisconnectionDuration).
+func (s *RedisSessionStore) PersistSessionWithTTL(ctx context.Context, nsp string, session socketio.SessionToPersist, ttl time.Duration) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -245,8 +266,9 @@ func (s *RedisSessionStore) PersistSession(ctx context.Context, nsp string, sess
 	opCtx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
+	effTTL := s.effectiveSessionTTL(ttl)
 	key := s.SessionKey(nsp, session.PID)
-	if s.sessionTTL <= 0 {
+	if effTTL <= 0 {
 		return s.client.Del(opCtx, key).Err()
 	}
 
@@ -273,7 +295,7 @@ func (s *RedisSessionStore) PersistSession(ctx context.Context, nsp string, sess
 	if err != nil {
 		return err
 	}
-	if err := s.client.Set(opCtx, key, raw, s.sessionTTL).Err(); err != nil {
+	if err := s.client.Set(opCtx, key, raw, effTTL).Err(); err != nil {
 		return err
 	}
 	s.persistedCount.Add(1)
@@ -368,6 +390,17 @@ func (s *RedisSessionStore) RestoreSession(
 	pid socketio.PrivateSessionID,
 	offset socketio.Offset,
 ) (*socketio.Session, error) {
+	return s.RestoreSessionWithTTL(ctx, nsp, pid, offset, 0)
+}
+
+// RestoreSessionWithTTL restores session pid in namespace nsp, enforcing recoveryMaxDur alongside SessionTTL.
+func (s *RedisSessionStore) RestoreSessionWithTTL(
+	ctx context.Context,
+	nsp string,
+	pid socketio.PrivateSessionID,
+	offset socketio.Offset,
+	maxDur time.Duration,
+) (*socketio.Session, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -397,8 +430,9 @@ func (s *RedisSessionStore) RestoreSession(
 		return nil, err
 	}
 
+	effTTL := s.effectiveSessionTTL(maxDur)
 	nowMs := time.Now().UnixMilli()
-	if s.sessionTTL <= 0 || (rec.DisconnectedAtMs > 0 && nowMs >= rec.DisconnectedAtMs+s.sessionTTL.Milliseconds()) {
+	if effTTL <= 0 || (rec.DisconnectedAtMs > 0 && nowMs >= rec.DisconnectedAtMs+effTTL.Milliseconds()) {
 		_ = s.client.Del(opCtx, sessKey).Err()
 		return nil, nil
 	}

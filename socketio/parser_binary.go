@@ -385,11 +385,12 @@ func extractBinaryBytes(rv reflect.Value) ([]byte, bool) {
 		copy(cp, b)
 		return cp, true
 	}
-	if rv.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 && rv.CanAddr() {
-		b := rv.Slice(0, rv.Len()).Bytes()
-		cp := make([]byte, len(b))
-		copy(cp, b)
-		return cp, true
+	if rv.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 && t != rawJSONType {
+		b := make([]byte, rv.Len())
+		for i := range rv.Len() {
+			b[i] = byte(rv.Index(i).Uint())
+		}
+		return b, true
 	}
 	return nil, false
 }

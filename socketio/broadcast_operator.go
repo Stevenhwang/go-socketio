@@ -9,14 +9,15 @@ import (
 // Direct translation of socket.io/packages/socket.io/lib/broadcast-operator.ts.
 
 // broadcastWithAckCancelable is an optional extension implemented by adapters (such as ClusterAdapterWithHeartbeat)
-// that support explicit cleanup of pending broadcastWithAck state when EmitWithAck completes or cancels.
+// that support explicit cleanup of pending broadcastWithAck state when EmitWithAck completes or cancels,
+// and provide an abort channel closed if the adapter closes while waiting for acknowledgements.
 type broadcastWithAckCancelable interface {
 	broadcastWithAckCancelable(
 		packet *Packet,
 		opts BroadcastOptions,
 		clientCountCallback func(int),
 		ack func([]any),
-	) (cancel func(), err error)
+	) (cancel func(), abortCh <-chan struct{}, err error)
 }
 
 // BroadcastOperator translates official BroadcastOperator (broadcast-operator.ts:20-476).
@@ -203,9 +204,10 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 	}
 
 	var cancelBcast func()
+	var abortCh <-chan struct{}
 	var err error
 	if cancelable, ok := b.adapter.(broadcastWithAckCancelable); ok {
-		cancelBcast, err = cancelable.broadcastWithAckCancelable(&pkt, bcastOpts, onClientCount, onAck)
+		cancelBcast, abortCh, err = cancelable.broadcastWithAckCancelable(&pkt, bcastOpts, onClientCount, onAck)
 	} else {
 		err = b.adapter.BroadcastWithAck(&pkt, bcastOpts, onClientCount, onAck)
 	}
@@ -270,6 +272,16 @@ func (b *BroadcastOperator) EmitWithAck(ctx context.Context, event string, args 
 			return out, scErr
 		}
 		return out, nil
+	case <-abortCh:
+		mu.Lock()
+		timedOut = true
+		out := formatOut()
+		id := pktID
+		mu.Unlock()
+		if id >= 0 && b.adapter != nil {
+			b.adapter.ClearAck(id)
+		}
+		return out, ErrClusterClosed
 	case <-waitCtx.Done():
 		mu.Lock()
 		if done {

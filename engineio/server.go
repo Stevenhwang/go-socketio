@@ -267,6 +267,9 @@ func computePath(rawPath string, addTrailingSlash bool) string {
 	if rawPath == "" {
 		rawPath = defaultPath
 	}
+	if !strings.HasPrefix(rawPath, "/") {
+		rawPath = "/" + rawPath
+	}
 	path := strings.TrimSuffix(rawPath, "/")
 	if addTrailingSlash {
 		path += "/"
@@ -522,14 +525,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// When IgnorePath is true (e.g. mounted behind http.StripPrefix), skip path matching.
 	// When DisableTrailingSlash is true (s.Path() has no trailing '/'), match exact path with or without '/'.
 	if !s.ignorePath {
+		if r.URL == nil {
+			http.NotFound(w, r)
+			return
+		}
+		reqPath := r.URL.Path
+		reqURI := r.URL.RequestURI()
 		if strings.HasSuffix(s.Path(), "/") {
-			if !strings.HasPrefix(r.URL.RequestURI(), s.Path()) {
+			if !strings.HasPrefix(reqURI, s.Path()) && !strings.HasPrefix(reqPath, s.Path()) {
 				http.NotFound(w, r)
 				return
 			}
 		} else {
 			trimmed := s.Path()
-			if r.URL.Path != trimmed && r.URL.Path != trimmed+"/" {
+			if reqPath != trimmed && reqPath != trimmed+"/" {
 				http.NotFound(w, r)
 				return
 			}
@@ -543,6 +552,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isUpgrade := isWebSocketUpgradeRequest(r)
+
+	// Validate Origin header characters BEFORE CORS evaluation so malformed Origin values
+	// always emit 400 INVALID_ORIGIN and trigger OnConnectionError (matching official server.ts:313-322).
+	if origin := r.Header.Get("Origin"); checkInvalidHeaderChar(origin) {
+		if isUpgrade {
+			r.Header.Del("Origin")
+		}
+		er := newEngineRequest(r)
+		errCtx := map[string]any{"name": "INVALID_ORIGIN", "origin": origin}
+		s.emitConnectionError(er, ErrCodeBadRequest, errCtx)
+		if isUpgrade {
+			abortUpgrade(w, ErrCodeBadRequest, errCtx)
+		} else {
+			abortRequest(w, ErrCodeBadRequest, errCtx)
+		}
+		return
+	}
 
 	// Apply CORS headers and handle OPTIONS preflight AFTER path match and BEFORE user middlewares (server.ts:245-247).
 	// When CORS.EnforceOrigin is enabled and a non-empty Origin is not allowed, reject immediately (including WS upgrades).

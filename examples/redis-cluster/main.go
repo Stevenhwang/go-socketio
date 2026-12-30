@@ -60,7 +60,7 @@ func main() {
 		ShardedPubSub: *sharded,
 	}
 
-	// Standalone emitter mode: publish a single broadcast and serverSideEmit without running an HTTP server.
+	// Standalone emitter mode: publish a broadcast and serverSideEmit without running an HTTP server.
 	if *emitterMode {
 		bus, err := redisbus.NewPubSubBus(rdb, busOpts)
 		if err != nil {
@@ -72,7 +72,10 @@ func main() {
 		if err := emitter.To(*room).Emit("announcement", *msg); err != nil {
 			log.Fatalf("emitter.Emit failed: %v", err)
 		}
-		log.Printf("[emitter] broadcast %q to room %q on prefix %q", *msg, *room, *prefix)
+		if err := emitter.ServerSideEmit("cluster-ping", "from-emitter"); err != nil {
+			log.Fatalf("emitter.ServerSideEmit failed: %v", err)
+		}
+		log.Printf("[emitter] broadcast %q to room %q and emitted cluster-ping on prefix %q", *msg, *room, *prefix)
 		return
 	}
 
@@ -91,7 +94,7 @@ func main() {
 	}
 
 	hostname, _ := os.Hostname()
-	nodeID := fmt.Sprintf("%s%s", hostname, *addr)
+	nodeID := fmt.Sprintf("%s@%s", hostname, *addr)
 
 	srv, err := socketio.NewServerWithError(socketio.Config{
 		Path:              "/socket.io",
