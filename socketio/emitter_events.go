@@ -134,3 +134,18 @@ func (e *eventEmitter) listeners(event string) int {
 func (e *eventEmitter) hasListeners(event string) bool {
 	return e.listeners(event) > 0
 }
+
+func (e *eventEmitter) eventNames() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.callbacks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(e.callbacks))
+	for k, list := range e.callbacks {
+		if len(list) > 0 && len(k) > 0 && k[0] == '$' {
+			out = append(out, k[1:])
+		}
+	}
+	return out
+}

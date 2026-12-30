@@ -2,6 +2,7 @@ package engineio
 
 import (
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,8 +20,12 @@ type CORSConfig struct {
 	ExposeHeaders    []string
 	AllowCredentials bool
 	MaxAge           time.Duration
+	// AllowOriginFunc optionally overrides AllowOrigins with a per-request dynamic check
+	// (matching Express cors delegate function). Returning (true, true) allows any origin ("*");
+	// returning (true, false) echoes the request Origin header and adds Vary: Origin.
+	AllowOriginFunc func(r *http.Request, origin string) (allowed bool, allowAll bool)
 	// EnforceOrigin, when true alongside a non-empty Origin header that does not match
-	// AllowOrigins, rejects the HTTP/WebSocket request immediately with 403 Forbidden
+	// AllowOrigins (or AllowOriginFunc), rejects the HTTP/WebSocket request immediately with 403 Forbidden
 	// (including WebSocket upgrades, protecting against Cross-Site WebSocket Hijacking).
 	// Defaults to false to match official Engine.IO CORS behavior (header-only omission).
 	EnforceOrigin bool
@@ -40,13 +45,17 @@ func applyCORSChecked(w http.ResponseWriter, r *http.Request, cfg *CORSConfig) (
 		return false, false
 	}
 
-	allowOrigins := cfg.AllowOrigins
-	if len(allowOrigins) == 0 {
-		// Non-nil &CORSConfig{} defaults to wildcard origin "*", matching cors({}) / cors(true).
-		allowOrigins = []string{"*"}
+	var allowed, allowAll bool
+	if cfg.AllowOriginFunc != nil {
+		allowed, allowAll = cfg.AllowOriginFunc(r, origin)
+	} else {
+		allowOrigins := cfg.AllowOrigins
+		if len(allowOrigins) == 0 {
+			// Non-nil &CORSConfig{} defaults to wildcard origin "*", matching cors({}) / cors(true).
+			allowOrigins = []string{"*"}
+		}
+		allowed, allowAll = matchOrigin(origin, allowOrigins)
 	}
-
-	allowed, allowAll := matchOrigin(origin, allowOrigins)
 	h := w.Header()
 
 	switch {
@@ -136,7 +145,38 @@ func matchOrigin(origin string, allowOrigins []string) (matched bool, allowAll b
 	if slices.Contains(allowOrigins, origin) {
 		return true, false
 	}
+	for _, pat := range allowOrigins {
+		if matchWildcardOrigin(origin, pat) {
+			return true, false
+		}
+	}
 	return false, false
+}
+
+// matchWildcardOrigin matches patterns of the form "<scheme>://*.<domain>[:port]" (e.g. "https://*.example.com").
+func matchWildcardOrigin(origin, pattern string) bool {
+	schemeSep := strings.Index(pattern, "://*.")
+	if schemeSep <= 0 {
+		return false
+	}
+	origURL, err := url.Parse(origin)
+	if err != nil || origURL.User != nil || origURL.Path != "" || origURL.RawQuery != "" || origURL.Fragment != "" {
+		return false
+	}
+	patURL, err := url.Parse(pattern)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(origURL.Scheme, patURL.Scheme) || origURL.Port() != patURL.Port() {
+		return false
+	}
+	patHost := strings.ToLower(patURL.Hostname())
+	if !strings.HasPrefix(patHost, "*.") || len(patHost) <= 2 {
+		return false
+	}
+	suffix := patHost[1:] // ".example.com"
+	origHost := strings.ToLower(origURL.Hostname())
+	return strings.HasSuffix(origHost, suffix) && len(origHost) > len(suffix)
 }
 
 func addVary(h http.Header, value string) {

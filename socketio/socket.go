@@ -43,8 +43,10 @@ type registeredOutgoingListener struct {
 }
 
 type ackEntry struct {
-	fn    func(args []any)
-	timer *time.Timer
+	fn           func(args []any)
+	timer        *time.Timer
+	onTimeout    func()
+	onDisconnect func(err error)
 }
 
 type ackAbortEntry struct {
@@ -287,7 +289,7 @@ func (s *Socket) buildHandshake(auth map[string]any) Handshake {
 			h.Headers = req.Header.Clone()
 		}
 		h.XDomain = req.Header.Get("Origin") != ""
-		h.Secure = req.TLS != nil
+		h.Secure = req.TLS != nil || (s.server != nil && s.server.isRequestSecure(req))
 		if req.URL != nil {
 			h.URL = req.URL.RequestURI()
 			q := make(map[string]string)
@@ -343,9 +345,23 @@ func (s *Socket) Once(event string, fn EventHandler) *Socket {
 	if fn == nil {
 		return s
 	}
+	s.registerOnce(event, fn, false)
+	return s
+}
+
+// PrependOnceListener prepends a one-time listener for an incoming client event ahead of existing listeners.
+func (s *Socket) PrependOnceListener(event string, fn EventHandler) *Socket {
+	if fn == nil {
+		return s
+	}
+	s.registerOnce(event, fn, true)
+	return s
+}
+
+func (s *Socket) registerOnce(event string, fn EventHandler, prepend bool) {
 	var listenerID atomic.Int64
 	var fired atomic.Bool
-	id := s.emitter.on(event, func(args ...any) {
+	wrapper := func(args ...any) {
 		if !fired.CompareAndSwap(false, true) {
 			return
 		}
@@ -359,9 +375,12 @@ func (s *Socket) Once(event string, fn EventHandler) *Socket {
 			ack, _ = args[1].(AckFunc)
 		}
 		fn(evArgs, ack)
-	})
-	listenerID.Store(id)
-	return s
+	}
+	if prepend {
+		listenerID.Store(s.emitter.prependWithPtr(event, wrapper, funcPtr(fn)))
+	} else {
+		listenerID.Store(s.emitter.onWithPtr(event, wrapper, funcPtr(fn)))
+	}
 }
 
 // Off removes listeners registered for event on this socket.
@@ -399,6 +418,11 @@ func (s *Socket) Listeners(event string) int {
 // HasListeners reports whether at least one listener is registered for event.
 func (s *Socket) HasListeners(event string) bool {
 	return s.emitter.hasListeners(event)
+}
+
+// EventNames returns the names of incoming events that currently have listeners registered on this socket.
+func (s *Socket) EventNames() []string {
+	return s.emitter.eventNames()
 }
 
 // Use adds a per-event middleware for incoming events on this socket (matching socket.ts:851-854).
@@ -869,7 +893,94 @@ func (s *Socket) removeAckAbort(id uint64) {
 	s.mu.Unlock()
 }
 
+// EmitWithAckCallback sends an event to this client without blocking and invokes cb once when
+// the client acknowledges, the configured Timeout expires (ErrAckTimeout), or the socket disconnects.
+func (s *Socket) EmitWithAckCallback(event string, cb func(args []any, err error), args ...any) error {
+	if isReservedEvent(event) {
+		s.mu.Lock()
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
+		return ErrReservedEvent
+	}
+	if cb == nil {
+		_, err := s.emitWithOptionalAck(event, args, nil)
+		return err
+	}
+	s.mu.Lock()
+	if !s.connected || s.closing {
+		s.flags = BroadcastFlags{}
+		s.mu.Unlock()
+		return errors.New("socketio: socket disconnected")
+	}
+	flags := s.flags
+	s.flags = BroadcastFlags{}
+	s.mu.Unlock()
+
+	var once sync.Once
+	invoke := func(respArgs []any, err error) {
+		once.Do(func() {
+			cb(respArgs, err)
+		})
+	}
+
+	ackID := -1
+	if s.nsp != nil {
+		ackID = s.nsp.nspNextID()
+	}
+	pkt := Packet{
+		Type: PacketEvent,
+		Data: append([]any{event}, args...),
+		ID:   &ackID,
+	}
+	if !s.registerAckCallbackWithHandlers(
+		ackID,
+		func(respArgs []any) { invoke(respArgs, nil) },
+		flags.Timeout,
+		func() { invoke(nil, ErrAckTimeout) },
+		func(err error) { invoke(nil, err) },
+	) {
+		return errors.New("socketio: socket disconnected")
+	}
+
+	csrEnabled := s.server != nil && s.server.cfg.ConnectionStateRecovery.Enabled
+	opts := writeOptionsFromFlags(flags)
+	ad := s.getAdapter()
+	if csrEnabled && ad != nil {
+		bcastOpts := BroadcastOptions{
+			Rooms:  map[string]struct{}{s.id: {}},
+			Except: map[string]struct{}{},
+			Flags:  flags,
+		}
+		var err error
+		if recorder, ok := ad.(localCSRRecorder); ok {
+			err = recorder.recordLocalBroadcast(&pkt, bcastOpts)
+		} else {
+			bcastOpts.Flags.Local = true
+			err = ad.Broadcast(&pkt, bcastOpts)
+		}
+		if err != nil {
+			s.deleteAck(ackID)
+			invoke(nil, err)
+			return err
+		}
+		return nil
+	}
+	s.notifyOutgoingListeners(&pkt)
+	s.sendPacket(pkt, opts)
+	return nil
+}
+
 func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time.Duration) bool {
+	return s.registerAckCallbackWithHandlers(id, ack, timeout, nil, nil)
+}
+
+func (s *Socket) registerAckCallbackWithHandlers(
+	id int,
+	ack func(args []any),
+	timeout *time.Duration,
+	onTimeout func(),
+	onDisconnect func(err error),
+) bool {
 	s.mu.Lock()
 	if !s.connected || s.closing {
 		s.mu.Unlock()
@@ -882,7 +993,10 @@ func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time
 		prev.timer.Stop()
 	}
 	if timeout == nil {
-		s.acks[id] = ackEntry{fn: ack}
+		s.acks[id] = ackEntry{
+			fn:           ack,
+			onDisconnect: onDisconnect,
+		}
 		s.mu.Unlock()
 		return true
 	}
@@ -890,17 +1004,24 @@ func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time
 	var timer *time.Timer
 	timer = time.AfterFunc(d, func() {
 		s.mu.Lock()
+		matched := false
 		if cur, exists := s.acks[id]; exists && cur.timer == timer {
 			delete(s.acks, id)
+			matched = true
 		}
 		s.mu.Unlock()
+		if matched && onTimeout != nil {
+			onTimeout()
+		}
 	})
 	s.acks[id] = ackEntry{
 		fn: func(args []any) {
 			timer.Stop()
 			ack(args)
 		},
-		timer: timer,
+		timer:        timer,
+		onTimeout:    onTimeout,
+		onDisconnect: onDisconnect,
 	}
 	s.mu.Unlock()
 	return true
@@ -1220,9 +1341,13 @@ func (s *Socket) onClose(reason DisconnectReason, description any) {
 
 func (s *Socket) cleanup() {
 	s.mu.Lock()
+	var discCbs []func(error)
 	for id, entry := range s.acks {
 		if entry.timer != nil {
 			entry.timer.Stop()
+		}
+		if entry.onDisconnect != nil {
+			discCbs = append(discCbs, entry.onDisconnect)
 		}
 		delete(s.acks, id)
 	}
@@ -1233,6 +1358,9 @@ func (s *Socket) cleanup() {
 
 	for _, e := range aborts {
 		e.fn()
+	}
+	for _, cb := range discCbs {
+		cb(errors.New("socketio: socket disconnected"))
 	}
 
 	s.leaveAll()

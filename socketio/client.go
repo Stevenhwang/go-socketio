@@ -213,6 +213,19 @@ func (c *Client) doConnectAttempt(name string, auth map[string]any, retryOnClean
 		c.mu.Unlock()
 		return
 	}
+	if maxNsps := c.server.getMaxNamespacesPerClient(); maxNsps > 0 {
+		if _, already := c.nsps[name]; !already && len(c.nsps)+len(c.connectingNsps) >= maxNsps {
+			c.mu.Unlock()
+			c.packet(Packet{
+				Type: PacketConnectError,
+				NSP:  name,
+				Data: map[string]any{
+					"message": "Too many namespaces",
+				},
+			}, writeOptions{})
+			return
+		}
+	}
 	c.connectingNsps[name] = struct{}{}
 	c.mu.Unlock()
 

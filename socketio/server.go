@@ -46,24 +46,31 @@ type CORSConfig = engineio.CORSConfig
 // CookieConfig mirrors engineio.CookieConfig so callers only need to import package socketio.
 type CookieConfig = engineio.CookieConfig
 
+// PerMessageDeflateConfig mirrors engineio.PerMessageDeflateConfig so callers only need to import package socketio.
+type PerMessageDeflateConfig = engineio.PerMessageDeflateConfig
+
 // Config translates official ServerOptions + Engine.IO options (index.ts:81-131).
 type Config struct {
 	// Engine.IO & Attach options (forwarded to internal engineio.Server).
-	Path                     string        // default: "/socket.io"
-	PingTimeout              time.Duration // default: 20s
-	PingInterval             time.Duration // default: 25s
-	UpgradeTimeout           time.Duration // default: 10s
-	MaxHTTPBufferSize        int64         // default: 1_000_000
-	MaxBufferedChunks        int           // default: 10_000
-	HTTPRequestBodyTimeout   time.Duration // default: 30s
-	ReadHeaderTimeout        time.Duration // used by ListenAndServe / ListenAndServeTLS: 0 defaults to 10s; negative disables
-	IdleTimeout              time.Duration // used by ListenAndServe / ListenAndServeTLS: 0 uses net/http default; negative clamps to 0
-	Transports               []string      // default: ["polling", "websocket"]
+	Path                     string                     // default: "/socket.io"
+	PingTimeout              time.Duration              // default: 20s
+	PingInterval             time.Duration              // default: 25s
+	UpgradeTimeout           time.Duration              // default: 10s
+	MaxHTTPBufferSize        int64                      // default: 1_000_000
+	MaxBufferedChunks        int                        // default: 10_000
+	HTTPRequestBodyTimeout   time.Duration              // default: 30s
+	ReadHeaderTimeout        time.Duration              // used by ListenAndServe / ListenAndServeTLS: 0 defaults to 10s; negative disables
+	IdleTimeout              time.Duration              // used by ListenAndServe / ListenAndServeTLS: 0 uses net/http default; negative clamps to 0
+	MaxConnections           int                        // maximum concurrent Engine.IO connections (0 = unlimited)
+	TrustProxyHeaders        bool                       // when true, trusts X-Forwarded-For / X-Real-IP / X-Forwarded-Proto from any peer
+	TrustedProxies           []string                   // IP/CIDR list (plus "loopback" / "private") whose X-Forwarded-* headers are trusted
+	RemoteAddrFunc           func(*http.Request) string // optional custom extractor for client IP address
+	Transports               []string                   // default: ["polling", "websocket"]
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
 	HTTPCompressionLevel     *int
-	PerMessageDeflate        *engineio.PerMessageDeflateConfig
+	PerMessageDeflate        *PerMessageDeflateConfig
 	InitialPacket            *engineio.Message
 	IgnorePath               bool // when true, ServeHTTP skips Path matching (ideal with http.StripPrefix)
 	DisableTrailingSlash     bool
@@ -72,9 +79,17 @@ type Config struct {
 	CORS                     *CORSConfig
 	Cookie                   *CookieConfig
 	OnOpen                   func(*engineio.Socket)
+	AllowRequest             func(*http.Request) (allow bool, errMsg string)
+	OnInitialHeaders         func(http.Header, *http.Request)
+	OnHeaders                func(http.Header, *http.Request)
+	OnConnectionError        func(*engineio.ConnectionError)
+	OnFlush                  func(*engineio.Socket, []engineio.Packet)
+	OnDrain                  func(*engineio.Socket)
+	GenerateID               func(*http.Request) (string, error)
 
 	// Socket.IO Server options.
 	ConnectTimeout              time.Duration // default: 45s (<0 clamps to 0)
+	MaxNamespacesPerClient      int           // maximum simultaneous namespaces per client connection (0 = unlimited)
 	ConnectionStateRecovery     RecoveryConfig
 	CleanupEmptyChildNamespaces bool
 	Adapter                     AdapterFactory
@@ -92,16 +107,17 @@ type parentNspEntry struct {
 
 // Server translates official Socket.IO Server (socket.io/packages/socket.io/lib/index.ts:159-1219).
 type Server struct {
-	cfg               Config
-	pathVal           string
-	ignorePath        bool
-	readHeaderTimeout time.Duration
-	idleTimeout       time.Duration
-	connectTO         time.Duration
-	skipRecMW         bool
-	logger            *slog.Logger
-	parser            Parser
-	decoderOpts       DecoderOptions
+	cfg                    Config
+	pathVal                string
+	ignorePath             bool
+	readHeaderTimeout      time.Duration
+	idleTimeout            time.Duration
+	maxNamespacesPerClient int
+	connectTO              time.Duration
+	skipRecMW              bool
+	logger                 *slog.Logger
+	parser                 Parser
+	decoderOpts            DecoderOptions
 
 	adapterMu   sync.RWMutex
 	adapterFac  AdapterFactory
@@ -179,6 +195,15 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 	if cfg.IdleTimeout < 0 {
 		cfg.IdleTimeout = 0
 	}
+	if cfg.MaxConnections < 0 {
+		cfg.MaxConnections = 0
+	}
+	if cfg.MaxNamespacesPerClient < 0 {
+		cfg.MaxNamespacesPerClient = 0
+	}
+	if cfg.TrustedProxies != nil {
+		cfg.TrustedProxies = append([]string(nil), cfg.TrustedProxies...)
+	}
 
 	adapterFac := cfg.Adapter
 	if adapterFac == nil {
@@ -207,18 +232,19 @@ func newServer(cfg Config, createRoot bool) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:               cfg,
-		pathVal:           cfg.Path,
-		ignorePath:        cfg.IgnorePath,
-		readHeaderTimeout: readHeaderTO,
-		idleTimeout:       cfg.IdleTimeout,
-		connectTO:         connectTO,
-		skipRecMW:         skipMW,
-		logger:            logger,
-		parser:            parser,
-		decoderOpts:       cfg.DecoderOptions,
-		adapterFac:        adapterFac,
-		nsps:              make(map[string]*Namespace),
+		cfg:                    cfg,
+		pathVal:                cfg.Path,
+		ignorePath:             cfg.IgnorePath,
+		readHeaderTimeout:      readHeaderTO,
+		idleTimeout:            cfg.IdleTimeout,
+		maxNamespacesPerClient: cfg.MaxNamespacesPerClient,
+		connectTO:              connectTO,
+		skipRecMW:              skipMW,
+		logger:                 logger,
+		parser:                 parser,
+		decoderOpts:            cfg.DecoderOptions,
+		adapterFac:             adapterFac,
+		nsps:                   make(map[string]*Namespace),
 	}
 
 	if createRoot {
@@ -438,6 +464,28 @@ func (s *Server) getConnectTimeout() time.Duration {
 	return s.connectTO
 }
 
+func (s *Server) getMaxNamespacesPerClient() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.maxNamespacesPerClient
+}
+
+func (s *Server) isRequestSecure(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	s.mu.RLock()
+	eio := s.boundEio
+	s.mu.RUnlock()
+	if eio != nil {
+		return eio.IsRequestSecure(r)
+	}
+	return false
+}
+
 // Bind binds this Socket.IO server to an existing Engine.IO v4 server instance
 // (matching official Server.bind, index.ts:735-741). Call once during startup before serving traffic.
 func (s *Server) Bind(eio *engineio.Server) *Server {
@@ -472,6 +520,27 @@ func (s *Server) ensureEngine() *engineio.Server {
 	}
 	eioCfg := s.engineConfigLocked()
 	eio := engineio.NewServer(eioCfg)
+	if s.cfg.AllowRequest != nil {
+		eio.SetAllowRequest(s.cfg.AllowRequest)
+	}
+	if s.cfg.OnInitialHeaders != nil {
+		eio.SetOnInitialHeaders(s.cfg.OnInitialHeaders)
+	}
+	if s.cfg.OnHeaders != nil {
+		eio.SetOnHeaders(s.cfg.OnHeaders)
+	}
+	if s.cfg.OnConnectionError != nil {
+		eio.SetOnConnectionError(s.cfg.OnConnectionError)
+	}
+	if s.cfg.OnFlush != nil {
+		eio.SetOnFlush(s.cfg.OnFlush)
+	}
+	if s.cfg.OnDrain != nil {
+		eio.SetOnDrain(s.cfg.OnDrain)
+	}
+	if s.cfg.GenerateID != nil {
+		eio.SetGenerateID(s.cfg.GenerateID)
+	}
 	eio.SetOnConnection(s.onConnection)
 	s.boundEio = eio
 	s.mu.Unlock()
@@ -490,6 +559,10 @@ func (s *Server) engineConfigLocked() engineio.Config {
 		HTTPRequestBodyTimeout:   s.cfg.HTTPRequestBodyTimeout,
 		ReadHeaderTimeout:        s.readHeaderTimeout,
 		IdleTimeout:              s.idleTimeout,
+		MaxConnections:           s.cfg.MaxConnections,
+		TrustProxyHeaders:        s.cfg.TrustProxyHeaders,
+		TrustedProxies:           s.cfg.TrustedProxies,
+		RemoteAddrFunc:           s.cfg.RemoteAddrFunc,
 		Transports:               s.cfg.Transports,
 		DisableUpgrades:          s.cfg.DisableUpgrades,
 		DisableHTTPCompression:   s.cfg.DisableHTTPCompression,
@@ -847,10 +920,28 @@ func (s *Server) OnConnection(fn func(*Socket)) *Server {
 	return s
 }
 
-// OffConnection removes all connection handlers on the root "/" namespace.
-func (s *Server) OffConnection() *Server {
-	s.sockets.OffConnection()
+// OffConnection removes connection handlers on the root "/" namespace.
+// When no handler is provided, all connection handlers are removed.
+// When one or more handlers are provided, only matching handlers are removed.
+func (s *Server) OffConnection(fn ...func(*Socket)) *Server {
+	s.sockets.OffConnection(fn...)
 	return s
+}
+
+// ConnectionListenerCount returns the number of registered connection handlers on the root "/" namespace.
+func (s *Server) ConnectionListenerCount() int {
+	return s.sockets.ConnectionListenerCount()
+}
+
+// OnceServerSideEvent registers a one-time listener on the root "/" namespace for an incoming serverSideEmit event.
+func (s *Server) OnceServerSideEvent(event string, fn EventHandler) *Server {
+	s.sockets.OnceServerSideEvent(event, fn)
+	return s
+}
+
+// HasServerSideListeners reports whether any serverSideEmit listeners are registered for event on the root "/" namespace.
+func (s *Server) HasServerSideListeners(event string) bool {
+	return s.sockets.HasServerSideListeners(event)
 }
 
 // OnServerSideEvent registers a listener on the root "/" namespace for incoming serverSideEmit events

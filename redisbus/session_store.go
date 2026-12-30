@@ -69,6 +69,7 @@ if redis.call('HEXISTS', hashKey, offset) == 0 then
 end
 redis.call('HSET', hashKey, offset, payload)
 
+local evictedCount = 0
 if maxLen > 0 then
 	local len = redis.call('LLEN', listKey)
 	if len > maxLen then
@@ -78,6 +79,7 @@ if maxLen > 0 then
 		for i = 1, #evicted do
 			redis.call('HDEL', hashKey, evicted[i])
 		end
+		evictedCount = #evicted
 	end
 end
 
@@ -85,7 +87,7 @@ if ttlMs > 0 then
 	redis.call('PEXPIRE', listKey, ttlMs)
 	redis.call('PEXPIRE', hashKey, ttlMs)
 end
-return 1
+return evictedCount
 `)
 
 var fetchMissedPacketsLua = redis.NewScript(`
@@ -152,6 +154,9 @@ type RedisSessionStore struct {
 	persistedCount atomic.Int64
 	recordedCount  atomic.Int64
 	restoredCount  atomic.Int64
+	deletedCount   atomic.Int64
+	evictedCount   atomic.Int64
+	errorCount     atomic.Int64
 }
 
 // SessionStoreStats is a point-in-time operational snapshot of RedisSessionStore state.
@@ -160,6 +165,9 @@ type SessionStoreStats struct {
 	PersistedSessions int64
 	RecordedPackets   int64
 	RestoredSessions  int64
+	DeletedSessions   int64
+	EvictedPackets    int64
+	Errors            int64
 }
 
 var _ socketio.SessionStore = (*RedisSessionStore)(nil)
@@ -212,6 +220,9 @@ func (s *RedisSessionStore) Stats() SessionStoreStats {
 		PersistedSessions: s.persistedCount.Load(),
 		RecordedPackets:   s.recordedCount.Load(),
 		RestoredSessions:  s.restoredCount.Load(),
+		DeletedSessions:   s.deletedCount.Load(),
+		EvictedPackets:    s.evictedCount.Load(),
+		Errors:            s.errorCount.Load(),
 	}
 }
 
@@ -296,9 +307,54 @@ func (s *RedisSessionStore) PersistSessionWithTTL(ctx context.Context, nsp strin
 		return err
 	}
 	if err := s.client.Set(opCtx, key, raw, effTTL).Err(); err != nil {
+		s.errorCount.Add(1)
 		return err
 	}
 	s.persistedCount.Add(1)
+	return nil
+}
+
+// DeleteSession removes a persisted recoverable session for pid in namespace nsp (e.g. on logout or revocation).
+// Deleting a non-existent or empty pid is a no-op.
+func (s *RedisSessionStore) DeleteSession(ctx context.Context, nsp string, pid socketio.PrivateSessionID) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	if pid == "" {
+		return nil
+	}
+	opCtx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	if err := s.client.Del(opCtx, s.SessionKey(nsp, pid)).Err(); err != nil {
+		s.errorCount.Add(1)
+		return err
+	}
+	s.deletedCount.Add(1)
+	return nil
+}
+
+// ClearNamespace removes all retained recovery packets (list and hash) for namespace nsp.
+func (s *RedisSessionStore) ClearNamespace(ctx context.Context, nsp string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	opCtx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	listKey, hashKey := s.PacketKeys(nsp)
+	if err := s.client.Del(opCtx, listKey, hashKey).Err(); err != nil {
+		s.errorCount.Add(1)
+		return err
+	}
 	return nil
 }
 
@@ -366,7 +422,7 @@ func (s *RedisSessionStore) RecordPacket(
 
 	listKey, hashKey := s.PacketKeys(nsp)
 	ttlMs := max(int64(1), effTTL.Milliseconds())
-	if err := recordPacketLua.Run(
+	evicted, err := recordPacketLua.Run(
 		opCtx,
 		s.client,
 		[]string{listKey, hashKey},
@@ -374,10 +430,15 @@ func (s *RedisSessionStore) RecordPacket(
 		raw,
 		s.maxPackets,
 		ttlMs,
-	).Err(); err != nil {
+	).Int64()
+	if err != nil {
+		s.errorCount.Add(1)
 		return err
 	}
 	s.recordedCount.Add(1)
+	if evicted > 0 {
+		s.evictedCount.Add(evicted)
+	}
 	return nil
 }
 
@@ -422,11 +483,13 @@ func (s *RedisSessionStore) RestoreSessionWithTTL(
 		if errors.Is(err, redis.Nil) {
 			return nil, nil
 		}
+		s.errorCount.Add(1)
 		return nil, err
 	}
 
 	var rec persistedSessionRecord
 	if err := json.Unmarshal(rawSess, &rec); err != nil {
+		s.errorCount.Add(1)
 		return nil, err
 	}
 
@@ -443,6 +506,7 @@ func (s *RedisSessionStore) RestoreSessionWithTTL(
 		if errors.Is(err, redis.Nil) {
 			return nil, nil
 		}
+		s.errorCount.Add(1)
 		return nil, err
 	}
 

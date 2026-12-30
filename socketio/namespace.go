@@ -16,6 +16,11 @@ import (
 // NamespaceMiddleware translates namespace.use() middleware (namespace.ts:219-258).
 type NamespaceMiddleware func(sock *Socket, next func(err error))
 
+type onceConnEntry struct {
+	id uint64
+	fn func(*Socket)
+}
+
 // Namespace translates official Namespace (socket.io/packages/socket.io/lib/namespace.ts:121-787).
 type Namespace struct {
 	name   string
@@ -32,6 +37,8 @@ type Namespace struct {
 	preConnectSockets map[SocketID]*Socket
 	fns               []NamespaceMiddleware
 	onConnectionFns   []func(*Socket)
+	onceConnFns       []onceConnEntry
+	connFnSeq         uint64
 	onNewNspFns       []func(*Namespace)
 	onSocketRemoved   func(nsp *Namespace, sock *Socket)
 	cleanedUp         bool
@@ -204,12 +211,77 @@ func (n *Namespace) OnConnection(fn func(*Socket)) *Namespace {
 	return n
 }
 
-// OffConnection removes all connection callbacks registered on this namespace.
-func (n *Namespace) OffConnection() *Namespace {
+// OnceConnection registers a one-time callback invoked on the next client connection to this namespace.
+func (n *Namespace) OnceConnection(fn func(*Socket)) *Namespace {
+	if fn == nil {
+		return n
+	}
+	var fired atomic.Bool
+	var listenerID atomic.Uint64
 	n.mu.Lock()
-	n.onConnectionFns = nil
+	n.connFnSeq++
+	id := n.connFnSeq
+	listenerID.Store(id)
+	n.onceConnFns = append(n.onceConnFns, onceConnEntry{
+		id: id,
+		fn: func(s *Socket) {
+			if !fired.CompareAndSwap(false, true) {
+				return
+			}
+			n.removeOnceConnByID(listenerID.Load())
+			fn(s)
+		},
+	})
 	n.mu.Unlock()
 	return n
+}
+
+func (n *Namespace) removeOnceConnByID(id uint64) {
+	n.mu.Lock()
+	for i, e := range n.onceConnFns {
+		if e.id == id {
+			copy(n.onceConnFns[i:], n.onceConnFns[i+1:])
+			n.onceConnFns[len(n.onceConnFns)-1] = onceConnEntry{}
+			n.onceConnFns = n.onceConnFns[:len(n.onceConnFns)-1]
+			break
+		}
+	}
+	n.mu.Unlock()
+}
+
+// OffConnection removes connection callbacks registered on this namespace.
+// When no handler is provided, all connection callbacks are removed.
+// When one or more handlers are provided, only matching handlers are removed.
+func (n *Namespace) OffConnection(fn ...func(*Socket)) *Namespace {
+	n.mu.Lock()
+	if len(fn) == 0 {
+		n.onConnectionFns = nil
+		n.onceConnFns = nil
+	} else {
+		for _, h := range fn {
+			if h == nil {
+				continue
+			}
+			target := funcPtr(h)
+			for i, cb := range n.onConnectionFns {
+				if funcPtr(cb) == target {
+					copy(n.onConnectionFns[i:], n.onConnectionFns[i+1:])
+					n.onConnectionFns[len(n.onConnectionFns)-1] = nil
+					n.onConnectionFns = n.onConnectionFns[:len(n.onConnectionFns)-1]
+					break
+				}
+			}
+		}
+	}
+	n.mu.Unlock()
+	return n
+}
+
+// ConnectionListenerCount returns the number of persistent connection callbacks registered on this namespace.
+func (n *Namespace) ConnectionListenerCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return len(n.onConnectionFns)
 }
 
 // OnNewNamespace registers a callback invoked whenever a new namespace is created
@@ -526,6 +598,13 @@ func (n *Namespace) doConnect(sock *Socket, onRegistered func(*Socket) bool) {
 	n.sockets[sock.id] = sock
 	connFns := make([]func(*Socket), len(n.onConnectionFns))
 	copy(connFns, n.onConnectionFns)
+	var onceFns []func(*Socket)
+	if len(n.onceConnFns) > 0 {
+		onceFns = make([]func(*Socket), len(n.onceConnFns))
+		for i, e := range n.onceConnFns {
+			onceFns[i] = e.fn
+		}
+	}
 	n.mu.Unlock()
 
 	// Official namespace.ts:421: internal onconnect runs before user connection handlers.
@@ -534,6 +613,9 @@ func (n *Namespace) doConnect(sock *Socket, onRegistered func(*Socket) bool) {
 		return
 	}
 	for _, cb := range connFns {
+		cb(sock)
+	}
+	for _, cb := range onceFns {
 		cb(sock)
 	}
 }

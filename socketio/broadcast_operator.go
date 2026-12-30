@@ -472,6 +472,14 @@ func (r *RemoteSocket) EmitWithAck(ctx context.Context, event string, args ...an
 	return resps[0], nil
 }
 
+// EmitWithAckArgs sends an event and waits for all acknowledgement arguments from this socket.
+func (r *RemoteSocket) EmitWithAckArgs(ctx context.Context, event string, args ...any) ([]any, error) {
+	if r.local != nil {
+		return r.local.EmitWithAckArgs(ctx, event, args...)
+	}
+	return r.operator.EmitWithAck(ctx, event, args...)
+}
+
 // Join makes this socket join rooms (matching broadcast-operator.ts:557-559).
 func (r *RemoteSocket) Join(rooms ...Room) error {
 	if r.local != nil {

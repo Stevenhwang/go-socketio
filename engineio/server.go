@@ -68,9 +68,13 @@ type Config struct {
 	MaxHTTPBufferSize        int64
 	MaxBufferedChunks        int
 	HTTPRequestBodyTimeout   time.Duration
-	ReadHeaderTimeout        time.Duration // used by Listen / ListenAndServe: 0 defaults to 10s; negative disables
-	IdleTimeout              time.Duration // used by Listen / ListenAndServe: 0 uses net/http default; negative clamps to 0
-	Transports               []string      // default: ["polling", "websocket"]
+	ReadHeaderTimeout        time.Duration              // used by Listen / ListenAndServe: 0 defaults to 10s; negative disables
+	IdleTimeout              time.Duration              // used by Listen / ListenAndServe: 0 uses net/http default; negative clamps to 0
+	MaxConnections           int                        // maximum concurrent Engine.IO connections (0 = unlimited)
+	TrustProxyHeaders        bool                       // when true, trusts X-Forwarded-For / X-Real-IP / X-Forwarded-Proto from any peer
+	TrustedProxies           []string                   // IP/CIDR list (plus "loopback" / "private") whose X-Forwarded-* headers are trusted
+	RemoteAddrFunc           func(*http.Request) string // optional custom extractor for client IP address
+	Transports               []string                   // default: ["polling", "websocket"]
 	DisableUpgrades          bool
 	DisableHTTPCompression   bool
 	HTTPCompressionThreshold int
@@ -101,6 +105,8 @@ type Server struct {
 	ignorePath             bool
 	readHeaderTimeout      time.Duration
 	idleTimeout            time.Duration
+	maxConnections         int
+	proxyTrust             proxyTrustConfig
 	pathVal                string
 	cookieCfg              *CookieConfig
 	corsCfg                *CORSConfig
@@ -254,6 +260,8 @@ func NewServer(cfg Config) *Server {
 		ignorePath:             cfg.IgnorePath,
 		readHeaderTimeout:      cfg.ReadHeaderTimeout,
 		idleTimeout:            cfg.IdleTimeout,
+		maxConnections:         max(0, cfg.MaxConnections),
+		proxyTrust:             newProxyTrustConfig(cfg.TrustProxyHeaders, cfg.TrustedProxies, cfg.RemoteAddrFunc),
 		cookieCfg:              cookieCfg,
 		corsCfg:                corsCfg,
 		logger:                 logger,
@@ -787,8 +795,14 @@ func (s *Server) handshakePolling(w http.ResponseWriter, er *engineRequest) {
 	sock := newSocket(id, s, pollTrans, er.req, er.protocol)
 
 	// Register client BEFORE writing the open response so immediate subsequent requests see sid.
-	if !s.registerClient(id, sock) {
+	if ok, limitExceeded := s.registerClientChecked(id, sock); !ok {
 		sock.Close(true)
+		if limitExceeded {
+			errCtx := map[string]any{"name": "MAX_CONNECTIONS_EXCEEDED", "maxConnections": s.maxConnections}
+			s.emitConnectionError(er, ErrCodeForbidden, errCtx)
+			abortRequest(w, ErrCodeForbidden, errCtx)
+			return
+		}
 		abortRequest(w, ErrCodeForbidden, map[string]any{"message": ErrClosed.Error()})
 		return
 	}
@@ -906,6 +920,14 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	s.fireInitialHeaders(w.Header(), er.req)
 	s.fireHeaders(w.Header(), er.req)
 
+	// Check MaxConnections BEFORE websocket.Accept so excess upgrades receive a clean HTTP 403 instead of 101.
+	if s.isMaxConnectionsExceeded() {
+		errCtx := map[string]any{"name": "MAX_CONNECTIONS_EXCEEDED", "maxConnections": s.maxConnections}
+		s.emitConnectionError(er, ErrCodeForbidden, errCtx)
+		abortUpgrade(w, ErrCodeForbidden, errCtx)
+		return
+	}
+
 	conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 	if err != nil {
 		s.emitConnectionError(er, ErrCodeBadRequest, map[string]any{"name": "TRANSPORT_HANDSHAKE_ERROR", "error": err.Error()})
@@ -920,8 +942,12 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	sock := initSocket(id, s, wsTrans, er.req, er.protocol)
 
 	// Register client BEFORE writing the 0{...} open packet so immediate queries see sid.
-	if !s.registerClient(id, sock) {
+	if ok, limitExceeded := s.registerClientChecked(id, sock); !ok {
 		sock.Close(true)
+		if limitExceeded {
+			errCtx := map[string]any{"name": "MAX_CONNECTIONS_EXCEEDED", "maxConnections": s.maxConnections}
+			s.emitConnectionError(er, ErrCodeForbidden, errCtx)
+		}
 		return
 	}
 	sock.setInternalOnClose(func(CloseReason, error) {
@@ -938,17 +964,54 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 }
 
 func (s *Server) registerClient(id string, sock *Socket) bool {
+	ok, _ := s.registerClientChecked(id, sock)
+	return ok
+}
+
+func (s *Server) isMaxConnectionsExceeded() bool {
+	if s.maxConnections <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	exceeded := s.maxConnections > 0 && s.clientsCount >= s.maxConnections
+	s.mu.RUnlock()
+	return exceeded
+}
+
+func (s *Server) registerClientChecked(id string, sock *Socket) (ok bool, limitExceeded bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return false
+		return false, false
+	}
+	if s.maxConnections > 0 && s.clientsCount >= s.maxConnections {
+		return false, true
 	}
 	if _, exists := s.clients[id]; exists {
-		return false
+		return false, false
 	}
 	s.clients[id] = sock
 	s.clientsCount++
-	return true
+	return true, false
+}
+
+// ResolveRemoteAddress resolves the client IP address from r honoring TrustProxyHeaders, TrustedProxies, and RemoteAddrFunc.
+func (s *Server) ResolveRemoteAddress(r *http.Request) string {
+	if s == nil {
+		if r == nil {
+			return ""
+		}
+		return stripHostPort(r.RemoteAddr)
+	}
+	return s.proxyTrust.extractRemoteAddr(r)
+}
+
+// IsRequestSecure reports whether r arrived over HTTPS/WSS honoring TrustProxyHeaders and TrustedProxies.
+func (s *Server) IsRequestSecure(r *http.Request) bool {
+	if s == nil {
+		return r != nil && r.TLS != nil
+	}
+	return s.proxyTrust.isRequestSecure(r)
 }
 
 func (s *Server) unregisterClient(id string, sock *Socket) {

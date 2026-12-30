@@ -280,33 +280,37 @@ mux.Handle("/socket.io/", eio)
 ## 功能特性
 
 ### Engine.IO v4 (`engineio`)
-- HTTP 长轮询与 WebSocket 传输，轮询到 WebSocket 无缝升级，`DisableUpgrades`
+- HTTP 长轮询与 WebSocket 传输，轮询到 WebSocket 无缝升级，`DisableUpgrades`，`tryAllTransports`（兼容客户端回退）
 - 文本与二进制包（`ArrayBuffer` / `Buffer` 与 Base64 `b...` 回退），RS `0x1e` 载荷分帧，`InitialPacket`
-- 心跳保活（`PingInterval` / `PingTimeout`）、单次刷新语义、优雅关闭与强制关闭
-- 兼容 Express `cors` v2.8.5 的 CORS 响应头与 `OPTIONS` 预检（可选 `CORS.EnforceOrigin` 在 HTTP 与 WebSocket 升级阶段直接拦截非白名单 `Origin`，防跨站 WebSocket 劫持 CSWSH）、`CookieConfig` 握手 Cookie
+- 心跳保活（`PingInterval` / `PingTimeout`）、单次刷新语义、优雅关闭与强制关闭、`connectTimeout`
+- 兼容 Express `cors` v2.8.5 的 CORS 响应头与 `OPTIONS` 预检、通配子域匹配（`https://*.example.com`）、按请求动态校验 `CORSConfig.AllowOriginFunc`（可选 `CORS.EnforceOrigin` 在 HTTP 与 WebSocket 升级阶段直接拦截非白名单 `Origin`，防跨站 WebSocket 劫持 CSWSH）、`CookieConfig` 握手 Cookie
+- 反向代理感知（`TrustedProxies` CIDR/IP 白名单、`TrustProxyHeaders`、`RemoteAddrFunc`），在 Nginx / Envoy / 云负载均衡后准确获取真实客户端 IP 与 HTTPS 状态
 - HTTP 长轮询 `gzip` / `deflate` 压缩与 RFC 7692 WebSocket `permessage-deflate`
-- `MaxHTTPBufferSize`（HTTP `413` 刷新与 WS RFC 6455 `1009` 关闭码）、`MaxBufferedChunks`、`HTTPRequestBodyTimeout`、`ReadHeaderTimeout` / `IdleTimeout`、`IgnorePath`（适配 `http.StripPrefix`）、`AllowRequest`、服务端中间件
+- `MaxHTTPBufferSize`（HTTP `413` 刷新与 WS RFC 6455 `1009` 关闭码）、`MaxConnections`、`MaxBufferedChunks`、`HTTPRequestBodyTimeout`、`ReadHeaderTimeout` / `IdleTimeout`、`IgnorePath`（适配 `http.StripPrefix`）、`AllowRequest`、服务端中间件
 - 可插拔 `Transport` 接口（`TransportCallbackSetter` / `TransportSIDSetter`）
 
 ### Socket.IO v5 (`socketio`)
-- 完整 Socket.IO v5 线协议（`0`..`6`）、二进制附件（`BINARY_EVENT` / `BINARY_ACK`，支持嵌套结构体/切片/Map）、自定义 `Replacer` / `Reviver`、解码器上限与运行期 `SetParser`
-- 静态命名空间（`Of`）、动态父命名空间（`OfRegexp`、`OfFunc`、`OfFuncAsync`、`CleanupEmptyChildNamespaces`）、命名空间与单事件中间件、带 `.Data` 的结构化 `ConnectError`
+- 完整 Socket.IO v5 线协议（`0`..`6`）、二进制附件（`BINARY_EVENT` / `BINARY_ACK`，支持嵌套结构体/切片/数组/Map）、自定义 `Replacer` / `Reviver`、解码器上限与运行期 `SetParser`
+- 静态命名空间（`Of`）、动态父命名空间（`OfRegexp`、`OfFunc`、`OfFuncAsync`、`CleanupEmptyChildNamespaces`）、`MaxNamespacesPerClient`、命名空间与单事件中间件、带 `.Data` 的结构化 `ConnectError`
+- 反向代理握手支持（`TrustedProxies`、`TrustProxyHeaders`、`RemoteAddrFunc`）及 `socketio.Config` 直接透传常用 Engine.IO 钩子（`AllowRequest`、`OnInitialHeaders`、`OnHeaders`、`OnConnectionError`、`OnFlush`、`OnDrain`、`GenerateID`）
 - 房间管理（`Join`、`Leave`、`Rooms`）、`BroadcastOperator`（`To`、`In`、`Except`、`Compress`、`Volatile`、`Local`、`Timeout`）、`FetchSockets` 与 `RemoteSocket`
-- 双向确认（`AckFunc`、`EmitWithAck`、`EmitWithAckArgs`、广播 `EmitWithAck`）、Go 泛型辅助函数（`EmitWithAckAs[T]`、`EmitWithAckArgsAs[T]`、`SocketDataAs[T]`、`RemoteSocketDataAs[T]`）、每连接严格 FIFO 事件分发且回调内调用 `EmitWithAck` 无死锁
-- `ServerSideEmit` / `ServerSideEmitWithAck`、完整事件监听（`On`、`Once`、`Off`、`PrependListener`、`OnAny`、`OnAnyOutgoing`、`Socket.Emitter()` 不可变链式发射器）、`ReadHeaderTimeout` / `IdleTimeout`、`IgnorePath`
+- 双向确认（`AckFunc`、`EmitWithAck`、`EmitWithAckArgs`、非阻塞回调式 `EmitWithAckCallback`、广播 `EmitWithAck`）、Go 泛型辅助函数（`EmitWithAckAs[T]`、`EmitWithAckArgsAs[T]`、`RemoteEmitWithAckAs[T]`、`RemoteEmitWithAckArgsAs[T]`、`BroadcastEmitWithAckAs[T]`、`ServerEmitWithAckAs[T]`、`SocketDataAs[T]`、`RemoteSocketDataAs[T]`）、每连接严格 FIFO 事件分发且回调内调用 `EmitWithAck` 无死锁
+- `ServerSideEmit` / `ServerSideEmitWithAck`、对称的事件监听管理 API（`On`、`Once`、`Off`、`PrependListener`、`PrependOnceListener`、`EventNames`、`OnAny`、`OnAnyOutgoing`、`Socket.Emitter()`、`Namespace.OnceConnection` / `OffConnection(fn)` / `ConnectionListenerCount`、`Server.OnceServerSideEvent` / `HasServerSideListeners` / `ConnectionListenerCount`）、`ReadHeaderTimeout` / `IdleTimeout`、`IgnorePath`
 - 连接状态恢复（`RecoveryConfig`、`SessionAwareAdapter`、`SkipMiddlewares`、支持 `MaxPacketsPerNamespace` 内存包数量上限）与漏收事件回放
 
 ### 集群与 Redis (`socketio` + `redisbus`)
-- `ClusterAdapterWithHeartbeat`：节点发现与上下线检测（`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + 过期剔除）、跨节点广播、`EmitWithAck`、`SocketsJoin` / `SocketsLeave` / `DisconnectSockets`、`FetchSockets`、`ServerSideEmit` / `ServerSideEmitWithAck`
-- 独立进程 `ClusterEmitter`（无需启动 `socketio.Server`）
+- `ClusterAdapterWithHeartbeat`：节点发现与上下线检测（`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + 过期剔除）、跨节点广播、`EmitWithAck`、`SocketsJoin` / `SocketsLeave` / `DisconnectSockets`、`FetchSockets`、`ServerSideEmit` / `ServerSideEmitWithAck`、可配置 `ClusterAdapterOptions.Timeout`
+- 独立进程 `ClusterEmitter`（无需启动 `socketio.Server`），支持 `Emit`、`EmitWithAck`、`SocketsJoin`、`SocketsLeave`、`DisconnectSockets`、`FetchSocketsContext`、`ServerSideEmit` 与 `ServerSideEmitWithAck`
 - `InMemoryClusterBus`（零外部依赖、零值安全、单订阅者 FIFO 异步投递），适用于测试与单进程多实例场景
 - `redisbus.PubSubBus`：单个 `redis.UniversalClient` 同时支持单机 Redis、哨兵（`FailoverClient`）和 Redis Cluster（`ClusterClient`）；兼容 RESP2 / RESP3，支持 Redis 7.0+ Sharded Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）与按 hash slot 隔离的定向响应频道、同步订阅确认、FIFO 投递、指数退避自动重连，并提供 `Ping(ctx)` 健康检查与 `Stats()` 状态快照
-- `redisbus.RedisSessionStore`：基于 Redis 的跨节点连接状态恢复，采用命名空间级 Redis Cluster hash tag、幂等原子 Lua 消息存储、TTL 自动过期、`MaxPacketsPerNamespace` 内存裁剪、二进制安全编解码、`Ping(ctx)` 健康检查与 `Stats()` 计数器
+- `redisbus.RedisSessionStore`：基于 Redis 的跨节点连接状态恢复，采用命名空间级 Redis Cluster hash tag、幂等原子 Lua 消息存储、与 `RecoveryConfig.MaxDisconnectionDuration` 自动协同的 TTL、`DeleteSession(ctx, nsp, pid)` 与 `ClearNamespace(ctx, nsp)` 吊销/清理接口、`MaxPacketsPerNamespace` 裁剪、二进制安全编解码、`Ping(ctx)` 健康检查与 `Stats()` 计数器（`PersistedSessions`、`RecordedPackets`、`RestoredSessions`、`DeletedSessions`、`EvictedPackets`、`Errors`）
 
 ## 明确不做 / 架构边界说明
 
-为保持 Go 实现简洁、符合 Go 语言习惯且不背负 Node.js 历史包袱，以下官方功能明确不包含在本项目中：
+为保持 Go 实现简洁、符合 Go 语言习惯且不背负 Node.js 历史包袱，以下功能明确不包含在本项目中：
 
+- **内置 TLS 终结与证书管理**：生产环境通常由 Nginx、Envoy、Ingress 或云负载均衡完成 TLS 终结（配置 `TrustedProxies` / `TrustProxyHeaders` 即可准确还原 `Handshake().Address` 与 `Handshake().Secure`）；若需直连 HTTPS/WSS，可直接将 `engineio.Server` / `socketio.Server`（`http.Handler`）挂载到标准库 `http.Server` 并配置 `TLSConfig`。
+- **Engine.IO `WebTransport`（HTTP/3 QUIC）与 `allowEIO3`（兼容 EIO v3 / Socket.IO v2 旧协议）**：`WebTransport` 需要引入标准库之外的 QUIC/HTTP3 依赖；本项目聚焦 Engine.IO v4 / Socket.IO v5，不兼容 EIO v3 旧客户端。
 - **Engine.IO JSONP 轮询传输**：现代浏览器与 Go 客户端均已使用标准 CORS，不再需要历史遗留的 JSONP 方案。
 - **Socket.IO `serveClient` 静态客户端托管**：Go 服务通常通过 `http.FileServer` 或 CDN 托管静态资源。
 - **Node.js 同机多进程 IPC 适配器（`NodeClusterAdapter`）与非粘性引擎（`cluster-engine`）**：Node.js 单线程模型需要多进程 IPC 利用多核，而 Go 原生多核并发，单进程使用 `MemoryAdapter` 即可发挥多核性能，跨机扩展直接使用 `ClusterAdapterWithHeartbeat` + `ClusterBus`。

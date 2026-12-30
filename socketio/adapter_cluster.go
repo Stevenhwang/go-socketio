@@ -917,7 +917,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		return
 	}
 
-	if message.UID != "" && message.UID != EmitterUID {
+	if message.UID != "" && !isEmitterUID(message.UID) {
 		a.hbMu.Lock()
 		a.nodesMap[message.UID] = time.Now()
 		a.hbMu.Unlock()
@@ -933,6 +933,31 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 		return
 	case MessageTypeAdapterClose:
 		a.removeNode(message.UID)
+		return
+	case MessageTypeEmitterPing:
+		var req EmitterPingData
+		_ = UnmarshalValue(message.Data, &req)
+		count := 1
+		var peers []ServerID
+		a.hbMu.Lock()
+		count = 1 + len(a.nodesMap)
+		if len(a.nodesMap) > 0 {
+			peers = make([]ServerID, 0, len(a.nodesMap))
+			for uid := range a.nodesMap {
+				peers = append(peers, uid)
+			}
+		}
+		a.hbMu.Unlock()
+		respData, _ := MarshalValue(EmitterPongData{
+			RequestID:   req.RequestID,
+			UID:         a.uid,
+			ServerCount: count,
+			Peers:       peers,
+		})
+		_ = a.publishResponse(context.Background(), message.UID, ClusterResponse{
+			Type: MessageTypeEmitterPong,
+			Data: respData,
+		})
 		return
 	}
 
@@ -1018,7 +1043,7 @@ func (a *ClusterAdapterWithHeartbeat) onMessage(message ClusterMessage, offset s
 							pktWithOffset.Data = dataWithOffset
 							// Standalone ClusterEmitter broadcasts have no publishing server node,
 							// so record idempotently in the shared SessionStore (e.g. RedisSessionStore).
-							if message.UID == EmitterUID {
+							if isEmitterUID(message.UID) {
 								a.recordPacket(effOffset, dataWithOffset, opts)
 							}
 						}

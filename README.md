@@ -283,30 +283,34 @@ mux.Handle("/socket.io/", eio)
 - HTTP long-polling and WebSocket transports, seamless polling-to-WebSocket upgrade, `DisableUpgrades`, `tryAllTransports` (client-side compatible)
 - Text and binary packets (`ArrayBuffer` / `Buffer` and base64 `b...` fallback), RS `0x1e` payload framing, `InitialPacket`
 - Heartbeat (`PingInterval` / `PingTimeout`) with single-refresh semantics, orderly and forced close, `connectTimeout`
-- Express `cors` v2.8.5-compatible CORS headers & `OPTIONS` preflight (plus optional `CORS.EnforceOrigin` to reject disallowed origins on HTTP & WS upgrades against CSWSH), `CookieConfig` handshake cookies
+- Express `cors` v2.8.5-compatible CORS headers & `OPTIONS` preflight, wildcard subdomain origins (`https://*.example.com`), dynamic per-request `CORSConfig.AllowOriginFunc`, plus optional `CORS.EnforceOrigin` to reject disallowed origins on HTTP & WS upgrades against CSWSH; `CookieConfig` handshake cookies
+- Reverse proxy awareness (`TrustedProxies` CIDR/IP whitelist, `TrustProxyHeaders`, `RemoteAddrFunc`) for accurate client IP and TLS status behind Nginx / Envoy / cloud load balancers
 - HTTP long-polling `gzip` / `deflate` compression and RFC 7692 WebSocket `permessage-deflate`
-- `MaxHTTPBufferSize` (HTTP `413` flush & WS RFC 6455 `1009` close code), `MaxBufferedChunks`, `HTTPRequestBodyTimeout`, `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath` (for `http.StripPrefix`), `AllowRequest`, server middlewares
+- `MaxHTTPBufferSize` (HTTP `413` flush & WS RFC 6455 `1009` close code), `MaxConnections`, `MaxBufferedChunks`, `HTTPRequestBodyTimeout`, `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath` (for `http.StripPrefix`), `AllowRequest`, server middlewares
 - Pluggable `Transport` interface (`TransportCallbackSetter` / `TransportSIDSetter`)
 
 ### Socket.IO v5 (`socketio`)
-- Full Socket.IO v5 wire protocol (`0`..`6`), binary attachments (`BINARY_EVENT` / `BINARY_ACK`) including nested structs, slices, and maps, custom `Replacer` / `Reviver`, configurable decoder limits, runtime `SetParser`
-- Static namespaces (`Of`), dynamic parent namespaces (`OfRegexp`, `OfFunc`, `OfFuncAsync`, `CleanupEmptyChildNamespaces`), namespace & per-event middlewares, structured `ConnectError` with `.Data`
+- Full Socket.IO v5 wire protocol (`0`..`6`), binary attachments (`BINARY_EVENT` / `BINARY_ACK`) including nested structs, slices, arrays, and maps, custom `Replacer` / `Reviver`, configurable decoder limits, runtime `SetParser`
+- Static namespaces (`Of`), dynamic parent namespaces (`OfRegexp`, `OfFunc`, `OfFuncAsync`, `CleanupEmptyChildNamespaces`), `MaxNamespacesPerClient`, namespace & per-event middlewares, structured `ConnectError` with `.Data`
+- Reverse proxy handshake support (`TrustedProxies`, `TrustProxyHeaders`, `RemoteAddrFunc`) and direct Engine.IO hook passthrough on `socketio.Config` (`AllowRequest`, `OnInitialHeaders`, `OnHeaders`, `OnConnectionError`, `OnFlush`, `OnDrain`, `GenerateID`)
 - Rooms (`Join`, `Leave`, `Rooms`), `BroadcastOperator` (`To`, `In`, `Except`, `Compress`, `Volatile`, `Local`, `Timeout`), `FetchSockets` & `RemoteSocket`
-- Bidirectional acknowledgements (`AckFunc`, `EmitWithAck`, `EmitWithAckArgs`, broadcast `EmitWithAck`), Go generics helpers (`EmitWithAckAs[T]`, `EmitWithAckArgsAs[T]`, `SocketDataAs[T]`, `RemoteSocketDataAs[T]`), per-socket FIFO dispatch with deadlock-free in-handler `EmitWithAck`
-- `ServerSideEmit` / `ServerSideEmitWithAck`, typed event listeners (`On`, `Once`, `Off`, `PrependListener`, `OnAny`, `OnAnyOutgoing`, `Socket.Emitter()` immutable fluent API), `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath`
+- Bidirectional acknowledgements (`AckFunc`, `EmitWithAck`, `EmitWithAckArgs`, non-blocking `EmitWithAckCallback`, broadcast `EmitWithAck`), Go generics helpers (`EmitWithAckAs[T]`, `EmitWithAckArgsAs[T]`, `RemoteEmitWithAckAs[T]`, `RemoteEmitWithAckArgsAs[T]`, `BroadcastEmitWithAckAs[T]`, `ServerEmitWithAckAs[T]`, `SocketDataAs[T]`, `RemoteSocketDataAs[T]`), per-socket FIFO dispatch with deadlock-free in-handler `EmitWithAck`
+- `ServerSideEmit` / `ServerSideEmitWithAck`, symmetric listener APIs (`On`, `Once`, `Off`, `PrependListener`, `PrependOnceListener`, `EventNames`, `OnAny`, `OnAnyOutgoing`, `Socket.Emitter()`, `Namespace.OnceConnection` / `OffConnection(fn)` / `ConnectionListenerCount`, `Server.OnceServerSideEvent` / `HasServerSideListeners` / `ConnectionListenerCount`), `ReadHeaderTimeout` / `IdleTimeout`, `IgnorePath`
 - Connection State Recovery (`RecoveryConfig`, `SessionAwareAdapter`, `SkipMiddlewares`, bounded `MaxPacketsPerNamespace`) with automatic missed packet replay
 
 ### Cluster & Redis (`socketio` + `redisbus`)
-- `ClusterAdapterWithHeartbeat`: node discovery (`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + expiry), cross-node broadcasting, `EmitWithAck`, `SocketsJoin` / `SocketsLeave` / `DisconnectSockets`, `FetchSockets`, `ServerSideEmit` / `ServerSideEmitWithAck`
-- Standalone `ClusterEmitter` (no `socketio.Server` required)
+- `ClusterAdapterWithHeartbeat`: node discovery (`INITIAL_HEARTBEAT` / `HEARTBEAT` / `ADAPTER_CLOSE` + expiry), cross-node broadcasting, `EmitWithAck`, `SocketsJoin` / `SocketsLeave` / `DisconnectSockets`, `FetchSockets`, `ServerSideEmit` / `ServerSideEmitWithAck`, configurable `ClusterAdapterOptions.Timeout`
+- Standalone `ClusterEmitter` (no `socketio.Server` required) with `Emit`, `EmitWithAck`, `SocketsJoin`, `SocketsLeave`, `DisconnectSockets`, `FetchSocketsContext`, `ServerSideEmit`, and `ServerSideEmitWithAck`
 - `InMemoryClusterBus` (zero-dependency, zero-value safe, per-subscriber FIFO async delivery) for tests and single-process multi-instance setups
 - `redisbus.PubSubBus`: works with standalone Redis, Sentinel (`FailoverClient`), and Redis Cluster (`ClusterClient`) via a single `redis.UniversalClient`; supports RESP2 & RESP3, optional Redis 7.0+ Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`) with slot-safe per-UID response channels, synchronous subscribe confirmation, FIFO delivery, exponential-backoff auto-reconnect, plus `Ping(ctx)` health check and `Stats()` snapshot
-- `redisbus.RedisSessionStore`: cross-node Connection State Recovery backed by Redis, using namespace-scoped Redis Cluster hash tags, idempotent Lua packet storage, TTL expiry, `MaxPacketsPerNamespace` trimming, binary-safe session/packet encoding, `Ping(ctx)` health check, and `Stats()` counters
+- `redisbus.RedisSessionStore`: cross-node Connection State Recovery backed by Redis, using namespace-scoped Redis Cluster hash tags, idempotent Lua packet storage, TTL coordination with `RecoveryConfig.MaxDisconnectionDuration`, `DeleteSession(ctx, nsp, pid)` & `ClearNamespace(ctx, nsp)` revocation/cleanup, `MaxPacketsPerNamespace` trimming, binary-safe session/packet encoding, `Ping(ctx)` health check, and `Stats()` counters (`PersistedSessions`, `RecordedPackets`, `RestoredSessions`, `DeletedSessions`, `EvictedPackets`, `Errors`)
 
 ## Intentional Scope Decisions
 
-To keep the Go implementation clean, idiomatic, and free of Node.js-specific baggage, the following official features are intentionally omitted:
+To keep the Go implementation clean, idiomatic, and free of Node.js-specific baggage, the following features are intentionally omitted:
 
+- **Built-in TLS termination (`ListenAndServeTLS` / certificate management)**: in production Go deployments, TLS certificates are typically terminated at Nginx, Envoy, Ingress, or cloud load balancers (configure `TrustedProxies` / `TrustProxyHeaders` for accurate `Handshake().Address` and `Handshake().Secure`). Services requiring direct TLS can mount `engineio.Server` / `socketio.Server` (`http.Handler`) on a standard `http.Server` with custom `TLSConfig`.
+- **Engine.IO WebTransport (HTTP/3 QUIC) & `allowEIO3` (Engine.IO v3 / Socket.IO v2 legacy mode)**: WebTransport requires external QUIC/HTTP3 dependencies outside the Go standard library, and this library focuses cleanly on Engine.IO v4 / Socket.IO v5 without EIO v3 legacy compatibility.
 - **Engine.IO JSONP polling transport**: legacy cross-domain workaround superseded by standard CORS in modern browsers and Go clients.
 - **Socket.IO `serveClient` static file hosting**: Go services typically serve static assets via `http.FileServer` or a CDN.
 - **Node.js IPC cluster adapter (`NodeClusterAdapter`) & non-sticky `cluster-engine`**: Node.js is single-threaded and requires multi-process IPC to utilize multi-core CPUs; Go is natively multi-core concurrent and achieves high throughput in a single process using `MemoryAdapter`, scaling out horizontally across hosts via `ClusterAdapterWithHeartbeat` + `ClusterBus`.

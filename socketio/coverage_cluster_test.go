@@ -608,10 +608,11 @@ func TestCovRemainingSocketIOEdgeBranches(t *testing.T) {
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	var onErrCount atomic.Int32
+	var onErrCount, connCount atomic.Int32
 	var removedAny, removedOut atomic.Bool
 	srv.Of("/").OnConnection(func(s *Socket) {
 		s.SetOnError(func(error) { onErrCount.Add(1) })
+		connCount.Add(1)
 		anyFn := func(string, []any, AckFunc) {}
 		outFn := func(string, []any) {}
 		s.OnAny(anyFn)
@@ -682,7 +683,7 @@ func TestCovRemainingSocketIOEdgeBranches(t *testing.T) {
 	// Trigger Client.onError via malformed Socket.IO packet ("4invalid") so decoder.AddString errors.
 	cErr, _ := dialSocketIO(t, ts.URL, "/", `{}`)
 	defer cErr.conn.CloseNow()
-	waitForCondition(t, time.Second, func() bool { return len(srv.Sockets().allSockets()) == 2 }, "second client connected")
+	waitForCondition(t, time.Second, func() bool { return connCount.Load() == 2 }, "second client connected and OnError registered")
 	if err := writeWSText(context.Background(), cErr.conn, `4invalid`); err != nil {
 		t.Fatal(err)
 	}

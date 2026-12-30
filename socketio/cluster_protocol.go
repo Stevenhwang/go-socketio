@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 )
@@ -52,6 +53,8 @@ const (
 	MessageTypeBroadcastClientCount   MessageType = 11
 	MessageTypeBroadcastAck           MessageType = 12
 	MessageTypeAdapterClose           MessageType = 13
+	MessageTypeEmitterPing            MessageType = 14
+	MessageTypeEmitterPong            MessageType = 15
 )
 
 // ClusterAdapterOptions mirrors official ClusterAdapterOptions (cluster-adapter.ts:32-43).
@@ -152,6 +155,19 @@ type BroadcastClientCountData struct {
 type BroadcastAckData struct {
 	RequestID string `json:"requestId"`
 	Packet    []any  `json:"packet"`
+}
+
+// EmitterPingData is sent by a standalone ClusterEmitter to discover active cluster nodes.
+type EmitterPingData struct {
+	RequestID string `json:"requestId"`
+}
+
+// EmitterPongData is returned by each ClusterAdapterWithHeartbeat node in response to EmitterPing.
+type EmitterPongData struct {
+	RequestID   string     `json:"requestId,omitempty"`
+	UID         ServerID   `json:"uid"`
+	ServerCount int        `json:"serverCount"`
+	Peers       []ServerID `json:"peers,omitempty"`
 }
 
 // WirePacket is the JSON-serializable representation of a Socket.IO Packet (preserving binary payloads).
@@ -711,6 +727,10 @@ func splitComma(s string) []string {
 	}
 	parts = append(parts, s[start:])
 	return parts
+}
+
+func isEmitterUID(uid ServerID) bool {
+	return uid == EmitterUID || strings.HasPrefix(string(uid), EmitterUID+":")
 }
 
 func isAckFuncArg(v any) bool {

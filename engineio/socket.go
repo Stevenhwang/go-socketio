@@ -303,11 +303,15 @@ func newSocket(id string, server *Server, transport Transport, req *http.Request
 func initSocket(id string, server *Server, transport Transport, req *http.Request, protocol int) *Socket {
 	remoteAddr := ""
 	if req != nil {
-		host, _, err := net.SplitHostPort(req.RemoteAddr)
-		if err == nil {
-			remoteAddr = host
+		if server != nil {
+			remoteAddr = server.ResolveRemoteAddress(req)
 		} else {
-			remoteAddr = req.RemoteAddr
+			host, _, err := net.SplitHostPort(req.RemoteAddr)
+			if err == nil {
+				remoteAddr = host
+			} else {
+				remoteAddr = req.RemoteAddr
+			}
 		}
 	}
 	s := &Socket{
