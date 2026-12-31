@@ -169,19 +169,40 @@ func (w *emitterRPCWaiter) snapshotSockets() []SocketDetails {
 	return append([]SocketDetails(nil), w.sockets...)
 }
 
+type emitterRPCState struct {
+	mu           sync.Mutex
+	closed       bool
+	nextRPCID    uint64
+	activeCancel map[uint64]context.CancelFunc
+	pendingPong  map[string]*emitterPongWaiter
+	pendingAck   map[string]*emitterAckWaiter
+	pendingRPC   map[string]*emitterRPCWaiter
+}
+
+func newEmitterRPCState() *emitterRPCState {
+	return &emitterRPCState{
+		activeCancel: make(map[uint64]context.CancelFunc),
+		pendingPong:  make(map[string]*emitterPongWaiter),
+		pendingAck:   make(map[string]*emitterAckWaiter),
+		pendingRPC:   make(map[string]*emitterRPCWaiter),
+	}
+}
+
 // ClusterEmitter broadcasts events and room mutations into a Socket.IO cluster via a ClusterBus
 // without needing direct access to a Server instance.
-// Zero-value-safe only via NewClusterEmitter; call Close() to release any lazily created RPC subscription.
+// Each RPC opens a scoped subscription and unsubscribes immediately on return, so ClusterEmitter
+// never leaks ClusterBus subscriptions even when Close() is not called.
 type ClusterEmitter struct {
-	bus ClusterBus
-	nsp string
+	bus   ClusterBus
+	nsp   string
+	state *emitterRPCState
+}
 
-	rpcMu       sync.Mutex
-	emitterUID  ServerID
-	unsub       func()
-	pendingPong map[string]*emitterPongWaiter
-	pendingAck  map[string]*emitterAckWaiter
-	pendingRPC  map[string]*emitterRPCWaiter
+func (e *ClusterEmitter) rpcState() *emitterRPCState {
+	if e.state == nil {
+		e.state = newEmitterRPCState()
+	}
+	return e.state
 }
 
 func normalizeEmitterNsp(name string) string {
@@ -201,163 +222,181 @@ func NewClusterEmitter(bus ClusterBus, nsp ...string) *ClusterEmitter {
 		name = normalizeEmitterNsp(nsp[0])
 	}
 	return &ClusterEmitter{
-		bus:         bus,
-		nsp:         name,
-		pendingPong: make(map[string]*emitterPongWaiter),
-		pendingAck:  make(map[string]*emitterAckWaiter),
-		pendingRPC:  make(map[string]*emitterRPCWaiter),
+		bus:   bus,
+		nsp:   name,
+		state: newEmitterRPCState(),
 	}
 }
 
-// Close releases any internal ClusterBus subscription opened for RPC methods (EmitWithAck,
-// ServerSideEmitWithAck, FetchSocketsContext). It does NOT close the underlying ClusterBus.
+// Close cancels any in-flight RPCs started by this emitter (or its Of/To operators) and marks it closed.
+// It does NOT close the underlying ClusterBus.
 func (e *ClusterEmitter) Close() error {
 	if e == nil {
 		return nil
 	}
-	e.rpcMu.Lock()
-	unsub := e.unsub
-	e.unsub = nil
-	e.pendingPong = make(map[string]*emitterPongWaiter)
-	e.pendingAck = make(map[string]*emitterAckWaiter)
-	e.pendingRPC = make(map[string]*emitterRPCWaiter)
-	e.rpcMu.Unlock()
-	if unsub != nil {
-		unsub()
+	st := e.rpcState()
+	st.mu.Lock()
+	st.closed = true
+	cancels := make([]context.CancelFunc, 0, len(st.activeCancel))
+	for id, fn := range st.activeCancel {
+		cancels = append(cancels, fn)
+		delete(st.activeCancel, id)
+	}
+	st.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
 	}
 	return nil
 }
 
-// Of returns a new ClusterEmitter targeting namespace nsp.
+// Of returns a new ClusterEmitter targeting namespace nsp, sharing lifecycle state with e.
 func (e *ClusterEmitter) Of(nsp string) *ClusterEmitter {
+	if e == nil {
+		return nil
+	}
 	return &ClusterEmitter{
-		bus:         e.bus,
-		nsp:         normalizeEmitterNsp(nsp),
-		pendingPong: make(map[string]*emitterPongWaiter),
-		pendingAck:  make(map[string]*emitterAckWaiter),
-		pendingRPC:  make(map[string]*emitterRPCWaiter),
+		bus:   e.bus,
+		nsp:   normalizeEmitterNsp(nsp),
+		state: e.rpcState(),
 	}
 }
 
-func (e *ClusterEmitter) ensureSubscribed() (ServerID, error) {
-	if e == nil || e.bus == nil {
-		return "", errors.New("socketio: nil cluster bus")
-	}
-	e.rpcMu.Lock()
-	if e.pendingPong == nil {
-		e.pendingPong = make(map[string]*emitterPongWaiter)
-		e.pendingAck = make(map[string]*emitterAckWaiter)
-		e.pendingRPC = make(map[string]*emitterRPCWaiter)
-	}
-	if e.unsub != nil && e.emitterUID != "" {
-		uid := e.emitterUID
-		e.rpcMu.Unlock()
-		return uid, nil
-	}
-	if e.emitterUID == "" {
-		e.emitterUID = ServerID(EmitterUID + ":" + randomClusterID())
-	}
-	uid := e.emitterUID
-	e.rpcMu.Unlock()
+func (e *ClusterEmitter) onResponseForNsp(expectedNsp string) func(resp ClusterResponse) {
+	return func(resp ClusterResponse) {
+		if resp.NSP != "" && expectedNsp != "" && resp.NSP != expectedNsp {
+			return
+		}
+		st := e.rpcState()
+		switch resp.Type {
+		case MessageTypeEmitterPong:
+			var pong EmitterPongData
+			if err := UnmarshalValue(resp.Data, &pong); err != nil {
+				return
+			}
+			if pong.UID == "" {
+				pong.UID = resp.UID
+			}
+			st.mu.Lock()
+			w := st.pendingPong[pong.RequestID]
+			st.mu.Unlock()
+			if w != nil {
+				w.record(pong)
+			}
 
+		case MessageTypeBroadcastClientCount:
+			var data BroadcastClientCountData
+			if err := UnmarshalValue(resp.Data, &data); err != nil {
+				return
+			}
+			st.mu.Lock()
+			w := st.pendingAck[data.RequestID]
+			st.mu.Unlock()
+			if w != nil {
+				w.recordClientCount(resp.UID, data.ClientCount)
+			}
+
+		case MessageTypeBroadcastAck:
+			var data BroadcastAckData
+			if err := UnmarshalValue(resp.Data, &data); err != nil {
+				return
+			}
+			ackArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
+			st.mu.Lock()
+			w := st.pendingAck[data.RequestID]
+			st.mu.Unlock()
+			if w != nil {
+				w.recordAck(ackArgs)
+			}
+
+		case MessageTypeFetchSocketsResponse:
+			var data FetchSocketsResponseData
+			if err := UnmarshalValue(resp.Data, &data); err != nil {
+				return
+			}
+			st.mu.Lock()
+			w := st.pendingRPC[data.RequestID]
+			st.mu.Unlock()
+			if w != nil && w.isFetch {
+				w.recordFetch(resp.UID, data.Sockets)
+			}
+
+		case MessageTypeServerSideEmitResponse:
+			var data ServerSideEmitResponseData
+			if err := UnmarshalValue(resp.Data, &data); err != nil {
+				return
+			}
+			decoded := decodeBinarySafe(data.Packet)
+			st.mu.Lock()
+			w := st.pendingRPC[data.RequestID]
+			st.mu.Unlock()
+			if w != nil && !w.isFetch {
+				w.recordSSE(resp.UID, decoded)
+			}
+		}
+	}
+}
+
+func (e *ClusterEmitter) beginRPCForNsp(ctx context.Context, nsp string) (context.Context, ServerID, func(), error) {
+	if e == nil || e.bus == nil {
+		return nil, "", nil, errors.New("socketio: nil cluster bus")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, err
+	}
+
+	st := e.rpcState()
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return nil, "", nil, ErrClusterClosed
+	}
+	if st.activeCancel == nil {
+		st.activeCancel = make(map[uint64]context.CancelFunc)
+	}
+	if st.pendingPong == nil {
+		st.pendingPong = make(map[string]*emitterPongWaiter)
+		st.pendingAck = make(map[string]*emitterAckWaiter)
+		st.pendingRPC = make(map[string]*emitterRPCWaiter)
+	}
+	rpcCtx, rpcCancel := context.WithCancel(ctx)
+	st.nextRPCID++
+	id := st.nextRPCID
+	st.activeCancel[id] = rpcCancel
+	st.mu.Unlock()
+
+	uid := ServerID(EmitterUID + ":" + randomClusterID())
+	onResp := e.onResponseForNsp(nsp)
 	var unsub func()
 	var err error
 	if nodeBus, ok := e.bus.(interface {
 		SubscribeNode(uid ServerID, onMessage func(msg ClusterMessage, offset string), onResponse func(resp ClusterResponse)) (func(), error)
 	}); ok {
-		unsub, err = nodeBus.SubscribeNode(uid, nil, e.onResponse)
+		unsub, err = nodeBus.SubscribeNode(uid, nil, onResp)
 	} else {
-		unsub, err = e.bus.Subscribe(nil, e.onResponse)
+		unsub, err = e.bus.Subscribe(nil, onResp)
 	}
 	if err != nil {
-		return "", err
+		st.mu.Lock()
+		delete(st.activeCancel, id)
+		st.mu.Unlock()
+		rpcCancel()
+		return nil, "", nil, err
 	}
 
-	e.rpcMu.Lock()
-	if e.unsub != nil {
-		// Another goroutine subscribed concurrently; discard duplicate subscription.
-		e.rpcMu.Unlock()
+	cleanup := func() {
 		unsub()
-		return e.emitterUID, nil
+		st.mu.Lock()
+		delete(st.activeCancel, id)
+		st.mu.Unlock()
+		rpcCancel()
 	}
-	e.unsub = unsub
-	e.rpcMu.Unlock()
-	return uid, nil
+	return rpcCtx, uid, cleanup, nil
 }
 
-func (e *ClusterEmitter) onResponse(resp ClusterResponse) {
-	if resp.NSP != "" && resp.NSP != e.nsp {
-		return
-	}
-	switch resp.Type {
-	case MessageTypeEmitterPong:
-		var pong EmitterPongData
-		if err := UnmarshalValue(resp.Data, &pong); err != nil {
-			return
-		}
-		if pong.UID == "" {
-			pong.UID = resp.UID
-		}
-		e.rpcMu.Lock()
-		w := e.pendingPong[pong.RequestID]
-		e.rpcMu.Unlock()
-		if w != nil {
-			w.record(pong)
-		}
-
-	case MessageTypeBroadcastClientCount:
-		var data BroadcastClientCountData
-		if err := UnmarshalValue(resp.Data, &data); err != nil {
-			return
-		}
-		e.rpcMu.Lock()
-		w := e.pendingAck[data.RequestID]
-		e.rpcMu.Unlock()
-		if w != nil {
-			w.recordClientCount(resp.UID, data.ClientCount)
-		}
-
-	case MessageTypeBroadcastAck:
-		var data BroadcastAckData
-		if err := UnmarshalValue(resp.Data, &data); err != nil {
-			return
-		}
-		ackArgs, _ := toEventArgsSlice(decodeBinarySafe(data.Packet))
-		e.rpcMu.Lock()
-		w := e.pendingAck[data.RequestID]
-		e.rpcMu.Unlock()
-		if w != nil {
-			w.recordAck(ackArgs)
-		}
-
-	case MessageTypeFetchSocketsResponse:
-		var data FetchSocketsResponseData
-		if err := UnmarshalValue(resp.Data, &data); err != nil {
-			return
-		}
-		e.rpcMu.Lock()
-		w := e.pendingRPC[data.RequestID]
-		e.rpcMu.Unlock()
-		if w != nil && w.isFetch {
-			w.recordFetch(resp.UID, data.Sockets)
-		}
-
-	case MessageTypeServerSideEmitResponse:
-		var data ServerSideEmitResponseData
-		if err := UnmarshalValue(resp.Data, &data); err != nil {
-			return
-		}
-		decoded := decodeBinarySafe(data.Packet)
-		e.rpcMu.Lock()
-		w := e.pendingRPC[data.RequestID]
-		e.rpcMu.Unlock()
-		if w != nil && !w.isFetch {
-			w.recordSSE(resp.UID, decoded)
-		}
-	}
-}
-
-func (e *ClusterEmitter) discoverNodes(ctx context.Context, emitterUID ServerID) (map[ServerID]struct{}, error) {
+func (e *ClusterEmitter) discoverNodes(ctx context.Context, nsp string, emitterUID ServerID) (map[ServerID]struct{}, error) {
 	reqID := randomClusterID()
 	w := &emitterPongWaiter{
 		seen:    make(map[ServerID]struct{}),
@@ -365,13 +404,14 @@ func (e *ClusterEmitter) discoverNodes(ctx context.Context, emitterUID ServerID)
 		target:  1,
 		doneCh:  make(chan struct{}),
 	}
-	e.rpcMu.Lock()
-	e.pendingPong[reqID] = w
-	e.rpcMu.Unlock()
+	st := e.rpcState()
+	st.mu.Lock()
+	st.pendingPong[reqID] = w
+	st.mu.Unlock()
 	defer func() {
-		e.rpcMu.Lock()
-		delete(e.pendingPong, reqID)
-		e.rpcMu.Unlock()
+		st.mu.Lock()
+		delete(st.pendingPong, reqID)
+		st.mu.Unlock()
 	}()
 
 	wireData, err := MarshalValue(EmitterPingData{RequestID: reqID})
@@ -380,7 +420,7 @@ func (e *ClusterEmitter) discoverNodes(ctx context.Context, emitterUID ServerID)
 	}
 	if _, err := e.bus.Publish(ctx, ClusterMessage{
 		UID:  emitterUID,
-		NSP:  e.nsp,
+		NSP:  nsp,
 		Type: MessageTypeEmitterPing,
 		Data: wireData,
 	}); err != nil {
@@ -427,28 +467,39 @@ func (e *ClusterEmitter) rpcTimeoutErr(parentCtx, waitCtx context.Context, expli
 	return waitCtx.Err()
 }
 
-func (e *ClusterEmitter) emitWithAckInternal(ctx context.Context, flags BroadcastFlags, rooms, except map[Room]struct{}, event string, args ...any) ([]any, error) {
+func (e *ClusterEmitter) emitWithAckForNsp(ctx context.Context, nsp string, flags BroadcastFlags, rooms, except map[Room]struct{}, event string, args ...any) ([]any, error) {
 	if isReservedEvent(event) {
 		return nil, ErrReservedEvent
 	}
 	if e == nil || e.bus == nil {
 		return nil, errors.New("socketio: nil cluster bus")
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	waitCtx, cancel, explicitTimeout := e.resolveRPCCtx(ctx, flags.Timeout)
 	defer cancel()
 
-	emitterUID, err := e.ensureSubscribed()
-	if err != nil {
-		return nil, err
-	}
-	expectedUIDs, err := e.discoverNodes(waitCtx, emitterUID)
+	rpcCtx, emitterUID, cleanupSub, err := e.beginRPCForNsp(waitCtx, nsp)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		return nil, err
+	}
+	defer cleanupSub()
+
+	expectedUIDs, err := e.discoverNodes(rpcCtx, nsp, emitterUID)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
+			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
 		}
 		return nil, err
 	}
@@ -465,13 +516,14 @@ func (e *ClusterEmitter) emitWithAckInternal(ctx context.Context, flags Broadcas
 	for uid := range expectedUIDs {
 		w.missingUIDs[uid] = struct{}{}
 	}
-	e.rpcMu.Lock()
-	e.pendingAck[reqID] = w
-	e.rpcMu.Unlock()
+	st := e.rpcState()
+	st.mu.Lock()
+	st.pendingAck[reqID] = w
+	st.mu.Unlock()
 	defer func() {
-		e.rpcMu.Lock()
-		delete(e.pendingAck, reqID)
-		e.rpcMu.Unlock()
+		st.mu.Lock()
+		delete(st.pendingAck, reqID)
+		st.mu.Unlock()
 	}()
 
 	data := make([]any, 0, 1+len(args))
@@ -479,7 +531,7 @@ func (e *ClusterEmitter) emitWithAckInternal(ctx context.Context, flags Broadcas
 	data = append(data, args...)
 	pkt := Packet{
 		Type: PacketEvent,
-		NSP:  e.nsp,
+		NSP:  nsp,
 		Data: data,
 	}
 	bcastOpts := BroadcastOptions{Rooms: rooms, Except: except, Flags: flags}
@@ -491,14 +543,17 @@ func (e *ClusterEmitter) emitWithAckInternal(ctx context.Context, flags Broadcas
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.bus.Publish(waitCtx, ClusterMessage{
+	if _, err := e.bus.Publish(rpcCtx, ClusterMessage{
 		UID:  emitterUID,
-		NSP:  e.nsp,
+		NSP:  nsp,
 		Type: MessageTypeBroadcast,
 		Data: wireData,
 	}); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
 			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
 		}
 		return nil, err
 	}
@@ -506,20 +561,26 @@ func (e *ClusterEmitter) emitWithAckInternal(ctx context.Context, flags Broadcas
 	select {
 	case <-w.doneCh:
 		return w.snapshotResponses(), nil
-	case <-waitCtx.Done():
+	case <-rpcCtx.Done():
+		if waitCtx.Err() == nil {
+			return w.snapshotResponses(), ErrClusterClosed
+		}
 		return w.snapshotResponses(), e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
 	}
 }
 
-func (e *ClusterEmitter) serverSideEmitWithAckInternal(ctx context.Context, timeout time.Duration, event string, args ...any) ([]any, error) {
+func (e *ClusterEmitter) serverSideEmitWithAckForNsp(ctx context.Context, nsp string, timeout time.Duration, event string, args ...any) ([]any, error) {
 	if isReservedEvent(event) {
 		return nil, ErrReservedEvent
 	}
 	if e == nil || e.bus == nil {
 		return nil, errors.New("socketio: nil cluster bus")
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	var timeoutPtr *time.Duration
@@ -530,14 +591,22 @@ func (e *ClusterEmitter) serverSideEmitWithAckInternal(ctx context.Context, time
 	waitCtx, cancel, explicitTimeout := e.resolveRPCCtx(ctx, timeoutPtr)
 	defer cancel()
 
-	emitterUID, err := e.ensureSubscribed()
-	if err != nil {
-		return nil, err
-	}
-	expectedUIDs, err := e.discoverNodes(waitCtx, emitterUID)
+	rpcCtx, emitterUID, cleanupSub, err := e.beginRPCForNsp(waitCtx, nsp)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		return nil, err
+	}
+	defer cleanupSub()
+
+	expectedUIDs, err := e.discoverNodes(rpcCtx, nsp, emitterUID)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
+			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
 		}
 		return nil, err
 	}
@@ -554,13 +623,14 @@ func (e *ClusterEmitter) serverSideEmitWithAckInternal(ctx context.Context, time
 	for uid := range expectedUIDs {
 		w.missingUIDs[uid] = struct{}{}
 	}
-	e.rpcMu.Lock()
-	e.pendingRPC[reqID] = w
-	e.rpcMu.Unlock()
+	st := e.rpcState()
+	st.mu.Lock()
+	st.pendingRPC[reqID] = w
+	st.mu.Unlock()
 	defer func() {
-		e.rpcMu.Lock()
-		delete(e.pendingRPC, reqID)
-		e.rpcMu.Unlock()
+		st.mu.Lock()
+		delete(st.pendingRPC, reqID)
+		st.mu.Unlock()
 	}()
 
 	pkt := make([]any, 0, 1+len(args))
@@ -573,14 +643,17 @@ func (e *ClusterEmitter) serverSideEmitWithAckInternal(ctx context.Context, time
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.bus.Publish(waitCtx, ClusterMessage{
+	if _, err := e.bus.Publish(rpcCtx, ClusterMessage{
 		UID:  emitterUID,
-		NSP:  e.nsp,
+		NSP:  nsp,
 		Type: MessageTypeServerSideEmit,
 		Data: wireData,
 	}); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
 			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
 		}
 		return nil, err
 	}
@@ -588,30 +661,44 @@ func (e *ClusterEmitter) serverSideEmitWithAckInternal(ctx context.Context, time
 	select {
 	case <-w.doneCh:
 		return w.snapshotSSE(), nil
-	case <-waitCtx.Done():
+	case <-rpcCtx.Done():
+		if waitCtx.Err() == nil {
+			return w.snapshotSSE(), ErrClusterClosed
+		}
 		return w.snapshotSSE(), e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
 	}
 }
 
-func (e *ClusterEmitter) FetchSocketsContext(ctx context.Context, flags BroadcastFlags, rooms, except map[Room]struct{}) ([]*RemoteSocket, error) {
+func (e *ClusterEmitter) fetchSocketsForNsp(ctx context.Context, nsp string, flags BroadcastFlags, rooms, except map[Room]struct{}) ([]*RemoteSocket, error) {
 	if e == nil || e.bus == nil {
 		return nil, errors.New("socketio: nil cluster bus")
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	waitCtx, cancel, explicitTimeout := e.resolveRPCCtx(ctx, flags.Timeout)
 	defer cancel()
 
-	emitterUID, err := e.ensureSubscribed()
-	if err != nil {
-		return nil, err
-	}
-	expectedUIDs, err := e.discoverNodes(waitCtx, emitterUID)
+	rpcCtx, emitterUID, cleanupSub, err := e.beginRPCForNsp(waitCtx, nsp)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		return nil, err
+	}
+	defer cleanupSub()
+
+	expectedUIDs, err := e.discoverNodes(rpcCtx, nsp, emitterUID)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
+			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
 		}
 		return nil, err
 	}
@@ -628,13 +715,14 @@ func (e *ClusterEmitter) FetchSocketsContext(ctx context.Context, flags Broadcas
 	for uid := range expectedUIDs {
 		w.missingUIDs[uid] = struct{}{}
 	}
-	e.rpcMu.Lock()
-	e.pendingRPC[reqID] = w
-	e.rpcMu.Unlock()
+	st := e.rpcState()
+	st.mu.Lock()
+	st.pendingRPC[reqID] = w
+	st.mu.Unlock()
 	defer func() {
-		e.rpcMu.Lock()
-		delete(e.pendingRPC, reqID)
-		e.rpcMu.Unlock()
+		st.mu.Lock()
+		delete(st.pendingRPC, reqID)
+		st.mu.Unlock()
 	}()
 
 	bcastOpts := BroadcastOptions{Rooms: rooms, Except: except, Flags: flags}
@@ -645,12 +733,18 @@ func (e *ClusterEmitter) FetchSocketsContext(ctx context.Context, flags Broadcas
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.bus.Publish(waitCtx, ClusterMessage{
+	if _, err := e.bus.Publish(rpcCtx, ClusterMessage{
 		UID:  emitterUID,
-		NSP:  e.nsp,
+		NSP:  nsp,
 		Type: MessageTypeFetchSockets,
 		Data: wireData,
 	}); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && rpcCtx.Err() != context.Canceled {
+			return nil, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
+		}
+		if errors.Is(err, context.Canceled) && waitCtx.Err() == nil {
+			return nil, ErrClusterClosed
+		}
 		return nil, err
 	}
 
@@ -658,13 +752,16 @@ func (e *ClusterEmitter) FetchSocketsContext(ctx context.Context, flags Broadcas
 	select {
 	case <-w.doneCh:
 		details = w.snapshotSockets()
-	case <-waitCtx.Done():
+	case <-rpcCtx.Done():
 		details = w.snapshotSockets()
 		out := make([]*RemoteSocket, 0, len(details))
 		for _, d := range details {
 			out = append(out, newRemoteSocket(nil, d, nil))
 		}
-		return out, e.rpcTimeoutErr(ctx, waitCtx, flags.Timeout != nil)
+		if waitCtx.Err() == nil {
+			return out, ErrClusterClosed
+		}
+		return out, e.rpcTimeoutErr(ctx, waitCtx, explicitTimeout)
 	}
 
 	out := make([]*RemoteSocket, 0, len(details))
@@ -675,7 +772,7 @@ func (e *ClusterEmitter) FetchSocketsContext(ctx context.Context, flags Broadcas
 }
 
 func (e *ClusterEmitter) To(rooms ...Room) *ClusterEmitterBroadcastOperator {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).To(rooms...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).To(rooms...)
 }
 
 func (e *ClusterEmitter) In(rooms ...Room) *ClusterEmitterBroadcastOperator {
@@ -683,44 +780,47 @@ func (e *ClusterEmitter) In(rooms ...Room) *ClusterEmitterBroadcastOperator {
 }
 
 func (e *ClusterEmitter) Except(rooms ...Room) *ClusterEmitterBroadcastOperator {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).Except(rooms...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).Except(rooms...)
 }
 
 func (e *ClusterEmitter) Compress(c bool) *ClusterEmitterBroadcastOperator {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).Compress(c)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).Compress(c)
 }
 
 func (e *ClusterEmitter) Volatile() *ClusterEmitterBroadcastOperator {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).Volatile()
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).Volatile()
 }
 
 func (e *ClusterEmitter) Timeout(d time.Duration) *ClusterEmitterBroadcastOperator {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).Timeout(d)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).Timeout(d)
 }
 
 func (e *ClusterEmitter) Emit(event string, args ...any) error {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).Emit(event, args...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).Emit(event, args...)
 }
 
 // EmitWithAck broadcasts an event to all connected clients across the cluster and collects their ACK responses.
 func (e *ClusterEmitter) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).EmitWithAck(ctx, event, args...)
+	if e == nil {
+		return nil, errors.New("socketio: nil cluster emitter")
+	}
+	return e.emitWithAckForNsp(ctx, e.nsp, BroadcastFlags{}, nil, nil, event, args...)
 }
 
 func (e *ClusterEmitter) SocketsJoin(rooms ...Room) error {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).SocketsJoin(rooms...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).SocketsJoin(rooms...)
 }
 
 func (e *ClusterEmitter) SocketsLeave(rooms ...Room) error {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).SocketsLeave(rooms...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).SocketsLeave(rooms...)
 }
 
 func (e *ClusterEmitter) DisconnectSockets(closeConn ...bool) error {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).DisconnectSockets(closeConn...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).DisconnectSockets(closeConn...)
 }
 
 func (e *ClusterEmitter) ServerSideEmit(event string, args ...any) error {
-	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).ServerSideEmit(event, args...)
+	return newClusterEmitterOperator(e.bus, e.nsp, nil, nil, BroadcastFlags{}).withParent(e).ServerSideEmit(event, args...)
 }
 
 // ServerSideEmitWithAck sends a server-side event to all Socket.IO servers in the cluster and collects their responses.
@@ -728,11 +828,12 @@ func (e *ClusterEmitter) ServerSideEmitWithAck(ctx context.Context, event string
 	if e == nil {
 		return nil, errors.New("socketio: nil cluster emitter")
 	}
-	return e.serverSideEmitWithAckInternal(ctx, timeout, event, args...)
+	return e.serverSideEmitWithAckForNsp(ctx, e.nsp, timeout, event, args...)
 }
 
 // ClusterEmitterBroadcastOperator translates official redis-streams-emitter BroadcastOperator (index.ts:165-398).
 type ClusterEmitterBroadcastOperator struct {
+	parent      *ClusterEmitter
 	bus         ClusterBus
 	nsp         string
 	rooms       map[Room]struct{}
@@ -756,12 +857,25 @@ func newClusterEmitterOperator(
 	}
 }
 
+func (op *ClusterEmitterBroadcastOperator) withParent(p *ClusterEmitter) *ClusterEmitterBroadcastOperator {
+	if op != nil {
+		op.parent = p
+	}
+	return op
+}
+
+func (op *ClusterEmitterBroadcastOperator) cloneWith(rooms, except map[Room]struct{}, flags BroadcastFlags) *ClusterEmitterBroadcastOperator {
+	next := newClusterEmitterOperator(op.bus, op.nsp, rooms, except, flags)
+	next.parent = op.parent
+	return next
+}
+
 func (op *ClusterEmitterBroadcastOperator) To(rooms ...Room) *ClusterEmitterBroadcastOperator {
 	next := cloneStringSet(op.rooms)
 	for _, r := range rooms {
 		next[r] = struct{}{}
 	}
-	return newClusterEmitterOperator(op.bus, op.nsp, next, op.exceptRooms, op.flags)
+	return op.cloneWith(next, op.exceptRooms, op.flags)
 }
 
 func (op *ClusterEmitterBroadcastOperator) In(rooms ...Room) *ClusterEmitterBroadcastOperator {
@@ -773,20 +887,20 @@ func (op *ClusterEmitterBroadcastOperator) Except(rooms ...Room) *ClusterEmitter
 	for _, r := range rooms {
 		next[r] = struct{}{}
 	}
-	return newClusterEmitterOperator(op.bus, op.nsp, op.rooms, next, op.flags)
+	return op.cloneWith(op.rooms, next, op.flags)
 }
 
 func (op *ClusterEmitterBroadcastOperator) Compress(c bool) *ClusterEmitterBroadcastOperator {
 	nextFlags := op.flags
 	b := c
 	nextFlags.Compress = &b
-	return newClusterEmitterOperator(op.bus, op.nsp, op.rooms, op.exceptRooms, nextFlags)
+	return op.cloneWith(op.rooms, op.exceptRooms, nextFlags)
 }
 
 func (op *ClusterEmitterBroadcastOperator) Volatile() *ClusterEmitterBroadcastOperator {
 	nextFlags := op.flags
 	nextFlags.Volatile = true
-	return newClusterEmitterOperator(op.bus, op.nsp, op.rooms, op.exceptRooms, nextFlags)
+	return op.cloneWith(op.rooms, op.exceptRooms, nextFlags)
 }
 
 func (op *ClusterEmitterBroadcastOperator) Timeout(d time.Duration) *ClusterEmitterBroadcastOperator {
@@ -796,26 +910,41 @@ func (op *ClusterEmitterBroadcastOperator) Timeout(d time.Duration) *ClusterEmit
 	nextFlags := op.flags
 	td := d
 	nextFlags.Timeout = &td
-	return newClusterEmitterOperator(op.bus, op.nsp, op.rooms, op.exceptRooms, nextFlags)
+	return op.cloneWith(op.rooms, op.exceptRooms, nextFlags)
 }
 
-func (op *ClusterEmitterBroadcastOperator) newEmitter() *ClusterEmitter {
-	return NewClusterEmitter(op.bus, op.nsp)
+func (op *ClusterEmitterBroadcastOperator) resolveEmitter() (*ClusterEmitter, bool) {
+	if op.parent != nil {
+		return op.parent, false
+	}
+	return NewClusterEmitter(op.bus, op.nsp), true
 }
 
 // EmitWithAck broadcasts an event to matching clients across the cluster and collects their ACK responses.
 func (op *ClusterEmitterBroadcastOperator) EmitWithAck(ctx context.Context, event string, args ...any) ([]any, error) {
-	return op.newEmitter().emitWithAckInternal(ctx, op.flags, op.rooms, op.exceptRooms, event, args...)
+	em, owned := op.resolveEmitter()
+	if owned {
+		defer em.Close()
+	}
+	return em.emitWithAckForNsp(ctx, op.nsp, op.flags, op.rooms, op.exceptRooms, event, args...)
 }
 
 // FetchSocketsContext fetches matching sockets across all nodes in the cluster via ctx.
 func (op *ClusterEmitterBroadcastOperator) FetchSocketsContext(ctx context.Context) ([]*RemoteSocket, error) {
-	return op.newEmitter().FetchSocketsContext(ctx, op.flags, op.rooms, op.exceptRooms)
+	em, owned := op.resolveEmitter()
+	if owned {
+		defer em.Close()
+	}
+	return em.fetchSocketsForNsp(ctx, op.nsp, op.flags, op.rooms, op.exceptRooms)
 }
 
 // ServerSideEmitWithAck sends a server-side event to all cluster nodes and collects their responses.
 func (op *ClusterEmitterBroadcastOperator) ServerSideEmitWithAck(ctx context.Context, event string, timeout time.Duration, args ...any) ([]any, error) {
-	return op.newEmitter().serverSideEmitWithAckInternal(ctx, timeout, event, args...)
+	em, owned := op.resolveEmitter()
+	if owned {
+		defer em.Close()
+	}
+	return em.serverSideEmitWithAckForNsp(ctx, op.nsp, timeout, event, args...)
 }
 
 func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error {

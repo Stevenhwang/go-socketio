@@ -63,6 +63,7 @@ func (e ConnectError) Error() string {
 var (
 	ErrReservedEvent          = errors.New("socketio: reserved event name")
 	ErrAckTimeout             = errors.New("socketio: operation has timed out")
+	ErrVolatileDropped        = errors.New("socketio: volatile packet dropped: transport not writable")
 	ErrUnsupported            = errors.New("socketio: operation not supported by adapter")
 	ErrParentFetchUnsupported = errors.New("socketio: fetchSockets() is not supported on parent namespaces")
 	ErrClosed                 = errors.New("socketio: server closed")

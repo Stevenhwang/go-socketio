@@ -461,10 +461,16 @@ func (s *Socket) onPacket(pkt Packet) {
 		gen := s.pingTimeoutGen
 		s.pingTimeoutTimer.Stop()
 		timeout := s.server.pingTimeout()
-		s.pingDeadline = time.Now().Add(timeout)
-		s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
-			s.onPingTimeout(gen)
-		})
+		if timeout > 0 {
+			s.pingDeadline = time.Now().Add(timeout)
+			s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
+				s.onPingTimeout(gen)
+			})
+		} else {
+			s.pingTimeoutTimer = nil
+			s.awaitingPong = false
+			s.pingDeadline = time.Time{}
+		}
 	}
 
 	var pingIntervalVal time.Duration
@@ -512,10 +518,13 @@ func (s *Socket) onPacket(pkt Packet) {
 			s.pingIntervalGen++
 			igen := s.pingIntervalGen
 			s.pingIntervalTimer.Stop()
-			interval := pingIntervalVal
-			s.pingIntervalTimer = time.AfterFunc(interval, func() {
-				s.onPingInterval(igen)
-			})
+			if pingIntervalVal > 0 {
+				s.pingIntervalTimer = time.AfterFunc(pingIntervalVal, func() {
+					s.onPingInterval(igen)
+				})
+			} else {
+				s.pingIntervalTimer = nil
+			}
 		}
 		s.mu.Unlock()
 		if onHeartbeatFn != nil {
@@ -605,11 +614,15 @@ func (s *Socket) onError(err error) {
 }
 
 // schedulePing translates official Socket.schedulePing (socket.ts:236-246).
+// A non-positive PingInterval disables server-initiated pings instead of spinning on a zero-duration timer.
 func (s *Socket) schedulePing() {
 	if s.server == nil {
 		return
 	}
 	interval := s.server.pingInterval()
+	if interval <= 0 {
+		return
+	}
 	s.mu.Lock()
 	if s.readyState != SocketReadyOpen {
 		s.mu.Unlock()
@@ -640,13 +653,18 @@ func (s *Socket) onPingInterval(gen uint64) {
 	s.awaitingPong = true
 	if s.pingTimeoutTimer != nil {
 		s.pingTimeoutTimer.Stop()
+		s.pingTimeoutTimer = nil
 	}
 	s.pingTimeoutGen++
-	tgen := s.pingTimeoutGen
-	s.pingDeadline = time.Now().Add(timeout)
-	s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
-		s.onPingTimeout(tgen)
-	})
+	if timeout > 0 {
+		tgen := s.pingTimeoutGen
+		s.pingDeadline = time.Now().Add(timeout)
+		s.pingTimeoutTimer = time.AfterFunc(timeout, func() {
+			s.onPingTimeout(tgen)
+		})
+	} else {
+		s.pingDeadline = time.Time{}
+	}
 	s.mu.Unlock()
 
 	pingPkt := TextPacket(PacketPing, "")

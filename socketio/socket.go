@@ -738,6 +738,12 @@ func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any),
 	}
 
 	opts := writeOptionsFromFlags(flags)
+	if flags.Volatile && !s.isTransportWritable() {
+		if ackID >= 0 {
+			s.deleteAck(ackID)
+		}
+		return -1, ErrVolatileDropped
+	}
 	ad := s.getAdapter()
 
 	if csrEnabled && ad != nil {
@@ -762,7 +768,14 @@ func (s *Socket) emitWithFlags(event string, args []any, ackCb func(args []any),
 		return ackID, nil
 	}
 	s.notifyOutgoingListeners(&pkt)
-	s.sendPacket(pkt, opts)
+	if s.client != nil {
+		if err := s.sendPacketChecked(pkt, opts); err != nil {
+			if ackID >= 0 {
+				s.deleteAck(ackID)
+			}
+			return -1, err
+		}
+	}
 	return ackID, nil
 }
 
@@ -833,6 +846,10 @@ func (s *Socket) emitWithAckArgsWithFlags(ctx context.Context, event string, arg
 	if !s.connected || s.closing {
 		s.mu.Unlock()
 		return nil, errors.New("socketio: socket disconnected")
+	}
+	if flags.Volatile && !s.isTransportWritable() {
+		s.mu.Unlock()
+		return nil, ErrVolatileDropped
 	}
 	timeout := flags.Timeout
 	s.ackAbortSeq++
@@ -932,6 +949,11 @@ func (s *Socket) EmitWithAckCallback(event string, cb func(args []any, err error
 		Data: append([]any{event}, args...),
 		ID:   &ackID,
 	}
+	opts := writeOptionsFromFlags(flags)
+	if flags.Volatile && !s.isTransportWritable() {
+		invoke(nil, ErrVolatileDropped)
+		return ErrVolatileDropped
+	}
 	if !s.registerAckCallbackWithHandlers(
 		ackID,
 		func(respArgs []any) { invoke(respArgs, nil) },
@@ -943,7 +965,6 @@ func (s *Socket) EmitWithAckCallback(event string, cb func(args []any, err error
 	}
 
 	csrEnabled := s.server != nil && s.server.cfg.ConnectionStateRecovery.Enabled
-	opts := writeOptionsFromFlags(flags)
 	ad := s.getAdapter()
 	if csrEnabled && ad != nil {
 		bcastOpts := BroadcastOptions{
@@ -966,8 +987,22 @@ func (s *Socket) EmitWithAckCallback(event string, cb func(args []any, err error
 		return nil
 	}
 	s.notifyOutgoingListeners(&pkt)
-	s.sendPacket(pkt, opts)
+	if s.client != nil {
+		if err := s.sendPacketChecked(pkt, opts); err != nil {
+			s.deleteAck(ackID)
+			invoke(nil, err)
+			return err
+		}
+	}
 	return nil
+}
+
+func (s *Socket) isTransportWritable() bool {
+	if s == nil || s.client == nil || s.client.conn == nil {
+		return false
+	}
+	trans := s.client.conn.Transport()
+	return trans != nil && trans.IsWritable()
 }
 
 func (s *Socket) registerAckCallback(id int, ack func(args []any), timeout *time.Duration) bool {
@@ -1377,6 +1412,10 @@ func (s *Socket) sendErrorPacket(data any) {
 }
 
 func (s *Socket) sendPacket(pkt Packet, opts writeOptions) {
+	_ = s.sendPacketChecked(pkt, opts)
+}
+
+func (s *Socket) sendPacketChecked(pkt Packet, opts writeOptions) error {
 	if pkt.NSP == "" && s.nsp != nil {
 		pkt.NSP = s.nsp.name
 	}
@@ -1385,8 +1424,9 @@ func (s *Socket) sendPacket(pkt Packet, opts writeOptions) {
 		opts.Compress = &t
 	}
 	if s.client != nil {
-		s.client.packet(pkt, opts)
+		return s.client.packetChecked(pkt, opts)
 	}
+	return nil
 }
 
 func (s *Socket) notifyOutgoingListeners(packet *Packet) {

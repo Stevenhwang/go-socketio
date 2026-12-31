@@ -308,14 +308,19 @@ func (c *Client) close() {
 }
 
 func (c *Client) packet(pkt Packet, opts writeOptions) {
+	_ = c.packetChecked(pkt, opts)
+}
+
+func (c *Client) packetChecked(pkt Packet, opts writeOptions) error {
 	if c.conn == nil || c.conn.ReadyState() != engineio.SocketReadyOpen {
-		return
+		return nil
 	}
 	items, err := c.encoder.Encode(pkt)
 	if err != nil {
-		return
+		return err
 	}
 	c.writeToEngine(items, opts)
+	return nil
 }
 
 func (c *Client) writeToEngine(items []EncodedItem, opts writeOptions) {
