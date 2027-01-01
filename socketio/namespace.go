@@ -585,6 +585,10 @@ func (n *Namespace) createSocket(client *Client, auth map[string]any) *Socket {
 }
 
 func (n *Namespace) doConnect(sock *Socket, onRegistered func(*Socket) bool) {
+	if sock.isCleanedUp() || (n.server != nil && n.server.isClosed()) {
+		sock.cleanup()
+		return
+	}
 	// Mark connected and join own room first, then register in Client BEFORE writing the CONNECT packet
 	// so any immediate client reply packet finds c.nsps[nsp.name] already populated.
 	sock.prepareConnect()

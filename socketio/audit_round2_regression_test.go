@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestAuditRound2SocketEmitReturnsMarshalErrorAndVolatileAckCallback(t *testing.T) {
@@ -180,6 +182,100 @@ func TestAuditRound2ClusterEmitterNilCtxNoLeakAndCloseRace(t *testing.T) {
 	emOf := em2.Of("/chat")
 	if _, err := emOf.EmitWithAck(context.Background(), "after-parent-close"); !errors.Is(err, ErrClusterClosed) {
 		t.Fatalf("expected ErrClusterClosed from em2.Of(...) after parent em2.Close(), got %v", err)
+	}
+}
+
+func TestAuditRound3AsyncNamespaceMiddlewareAfterShutdownNoResurrect(t *testing.T) {
+	srv := NewServer(Config{PingInterval: 2 * time.Second, PingTimeout: 2 * time.Second})
+
+	entered := make(chan struct{}, 1)
+	releaseMW := make(chan struct{})
+	nsp := srv.Of("/async", nil)
+	nsp.Use(func(s *Socket, next func(err error)) {
+		entered <- struct{}{}
+		<-releaseMW
+		next(nil)
+	})
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Dial Engine.IO + send Socket.IO CONNECT to /async so middleware blocks on releaseMW.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/socket.io/?EIO=4&transport=websocket"
+	eioConn, _, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eioConn.CloseNow()
+	if _, _, err := eioConn.Read(context.Background()); err != nil { // open packet
+		t.Fatal(err)
+	}
+
+	if err := eioConn.Write(context.Background(), websocket.MessageText, []byte("40/async,{}")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async namespace middleware was not entered")
+	}
+
+	// Shut down server while async middleware is still pending.
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unblock middleware after shutdown: socket MUST NOT be resurrected into nsp or adapter.
+	close(releaseMW)
+	time.Sleep(40 * time.Millisecond)
+
+	if len(nsp.Sockets()) != 0 {
+		t.Fatalf("expected 0 sockets in namespace after Shutdown + async middleware release, got %d", len(nsp.Sockets()))
+	}
+	if rooms := nsp.Adapter().(*MemoryAdapter).Rooms(); len(rooms) != 0 {
+		t.Fatalf("expected empty adapter rooms after Shutdown + async middleware release, got %v", rooms)
+	}
+}
+
+func TestAuditRound3ClusterEmitterCloseBlocksAllPublishMethods(t *testing.T) {
+	bus := NewInMemoryClusterBus()
+	em := NewClusterEmitter(bus, "/")
+	emChat := em.Of("/chat")
+	emRoom := em.To("room1")
+
+	if err := em.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := em.Emit("ev"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed em.Emit, got %v", err)
+	}
+	if err := emChat.Emit("ev"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emChat.Emit, got %v", err)
+	}
+	if err := emRoom.Emit("ev"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emRoom.Emit, got %v", err)
+	}
+	if err := em.SocketsJoin("r"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed em.SocketsJoin, got %v", err)
+	}
+	if err := emRoom.SocketsLeave("r"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emRoom.SocketsLeave, got %v", err)
+	}
+	if err := em.DisconnectSockets(true); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed em.DisconnectSockets, got %v", err)
+	}
+	if err := emRoom.DisconnectSockets(); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emRoom.DisconnectSockets, got %v", err)
+	}
+	if err := em.ServerSideEmit("srv-ev"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed em.ServerSideEmit, got %v", err)
+	}
+	if err := emChat.To("r").ServerSideEmit("srv-ev"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emChat.To().ServerSideEmit, got %v", err)
+	}
+	if err := emRoom.SocketsJoin("r"); !errors.Is(err, ErrClusterClosed) {
+		t.Fatalf("expected ErrClusterClosed from closed emRoom.SocketsJoin, got %v", err)
 	}
 }
 

@@ -97,16 +97,14 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 
 	const nWS = 40
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range nWS {
 			if err := conn.Write(ctx, websocket.MessageText, []byte("4"+strings.Repeat("x", i+1))); err != nil {
 				t.Errorf("ws write %d failed: %v", i, err)
 				return
 			}
 		}
-	}()
+	})
 	seenWS := make(map[string]bool, nWS)
 	for len(seenWS) < nWS {
 		_, data, err := conn.Read(ctx)
@@ -174,7 +172,7 @@ func TestAuditSocketFlushConcurrentSendsAndUpgradeNoLostPackets(t *testing.T) {
 
 	received := make(map[string]bool, totalMsgs)
 	collect := func(payload string) {
-		for _, seg := range strings.Split(payload, "\x1e") {
+		for seg := range strings.SplitSeq(payload, "\x1e") {
 			if strings.HasPrefix(seg, "4msg-") {
 				received[strings.TrimPrefix(seg, "4")] = true
 			}

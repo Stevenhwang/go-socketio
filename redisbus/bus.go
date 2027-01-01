@@ -663,8 +663,7 @@ func removeSubscriberLocked(list *[]*busSubscriber, id uint64) {
 type subLoop struct {
 	mu           sync.Mutex
 	ps           *redis.PubSub
-	fixedChs     []string
-	dynamicChs   map[string]struct{}
+	channels     map[string]struct{}
 	readyWaiters map[string][]chan struct{}
 
 	ctx    context.Context
@@ -684,24 +683,23 @@ func (b *PubSubBus) startSubLoop(startCtx context.Context, initialChannels []str
 	}
 
 	loopCtx, loopCancel := context.WithCancel(b.baseCtx)
+	chMap := make(map[string]struct{}, len(chs))
+	waiters := make(map[string][]chan struct{}, len(chs))
+	waitChs := make([]chan struct{}, len(chs))
+	for i, ch := range chs {
+		chMap[ch] = struct{}{}
+		w := make(chan struct{})
+		waiters[ch] = append(waiters[ch], w)
+		waitChs[i] = w
+	}
 	loop := &subLoop{
 		ps:           ps,
-		fixedChs:     chs,
-		dynamicChs:   make(map[string]struct{}),
-		readyWaiters: make(map[string][]chan struct{}),
+		channels:     chMap,
+		readyWaiters: waiters,
 		ctx:          loopCtx,
 		cancel:       loopCancel,
 		done:         make(chan struct{}),
 	}
-
-	waitChs := make([]chan struct{}, len(chs))
-	loop.mu.Lock()
-	for i, ch := range chs {
-		w := make(chan struct{})
-		loop.readyWaiters[ch] = append(loop.readyWaiters[ch], w)
-		waitChs[i] = w
-	}
-	loop.mu.Unlock()
 
 	go b.runSubLoop(loop)
 
@@ -805,7 +803,7 @@ func (b *PubSubBus) runSubLoop(loop *subLoop) {
 					}
 				}
 				var extra []string
-				for ch := range loop.dynamicChs {
+				for ch := range loop.channels {
 					if _, ok := confirmedSet[ch]; !ok {
 						extra = append(extra, ch)
 					}
@@ -821,8 +819,14 @@ func (b *PubSubBus) runSubLoop(loop *subLoop) {
 					close(w)
 				}
 				if len(extra) > 0 {
-					if err := newPS.Subscribe(loop.ctx, extra...); err != nil {
-						b.reportError(fmt.Errorf("redisbus: pubsub subscribe extra channels failed: %w", err))
+					var subErr error
+					if b.opts.ShardedPubSub {
+						subErr = newPS.SSubscribe(loop.ctx, extra...)
+					} else {
+						subErr = newPS.Subscribe(loop.ctx, extra...)
+					}
+					if subErr != nil {
+						b.reportError(fmt.Errorf("redisbus: pubsub subscribe extra channels failed: %w", subErr))
 					}
 				}
 				backoff = b.opts.MinReconnectBackoff
@@ -848,7 +852,7 @@ func (b *PubSubBus) runSubLoop(loop *subLoop) {
 func (l *subLoop) addChannel(ctx context.Context, ch string) error {
 	waitCh := make(chan struct{})
 	l.mu.Lock()
-	l.dynamicChs[ch] = struct{}{}
+	l.channels[ch] = struct{}{}
 	l.readyWaiters[ch] = append(l.readyWaiters[ch], waitCh)
 	ps := l.ps
 	l.mu.Unlock()
@@ -865,7 +869,7 @@ func (l *subLoop) addChannel(ctx context.Context, ch string) error {
 		}
 		if err != nil {
 			l.mu.Lock()
-			delete(l.dynamicChs, ch)
+			delete(l.channels, ch)
 			l.removeWaiterLocked(ch, waitCh)
 			l.mu.Unlock()
 			return err
@@ -880,7 +884,7 @@ func (l *subLoop) addChannel(ctx context.Context, ch string) error {
 		return nil
 	case <-ctx.Done():
 		l.mu.Lock()
-		delete(l.dynamicChs, ch)
+		delete(l.channels, ch)
 		l.removeWaiterLocked(ch, waitCh)
 		l.mu.Unlock()
 		return ctx.Err()
@@ -896,7 +900,7 @@ func (l *subLoop) isSharded() bool {
 
 func (l *subLoop) removeChannel(ctx context.Context, ch string) {
 	l.mu.Lock()
-	delete(l.dynamicChs, ch)
+	delete(l.channels, ch)
 	ps := l.ps
 	l.mu.Unlock()
 	if ps == nil {
@@ -955,19 +959,9 @@ func (l *subLoop) removeWaiterLocked(ch string, target chan struct{}) {
 func (l *subLoop) snapshotChannels() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	seen := make(map[string]struct{}, len(l.fixedChs)+len(l.dynamicChs))
-	out := make([]string, 0, len(l.fixedChs)+len(l.dynamicChs))
-	for _, ch := range l.fixedChs {
-		if _, ok := seen[ch]; !ok {
-			seen[ch] = struct{}{}
-			out = append(out, ch)
-		}
-	}
-	for ch := range l.dynamicChs {
-		if _, ok := seen[ch]; !ok {
-			seen[ch] = struct{}{}
-			out = append(out, ch)
-		}
+	out := make([]string, 0, len(l.channels))
+	for ch := range l.channels {
+		out = append(out, ch)
 	}
 	return out
 }

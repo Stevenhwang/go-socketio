@@ -912,6 +912,15 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 		return
 	}
 
+	// Check MaxConnections BEFORE setting handshake headers/cookies and websocket.Accept
+	// so excess upgrades receive a clean aborted response without leaking a Set-Cookie or firing OnInitialHeaders/OnHeaders.
+	if s.isMaxConnectionsExceeded() {
+		errCtx := map[string]any{"name": "MAX_CONNECTIONS_EXCEEDED", "maxConnections": s.maxConnections}
+		s.emitConnectionError(er, ErrCodeForbidden, errCtx)
+		abortUpgrade(w, ErrCodeForbidden, errCtx)
+		return
+	}
+
 	// Apply handshake headers before WebSocket 101 Switching Protocols (server.ts:752-769).
 	// Note: CORS headers were already applied once in ServeHTTP after path check and before middlewares.
 	if s.cookieCfg != nil {
@@ -919,14 +928,6 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, er *engineRequest) {
 	}
 	s.fireInitialHeaders(w.Header(), er.req)
 	s.fireHeaders(w.Header(), er.req)
-
-	// Check MaxConnections BEFORE websocket.Accept so excess upgrades receive a clean HTTP 403 instead of 101.
-	if s.isMaxConnectionsExceeded() {
-		errCtx := map[string]any{"name": "MAX_CONNECTIONS_EXCEEDED", "maxConnections": s.maxConnections}
-		s.emitConnectionError(er, ErrCodeForbidden, errCtx)
-		abortUpgrade(w, ErrCodeForbidden, errCtx)
-		return
-	}
 
 	conn, err := websocket.Accept(w, er.req, s.wsAcceptOptions())
 	if err != nil {

@@ -153,6 +153,20 @@ func matchOrigin(origin string, allowOrigins []string) (matched bool, allowAll b
 	return false, false
 }
 
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		return "443"
+	case "http", "ws":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 // matchWildcardOrigin matches patterns of the form "<scheme>://*.<domain>[:port]" (e.g. "https://*.example.com").
 func matchWildcardOrigin(origin, pattern string) bool {
 	schemeSep := strings.Index(pattern, "://*.")
@@ -164,10 +178,10 @@ func matchWildcardOrigin(origin, pattern string) bool {
 		return false
 	}
 	patURL, err := url.Parse(pattern)
-	if err != nil {
+	if err != nil || patURL.User != nil || patURL.Path != "" || patURL.RawQuery != "" || patURL.Fragment != "" {
 		return false
 	}
-	if !strings.EqualFold(origURL.Scheme, patURL.Scheme) || origURL.Port() != patURL.Port() {
+	if !strings.EqualFold(origURL.Scheme, patURL.Scheme) || effectivePort(origURL) != effectivePort(patURL) {
 		return false
 	}
 	patHost := strings.ToLower(patURL.Hostname())
@@ -176,6 +190,9 @@ func matchWildcardOrigin(origin, pattern string) bool {
 	}
 	suffix := patHost[1:] // ".example.com"
 	origHost := strings.ToLower(origURL.Hostname())
+	if strings.HasPrefix(origHost, ".") {
+		return false
+	}
 	return strings.HasSuffix(origHost, suffix) && len(origHost) > len(suffix)
 }
 

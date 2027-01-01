@@ -318,7 +318,7 @@ func TestBoostRedisBusAndSessionStoreErrorBranches(t *testing.T) {
 	}
 	dummyCtx, dummyCancel := context.WithCancel(context.Background())
 	dummyLoop := &subLoop{
-		dynamicChs:   make(map[string]struct{}),
+		channels:     map[string]struct{}{"ch1": {}},
 		readyWaiters: map[string][]chan struct{}{"ch1": {make(chan struct{})}},
 		ctx:          dummyCtx,
 		cancel:       dummyCancel,
@@ -330,9 +330,11 @@ func TestBoostRedisBusAndSessionStoreErrorBranches(t *testing.T) {
 	dummyLoop.removeChannel(context.Background(), "ch1") // ps == nil early return
 	dummyLoop.mu.Lock()
 	dummyLoop.ps = nil
-	_, existed := dummyLoop.dynamicChs["ch1"]
+	_, existed := dummyLoop.channels["ch1"]
 	dummyLoop.mu.Unlock()
-	_ = existed
+	if existed {
+		t.Fatal("expected ch1 to be removed from subLoop.channels")
+	}
 	// Waiter removal & dedupStrings & sleepCtx.
 	w1, w2 := make(chan struct{}), make(chan struct{})
 	dummyLoop.readyWaiters["x"] = []chan struct{}{w1, w2}

@@ -205,6 +205,17 @@ func (e *ClusterEmitter) rpcState() *emitterRPCState {
 	return e.state
 }
 
+func (e *ClusterEmitter) isClosed() bool {
+	if e == nil || e.state == nil {
+		return false
+	}
+	st := e.state
+	st.mu.Lock()
+	closed := st.closed
+	st.mu.Unlock()
+	return closed
+}
+
 func normalizeEmitterNsp(name string) string {
 	if name == "" {
 		return "/"
@@ -864,6 +875,10 @@ func (op *ClusterEmitterBroadcastOperator) withParent(p *ClusterEmitter) *Cluste
 	return op
 }
 
+func (op *ClusterEmitterBroadcastOperator) isClosed() bool {
+	return op != nil && op.parent != nil && op.parent.isClosed()
+}
+
 func (op *ClusterEmitterBroadcastOperator) cloneWith(rooms, except map[Room]struct{}, flags BroadcastFlags) *ClusterEmitterBroadcastOperator {
 	next := newClusterEmitterOperator(op.bus, op.nsp, rooms, except, flags)
 	next.parent = op.parent
@@ -951,6 +966,9 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 	if isReservedEvent(event) {
 		return ErrReservedEvent
 	}
+	if op.isClosed() {
+		return ErrClusterClosed
+	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")
 	}
@@ -986,6 +1004,9 @@ func (op *ClusterEmitterBroadcastOperator) Emit(event string, args ...any) error
 }
 
 func (op *ClusterEmitterBroadcastOperator) SocketsJoin(rooms ...Room) error {
+	if op.isClosed() {
+		return ErrClusterClosed
+	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")
 	}
@@ -1006,6 +1027,9 @@ func (op *ClusterEmitterBroadcastOperator) SocketsJoin(rooms ...Room) error {
 }
 
 func (op *ClusterEmitterBroadcastOperator) SocketsLeave(rooms ...Room) error {
+	if op.isClosed() {
+		return ErrClusterClosed
+	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")
 	}
@@ -1026,6 +1050,9 @@ func (op *ClusterEmitterBroadcastOperator) SocketsLeave(rooms ...Room) error {
 }
 
 func (op *ClusterEmitterBroadcastOperator) DisconnectSockets(closeConn ...bool) error {
+	if op.isClosed() {
+		return ErrClusterClosed
+	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")
 	}
@@ -1052,6 +1079,9 @@ func (op *ClusterEmitterBroadcastOperator) DisconnectSockets(closeConn ...bool) 
 func (op *ClusterEmitterBroadcastOperator) ServerSideEmit(event string, args ...any) error {
 	if isReservedEvent(event) {
 		return ErrReservedEvent
+	}
+	if op.isClosed() {
+		return ErrClusterClosed
 	}
 	if op.bus == nil {
 		return errors.New("socketio: nil cluster bus")

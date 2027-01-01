@@ -2,6 +2,7 @@ package engineio
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -78,5 +79,74 @@ func TestAuditRound2NegativePingIntervalDisablesPingsWithoutSpin(t *testing.T) {
 	s.onPacket(TextPacket(PacketPong, ""))
 	if heartbeats.Load() != 1 || s.ReadyState() != SocketReadyOpen {
 		t.Fatalf("expected healthy open socket after pong with PingTimeout=-1, hb=%d state=%s", heartbeats.Load(), s.ReadyState())
+	}
+}
+
+func TestAuditRound3MaxConnectionsWSRejectedNoCookieOrHeaderHooks(t *testing.T) {
+	var initialHookCalls atomic.Int32
+	var headersHookCalls atomic.Int32
+	httpOnly := true
+	srv := NewServer(Config{
+		PingInterval:   2 * time.Second,
+		PingTimeout:    2 * time.Second,
+		MaxConnections: 1,
+		Cookie:         &CookieConfig{Name: "io", Path: "/", HTTPOnly: &httpOnly},
+	})
+	srv.SetOnInitialHeaders(func(h http.Header, _ *http.Request) {
+		initialHookCalls.Add(1)
+	})
+	srv.SetOnHeaders(func(h http.Header, _ *http.Request) {
+		headersHookCalls.Add(1)
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Occupy the single allowed connection via polling.
+	resp1, err := http.Get(ts.URL + "/engine.io/?EIO=4&transport=polling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mustReadBody(t, resp1)
+
+	initialBefore := initialHookCalls.Load()
+	headersBefore := headersHookCalls.Load()
+
+	// Second direct WS handshake must be rejected WITHOUT Set-Cookie and WITHOUT firing OnInitialHeaders/OnHeaders.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/engine.io/?EIO=4&transport=websocket"
+	_, wsResp, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err == nil || wsResp == nil || wsResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 aborted WS upgrade, err=%v resp=%v", err, wsResp)
+	}
+	if got := wsResp.Header.Get("Set-Cookie"); got != "" {
+		t.Fatalf("expected no Set-Cookie on rejected MaxConnections WS upgrade, got %q", got)
+	}
+	if initialHookCalls.Load() != initialBefore || headersHookCalls.Load() != headersBefore {
+		t.Fatalf("expected no header hooks on rejected WS upgrade, initial=%d->%d headers=%d->%d",
+			initialBefore, initialHookCalls.Load(), headersBefore, headersHookCalls.Load())
+	}
+}
+
+func TestAuditRound3WildcardCORSDefaultPortsAndLeadingDot(t *testing.T) {
+	if !matchWildcardOrigin("https://sub.example.com", "https://*.example.com:443") {
+		t.Fatal("expected https default port :443 wildcard pattern to match browser Origin without :443")
+	}
+	if !matchWildcardOrigin("https://sub.example.com:443", "https://*.example.com") {
+		t.Fatal("expected browser Origin with explicit :443 to match portless wildcard pattern")
+	}
+	if !matchWildcardOrigin("http://sub.example.com", "http://*.example.com:80") {
+		t.Fatal("expected http default port :80 wildcard pattern to match browser Origin without :80")
+	}
+	if matchWildcardOrigin("https://sub.example.com:8443", "https://*.example.com") {
+		t.Fatal("expected non-default port :8443 not to match portless wildcard pattern")
+	}
+	if matchWildcardOrigin("https://.example.com", "https://*.example.com") ||
+		matchWildcardOrigin("https://.a.example.com", "https://*.example.com") {
+		t.Fatal("expected leading-dot hostnames to be rejected by wildcard origin matcher")
+	}
+	if matchWildcardOrigin("https://a.example.com", "https://*.example.com/bad") ||
+		matchWildcardOrigin("https://a.example.com", "https://user@*.example.com") {
+		t.Fatal("expected wildcard patterns with path or userinfo to be rejected")
 	}
 }

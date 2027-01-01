@@ -137,7 +137,7 @@ func TestCovRedisBusAndSessionStoreBranches(t *testing.T) {
 	loopCtx, loopCancel := context.WithCancel(bus.baseCtx)
 	pendingW := make(chan struct{})
 	sl := &subLoop{
-		dynamicChs:   make(map[string]struct{}),
+		channels:     make(map[string]struct{}),
 		readyWaiters: map[string][]chan struct{}{"ch1": {pendingW}},
 		ctx:          loopCtx,
 		cancel:       loopCancel,

@@ -82,6 +82,7 @@ type Socket struct {
 	anyOutgoingListeners []registeredOutgoingListener
 	nextListenerID       int64
 	closing              bool
+	cleanedUp            bool
 	ackAbortSeq          uint64
 	ackAborts            []ackAbortEntry
 
@@ -1178,6 +1179,12 @@ func (s *Socket) Disconnect(closeConn ...bool) {
 }
 
 // prepareConnect marks the socket connected and joins its own room before registering in Client.
+func (s *Socket) isCleanedUp() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cleanedUp
+}
+
 func (s *Socket) prepareConnect() {
 	s.mu.Lock()
 	s.connected = true
@@ -1389,6 +1396,7 @@ func (s *Socket) cleanup() {
 	aborts := s.ackAborts
 	s.ackAborts = nil
 	s.joinDisabled = true
+	s.cleanedUp = true
 	s.mu.Unlock()
 
 	for _, e := range aborts {

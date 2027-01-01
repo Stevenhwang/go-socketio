@@ -3,6 +3,7 @@ package engineio
 import (
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -132,8 +133,8 @@ func (p *proxyTrustConfig) extractRemoteAddr(r *http.Request) string {
 				return rawStrs[0]
 			}
 			// Walk right-to-left skipping trusted proxies; return the first untrusted client IP.
-			for i := len(parsedIPs) - 1; i >= 0; i-- {
-				if !p.isTrustedProxyIP(parsedIPs[i]) {
+			for i, ip := range slices.Backward(parsedIPs) {
+				if !p.isTrustedProxyIP(ip) {
 					return rawStrs[i]
 				}
 			}

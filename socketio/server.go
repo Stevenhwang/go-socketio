@@ -1002,6 +1002,12 @@ func (s *Server) ServerSideEmitWithAck(ctx context.Context, event string, timeou
 	return s.sockets.ServerSideEmitWithAck(ctx, event, timeout, args...)
 }
 
+func (s *Server) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
+}
+
 // Close closes all connected sockets with ReasonServerShutdown, closes ALL namespace adapters,
 // closes Engine.IO, and closes any http.Server started by ListenAndServe (matching index.ts:837-866).
 func (s *Server) Close() error {

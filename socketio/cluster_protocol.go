@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -693,9 +694,7 @@ func encodeStructFields(rv reflect.Value, t reflect.Type, out map[string]any, vi
 		for k := range out {
 			delete(out, k)
 		}
-		for k, v := range wrapped {
-			out[k] = v
-		}
+		maps.Copy(out, wrapped)
 	}
 	return nil
 }
